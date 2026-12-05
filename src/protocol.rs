@@ -22,7 +22,7 @@ use crate::crypto::{
 };
 use crate::mobile_sync::{
     convert_cross_msgs_to_chat_messages, decrypt_and_extract_v0, decrypt_and_extract_v2,
-    extract_raw_rows_v0, extract_raw_rows_v1, RsaSyncKeyPair,
+    extract_raw_rows_v0, extract_raw_rows_v1, RsaSyncKeyPair, ZNoiseMap,
 };
 use crate::models::{
     AppEvent, AuthPhase, ChatMessage, Conversation, QrData, SessionInfo, StickerItem, UiCommand,
@@ -93,7 +93,7 @@ pub fn build_multipart_file_body(
     bytes: &[u8],
 ) -> (String, Vec<u8>) {
     let boundary = format!("----ZaloNativeBoundary{}", random_hex(8));
-    let safe_name = filename.replace('"', "_");
+    let safe_name = filename.replace(['"', '\r', '\n'], "_");
     let mut body = Vec::with_capacity(256 + bytes.len());
     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
     body.extend_from_slice(
@@ -154,13 +154,24 @@ fn log_file_path() -> PathBuf {
     data_dir.join("zalo_native.log")
 }
 
+static LOG_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
+
 fn append_log_file(line: &str) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_file_path())
-    {
+    let _guard = LOG_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+    let path = log_file_path();
+    let truncate = std::fs::metadata(&path)
+        .map(|m| m.len() > MAX_LOG_FILE_BYTES)
+        .unwrap_or(false);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut f) = opts.open(&path) {
         let _ = writeln!(f, "{line}");
     }
 }
@@ -307,10 +318,26 @@ fn format_duration_ms(ms: i64) -> String {
     if ms <= 0 {
         return String::new();
     }
-    let total_secs = if ms > 1000 { ms / 1000 } else { ms };
+    let total_secs = ((ms + 500) / 1000).max(1);
     let mins = total_secs / 60;
     let secs = total_secs % 60;
     format!("{mins}:{secs:02}")
+}
+
+pub fn is_allowed_zalo_cookie_url(raw: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if u.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    ["zalo.me", "zadn.vn", "zdn.vn"]
+        .iter()
+        .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")))
 }
 
 fn format_file_size(bytes: u64) -> String {
@@ -363,6 +390,27 @@ struct SyncMsgInfo {
     msg_total: i64,
 }
 
+#[derive(Clone)]
+struct WorkerDeps {
+    http: reqwest::Client,
+    storage: Arc<Mutex<Storage>>,
+    event_tx: mpsc::UnboundedSender<AppEvent>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+    img_sem: Arc<Semaphore>,
+    img_inflight: Arc<Mutex<HashSet<String>>>,
+}
+
+impl WorkerDeps {
+    fn emit(&self, ev: AppEvent) {
+        let _ = self.event_tx.send(ev);
+        (self.repaint)();
+    }
+
+    fn log(&self, line: impl AsRef<str>) {
+        emit_log(&self.event_tx, &self.repaint, line);
+    }
+}
+
 struct WorkerCtx {
     http: reqwest::Client,
     storage: Arc<Mutex<Storage>>,
@@ -378,6 +426,7 @@ struct WorkerCtx {
     sticker_cache: HashMap<i64, StickerItem>,
     mobile_sync: Option<ActiveMobileSync>,
     last_auto_transfer_ts: i64,
+    hist_cooldown: HashMap<String, std::time::Instant>,
 }
 
 enum WsControlCmd {
@@ -386,6 +435,17 @@ enum WsControlCmd {
 }
 
 impl WorkerCtx {
+    fn deps(&self) -> WorkerDeps {
+        WorkerDeps {
+            http: self.http.clone(),
+            storage: self.storage.clone(),
+            event_tx: self.event_tx.clone(),
+            repaint: self.repaint.clone(),
+            img_sem: self.img_sem.clone(),
+            img_inflight: self.img_inflight.clone(),
+        }
+    }
+
     fn emit(&self, ev: AppEvent) {
         let _ = self.event_tx.send(ev);
         (self.repaint)();
@@ -477,6 +537,7 @@ async fn worker_main(
         sticker_cache: HashMap::new(),
         mobile_sync: None,
         last_auto_transfer_ts: 0,
+        hist_cooldown: HashMap::new(),
     };
 
     ctx.log(format!("[BOOT] LVZ initialized (imei={})", ctx.imei));
@@ -603,7 +664,12 @@ async fn worker_main(
                         }
                         if let Some(sess) = ctx.session.clone() {
                             let is_oa = !is_group && !sess.send2me_id.is_empty() && peer_id == sess.send2me_id;
-                            if is_group || is_oa {
+                            let cooldown_ok = ctx
+                                .hist_cooldown
+                                .get(&conv_id)
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+                            if (is_group || is_oa) && cooldown_ok {
+                                ctx.hist_cooldown.insert(conv_id.clone(), std::time::Instant::now());
                                 let http = ctx.http.clone();
                                 let storage = ctx.storage.clone();
                                 let event_tx = ctx.event_tx.clone();
@@ -619,10 +685,8 @@ async fn worker_main(
                                         }
                                     }
                                     if !fetched.is_empty() {
-                                        if let Ok(st) = storage.lock() {
-                                            for m in &fetched {
-                                                let _ = st.insert_message(m);
-                                            }
+                                        if let Ok(mut st) = storage.lock() {
+                                            let _ = st.insert_messages_batch(&fetched);
                                             st.backfill_missing_sender_names();
                                             st.reconcile_conversation_timestamps();
                                             st.reconcile_unread_counts();
@@ -641,21 +705,30 @@ async fn worker_main(
                         }
                     }
                     UiCommand::FetchImage { url, is_avatar } => {
-                        spawn_image_fetch(&ctx, url, is_avatar);
+                        spawn_image_fetch(&ctx.deps(), url, is_avatar);
                     }
                     UiCommand::SendMessage { conv_id, peer_id, is_group, text } => {
                         if let Some(sess) = ctx.session.clone() {
-                            handle_send_message(&ctx, &sess, conv_id, peer_id, is_group, text).await;
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_send_message(deps, sess, conv_id, peer_id, is_group, text).await;
+                            });
                         }
                     }
                     UiCommand::SendPhotoBytes { conv_id, peer_id, is_group, filename, bytes, width, height, caption } => {
                         if let Some(sess) = ctx.session.clone() {
-                            handle_send_photo(&ctx, &sess, conv_id, peer_id, is_group, filename, bytes, width, height, caption).await;
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_send_photo(deps, sess, conv_id, peer_id, is_group, filename, bytes, width, height, caption).await;
+                            });
                         }
                     }
                     UiCommand::SendFilePath { conv_id, peer_id, is_group, path } => {
                         if let Some(sess) = ctx.session.clone() {
-                            handle_send_file(&ctx, &sess, conv_id, peer_id, is_group, path).await;
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_send_file(deps, sess, conv_id, peer_id, is_group, path).await;
+                            });
                         }
                     }
                     UiCommand::LoadStickerPack { cate_id } => {
@@ -665,22 +738,35 @@ async fn worker_main(
                     }
                     UiCommand::SendSticker { conv_id, peer_id, is_group, sticker_id, cate_id, stype, preview_url } => {
                         if let Some(sess) = ctx.session.clone() {
-                            handle_send_sticker(&ctx, &sess, conv_id, peer_id, is_group, sticker_id, cate_id, stype, preview_url).await;
+                            let thumb_override = ctx.sticker_cache.get(&sticker_id).map(sticker_display_url);
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_send_sticker(deps, sess, conv_id, peer_id, is_group, sticker_id, cate_id, stype, preview_url, thumb_override).await;
+                            });
                         }
                     }
                     UiCommand::SendQuote { conv_id, peer_id, is_group, text, target } => {
                         if let Some(sess) = ctx.session.clone() {
-                            handle_send_quote(&ctx, &sess, conv_id, peer_id, is_group, text, target).await;
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_send_quote(deps, sess, conv_id, peer_id, is_group, text, *target).await;
+                            });
                         }
                     }
                     UiCommand::SendReaction { conv_id, peer_id, is_group, msg_id, cli_msg_id, msg_type, r_icon, r_type } => {
                         if let Some(sess) = ctx.session.clone() {
-                            handle_send_reaction(&ctx, &sess, conv_id, peer_id, is_group, msg_id, cli_msg_id, msg_type, r_icon, r_type).await;
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_send_reaction(deps, sess, conv_id, peer_id, is_group, msg_id, cli_msg_id, msg_type, r_icon, r_type).await;
+                            });
                         }
                     }
                     UiCommand::UndoMessage { conv_id, peer_id, is_group, msg_id, cli_msg_id } => {
                         if let Some(sess) = ctx.session.clone() {
-                            handle_undo_message(&ctx, &sess, conv_id, peer_id, is_group, msg_id, cli_msg_id).await;
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_undo_message(deps, sess, conv_id, peer_id, is_group, msg_id, cli_msg_id).await;
+                            });
                         }
                     }
                     UiCommand::SendTyping { peer_id, is_group } => {
@@ -709,9 +795,6 @@ async fn worker_main(
                             if let Some(updated_conv) = st.get_conversation(&conv_id) {
                                 ctx.emit(AppEvent::ConversationUpdated(updated_conv));
                             }
-                            if let Ok(msgs) = st.load_messages(&conv_id, 500) {
-                                ctx.emit(AppEvent::MessagesLoaded { conv_id, messages: msgs });
-                            }
                         }
                     }
                     UiCommand::Logout => {
@@ -719,9 +802,9 @@ async fn worker_main(
                         ctx.cancel_ws();
                         ctx.session = None;
                         ctx.mobile_sync = None;
-                        if let Ok(st) = ctx.storage.lock() {
-                            let _ = st.remove_kv("zpw_sek");
-                            let _ = st.remove_kv("self_avatar_url");
+                        ctx.hist_cooldown.clear();
+                        if let Ok(mut st) = ctx.storage.lock() {
+                            let _ = st.clear_account_data();
                         }
                         ctx.emit(AppEvent::WsStatusChanged(WsStatus::Disconnected));
                         ctx.emit(AppEvent::MobileSyncProgress {
@@ -753,12 +836,18 @@ async fn worker_main(
                     }
                     InternalMsg::UnknownUidsDiscovered(uids) => {
                         if let Some(sess) = ctx.session.clone() {
-                            resolve_unknown_profiles(&ctx, &sess, uids).await;
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                resolve_unknown_profiles(&deps, &sess, uids).await;
+                            });
                         }
                     }
                     InternalMsg::UnknownGroupsDiscovered(gids) => {
                         if let Some(sess) = ctx.session.clone() {
-                            resolve_unknown_groups(&ctx, &sess, gids).await;
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                resolve_unknown_groups(&deps, &sess, gids).await;
+                            });
                         }
                     }
                     InternalMsg::StickersDiscovered(stickers) => {
@@ -768,7 +857,10 @@ async fn worker_main(
                     }
                     InternalMsg::RefreshPinsAndUnreads => {
                         if let Some(sess) = ctx.session.clone() {
-                            refresh_pins_and_unreads(&ctx, &sess).await;
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                refresh_pins_and_unreads(&deps, &sess).await;
+                            });
                         }
                     }
                     InternalMsg::TransferAfterLoginReceived { temp_key, imei, ts } => {
@@ -920,7 +1012,7 @@ enum InternalMsg {
     MobileSyncFinished(String),
 }
 
-fn spawn_image_fetch(ctx: &WorkerCtx, url: String, is_avatar: bool) {
+fn spawn_image_fetch(deps: &WorkerDeps, url: String, is_avatar: bool) {
     let clean = url.trim().to_string();
     let (http_url, _, _) = parse_sprite_meta(&clean);
     if http_url.is_empty() || (!http_url.starts_with("http://") && !http_url.starts_with("https://")) {
@@ -928,17 +1020,17 @@ fn spawn_image_fetch(ctx: &WorkerCtx, url: String, is_avatar: bool) {
     }
     let key = format!("{}:{}", if is_avatar { "avt" } else { "med" }, clean);
     {
-        let Ok(mut set) = ctx.img_inflight.lock() else { return };
+        let Ok(mut set) = deps.img_inflight.lock() else { return };
         if !set.insert(key.clone()) {
             return;
         }
     }
 
-    let http = ctx.http.clone();
-    let sem = ctx.img_sem.clone();
-    let event_tx = ctx.event_tx.clone();
-    let repaint = ctx.repaint.clone();
-    let inflight = ctx.img_inflight.clone();
+    let http = deps.http.clone();
+    let sem = deps.img_sem.clone();
+    let event_tx = deps.event_tx.clone();
+    let repaint = deps.repaint.clone();
+    let inflight = deps.img_inflight.clone();
 
     tokio::spawn(async move {
         let _permit = sem.acquire_owned().await;
@@ -970,6 +1062,7 @@ async fn load_or_fetch_image(
     url: &str,
     is_avatar: bool,
 ) -> Result<(usize, usize, Vec<u8>), String> {
+    const MAX_IMG_BYTES: usize = 15 * 1024 * 1024;
     let (http_url, frames, _) = parse_sprite_meta(url);
     let cache_dir = Storage::data_dir().join("avatars");
     let hash = format!("{:x}", Md5::digest(url.as_bytes()));
@@ -991,7 +1084,11 @@ async fn load_or_fetch_image(
         if raw_bin.len() >= 8 {
             let w = u32::from_le_bytes([raw_bin[0], raw_bin[1], raw_bin[2], raw_bin[3]]) as usize;
             let h = u32::from_le_bytes([raw_bin[4], raw_bin[5], raw_bin[6], raw_bin[7]]) as usize;
-            if raw_bin.len() == 8 + w * h * 4 {
+            let expected_len = w
+                .checked_mul(h)
+                .and_then(|v| v.checked_mul(4))
+                .and_then(|v| v.checked_add(8));
+            if w > 0 && h > 0 && expected_len == Some(raw_bin.len()) {
                 return Ok((w, h, raw_bin[8..].to_vec()));
             }
         }
@@ -1006,16 +1103,26 @@ async fn load_or_fetch_image(
     if !resp.status().is_success() {
         return Err(format!("img HTTP {}", resp.status()));
     }
+    if resp.content_length().is_some_and(|len| len > MAX_IMG_BYTES as u64) {
+        return Err("img exceeds 15 MB limit".to_string());
+    }
     let bytes = resp.bytes().await.map_err(|e| format!("img read err: {e}"))?;
-    let dyn_img = image::load_from_memory(&bytes).map_err(|e| format!("img decode err: {e}"))?;
+    if bytes.len() > MAX_IMG_BYTES {
+        return Err("img exceeds 15 MB limit".to_string());
+    }
 
-    let (w, h, rgba) = if is_avatar {
-        make_circular_avatar_rgba(dyn_img, 64)
-    } else if frames > 1 {
-        resize_sprite_rgba(dyn_img, frames)
-    } else {
-        resize_media_rgba(dyn_img, 260)
-    };
+    let (w, h, rgba) = tokio::task::spawn_blocking(move || -> Result<(usize, usize, Vec<u8>), String> {
+        let dyn_img = image::load_from_memory(&bytes).map_err(|e| format!("img decode err: {e}"))?;
+        Ok(if is_avatar {
+            make_circular_avatar_rgba(dyn_img, 64)
+        } else if frames > 1 {
+            resize_sprite_rgba(dyn_img, frames)
+        } else {
+            resize_media_rgba(dyn_img, 260)
+        })
+    })
+    .await
+    .map_err(|e| format!("img decode join: {e}"))??;
 
     let mut bin = Vec::with_capacity(8 + rgba.len());
     bin.extend_from_slice(&(w as u32).to_le_bytes());
@@ -1486,7 +1593,16 @@ async fn activate_session(
     ctx.cancel_qr();
     ctx.cancel_ws();
 
-    if let Ok(st) = ctx.storage.lock() {
+    if let Ok(mut st) = ctx.storage.lock() {
+        if let Some(prev_uid) = st.get_kv("uid").filter(|s| !s.is_empty()) {
+            if prev_uid != session.uid {
+                ctx.log(format!(
+                    "[AUTH] Account switched ({prev_uid} -> {}), clearing local cache",
+                    session.uid
+                ));
+                let _ = st.clear_account_data();
+            }
+        }
         let _ = st.set_kv("zpw_sek", &session.zpw_sek);
         let _ = st.set_kv("uid", &session.uid);
         if !session.display_name.is_empty() && session.display_name != session.uid {
@@ -1512,7 +1628,7 @@ async fn activate_session(
         avatar_url: session.self_avatar_url.clone(),
     });
     if !session.self_avatar_url.is_empty() {
-        spawn_image_fetch(ctx, session.self_avatar_url.clone(), true);
+        spawn_image_fetch(&ctx.deps(), session.self_avatar_url.clone(), true);
     }
 
     ctx.session = Some(session.clone());
@@ -1577,7 +1693,7 @@ async fn sync_all_data(
                 avatar_url: avatar_url.clone(),
             });
             if !avatar_url.is_empty() {
-                spawn_image_fetch(ctx, avatar_url, true);
+                spawn_image_fetch(&ctx.deps(), avatar_url, true);
             }
         }
         Err(e) => ctx.log(format!("[SYNC] Self profile error: {e}")),
@@ -1707,10 +1823,8 @@ async fn sync_all_data(
             Ok(cloud_msgs) if !cloud_msgs.is_empty() => {
                 ctx.log(format!("[SYNC] Cloud của tôi loaded {} msgs", cloud_msgs.len()));
                 touched_convs.insert(session.send2me_id.clone());
-                if let Ok(st) = ctx.storage.lock() {
-                    for m in &cloud_msgs {
-                        let _ = st.insert_message(m);
-                    }
+                if let Ok(mut st) = ctx.storage.lock() {
+                    let _ = st.insert_messages_batch(&cloud_msgs);
                 }
             }
             Ok(_) => {}
@@ -1867,7 +1981,7 @@ async fn sync_all_data(
     }
 
     // 11. Final reconciliation: backfill sender names, conversation timestamps, and unread badges
-    if let Ok(st) = ctx.storage.lock() {
+    if let Ok(mut st) = ctx.storage.lock() {
         let backfilled = st.backfill_missing_sender_names();
         if backfilled > 0 {
             ctx.log(format!("[SYNC] Backfilled {backfilled} missing sender names"));
@@ -1896,7 +2010,7 @@ async fn sync_all_data(
             }
             for c in merged.iter().take(25) {
                 if !c.avatar_url.is_empty() {
-                    spawn_image_fetch(ctx, c.avatar_url.clone(), true);
+                    spawn_image_fetch(&ctx.deps(), c.avatar_url.clone(), true);
                 }
             }
             let total_msgs = st.total_message_count();
@@ -1912,18 +2026,18 @@ async fn sync_all_data(
     ctx.emit(AppEvent::SyncStatusChanged("Đã đồng bộ đầy đủ".to_string()));
 }
 
-async fn refresh_pins_and_unreads(ctx: &WorkerCtx, session: &SessionInfo) {
-    if let Ok(pinned) = fetch_pinned_conversations(&ctx.http, session).await {
-        if let Ok(mut st) = ctx.storage.lock() {
+async fn refresh_pins_and_unreads(deps: &WorkerDeps, session: &SessionInfo) {
+    if let Ok(pinned) = fetch_pinned_conversations(&deps.http, session).await {
+        if let Ok(mut st) = deps.storage.lock() {
             let _ = st.set_pinned_conversations(&pinned);
         }
     }
-    if let Ok(unreads) = fetch_unread_marks(&ctx.http, session).await {
-        if let Ok(mut st) = ctx.storage.lock() {
+    if let Ok(unreads) = fetch_unread_marks(&deps.http, session).await {
+        if let Ok(mut st) = deps.storage.lock() {
             st.set_manual_unread_marks(&unreads);
         }
     }
-    let (groups, oneone) = ctx
+    let (groups, oneone) = deps
         .storage
         .lock()
         .ok()
@@ -1941,14 +2055,14 @@ async fn refresh_pins_and_unreads(ctx: &WorkerCtx, session: &SessionInfo) {
             (g, o)
         })
         .unwrap_or_default();
-    if let Ok(entries) = fetch_last_seen(&ctx.http, session, &groups, &oneone).await {
-        if let Ok(st) = ctx.storage.lock() {
+    if let Ok(entries) = fetch_last_seen(&deps.http, session, &groups, &oneone).await {
+        if let Ok(mut st) = deps.storage.lock() {
             for (cid, _pid, _is_grp, last_mid) in entries {
                 st.update_last_seen_msg_id(&cid, &last_mid);
             }
             st.reconcile_unread_counts();
             if let Ok(convs) = st.load_conversations() {
-                ctx.emit(AppEvent::ConversationsLoaded(convs));
+                deps.emit(AppEvent::ConversationsLoaded(convs));
             }
         }
     }
@@ -2001,10 +2115,8 @@ async fn handle_load_older_history(
         if let Ok(v) = l_res {
             collected.extend(v);
         }
-        if let Ok(st) = storage.lock() {
-            for m in &collected {
-                let _ = st.insert_message(m);
-            }
+        if let Ok(mut st) = storage.lock() {
+            let _ = st.insert_messages_batch(&collected);
             st.backfill_missing_sender_names();
             st.reconcile_conversation_timestamps();
             st.reconcile_unread_counts();
@@ -2034,10 +2146,8 @@ async fn handle_load_older_history(
         (repaint)();
     } else if is_send2me {
         if let Ok(cloud) = fetch_cloud_history(&http, &session, &conv_id, &peer_id, false, true, cursor).await {
-            if let Ok(st) = storage.lock() {
-                for m in &cloud {
-                    let _ = st.insert_message(m);
-                }
+            if let Ok(mut st) = storage.lock() {
+                let _ = st.insert_messages_batch(&cloud);
                 st.reconcile_conversation_timestamps();
                 if let Ok(merged) = st.load_messages(&conv_id, 1000) {
                     let _ = event_tx.send(AppEvent::MessagesLoaded {
@@ -2061,7 +2171,7 @@ async fn handle_load_older_history(
         let _ = event_tx.send(AppEvent::HistoryLoadDone { conv_id, added, note });
         (repaint)();
     } else {
-        if let Ok((preloaded, _, clear_unreads)) = fetch_last_messages_preview(
+        if let Ok((mut preloaded, _, clear_unreads)) = fetch_last_messages_preview(
             &http,
             &session,
             &[],
@@ -2072,18 +2182,18 @@ async fn handle_load_older_history(
         )
         .await
         {
-            if let Ok(st) = storage.lock() {
+            if let Ok(mut st) = storage.lock() {
                 for (cid, _pid, _is_grp, last_mid) in clear_unreads {
                     st.update_last_seen_msg_id(&cid, &last_mid);
                 }
-                for mut m in preloaded {
+                for m in &mut preloaded {
                     if !m.is_self && m.sender_name.is_empty() {
                         if let Some(name) = st.get_user_name(&m.sender_id) {
                             m.sender_name = name;
                         }
                     }
-                    let _ = st.insert_message(&m);
                 }
+                let _ = st.insert_messages_batch(&preloaded);
                 st.backfill_missing_sender_names();
                 st.reconcile_conversation_timestamps();
                 st.reconcile_unread_counts();
@@ -2142,6 +2252,9 @@ async fn fetch_self_profile(
         .await
         .map_err(|e| format!("me-v2 HTTP err: {e}"))?;
 
+    if !resp.status().is_success() {
+        return Err(format!("me-v2 HTTP {}", resp.status()));
+    }
     let body = resp.text().await.map_err(|e| format!("me-v2 read err: {e}"))?;
     let root: Value = serde_json::from_str(&body).map_err(|e| format!("me-v2 JSON err: {e}"))?;
     let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
@@ -2202,6 +2315,9 @@ async fn fetch_pinned_conversations(
         .await
         .map_err(|e| format!("pinconvers HTTP err: {e}"))?;
 
+    if !resp.status().is_success() {
+        return Err(format!("pinconvers HTTP {}", resp.status()));
+    }
     let body = resp.text().await.map_err(|e| format!("pinconvers read err: {e}"))?;
     let root: Value = serde_json::from_str(&body).map_err(|e| format!("pinconvers JSON err: {e}"))?;
     if root.get("error_code").and_then(val_to_i64).unwrap_or(-1) != 0 {
@@ -2289,6 +2405,9 @@ async fn fetch_unread_marks(
         .await
         .map_err(|e| format!("getUnreadMark HTTP err: {e}"))?;
 
+    if !resp.status().is_success() {
+        return Err(format!("getUnreadMark HTTP {}", resp.status()));
+    }
     let body = resp.text().await.map_err(|e| format!("getUnreadMark read err: {e}"))?;
     let root: Value = serde_json::from_str(&body).map_err(|e| format!("getUnreadMark JSON err: {e}"))?;
     if root.get("error_code").and_then(val_to_i64).unwrap_or(-1) != 0 {
@@ -2508,6 +2627,9 @@ async fn fetch_last_seen(
         .await
         .map_err(|e| format!("get-last-seen HTTP err: {e}"))?;
 
+    if !resp.status().is_success() {
+        return Err(format!("get-last-seen HTTP {}", resp.status()));
+    }
     let body = resp
         .text()
         .await
@@ -2553,6 +2675,9 @@ async fn fetch_archived_chats(
         .await
         .map_err(|e| format!("archivedchat HTTP err: {e}"))?;
 
+    if !resp.status().is_success() {
+        return Err(format!("archivedchat HTTP {}", resp.status()));
+    }
     let body = resp
         .text()
         .await
@@ -2644,6 +2769,9 @@ async fn fetch_last_messages_preview(
         .await
         .map_err(|e| format!("get-last-msgs HTTP err: {e}"))?;
 
+    if !resp.status().is_success() {
+        return Err(format!("get-last-msgs HTTP {}", resp.status()));
+    }
     let body = resp.text().await.map_err(|e| format!("get-last-msgs read err: {e}"))?;
     let root: Value = serde_json::from_str(&body)
         .map_err(|e| format!("get-last-msgs JSON err ({e}): {body}"))?;
@@ -2720,6 +2848,9 @@ async fn fetch_cloud_history(
         .await
         .map_err(|e| format!("{ep} HTTP err: {e}"))?;
 
+    if !resp.status().is_success() {
+        return Err(format!("{ep} HTTP {}", resp.status()));
+    }
     let body = resp.text().await.map_err(|e| format!("{ep} read err: {e}"))?;
     let root: Value =
         serde_json::from_str(&body).map_err(|e| format!("{ep} JSON err: {e}"))?;
@@ -2780,11 +2911,9 @@ pub fn parse_mediastore_page(
 
     let mut msgs = Vec::with_capacity(arr.len());
     for item in arr {
-        if last_id.is_none() || arr.last().is_some_and(|last| std::ptr::eq(item, last)) {
+        if last_id.is_none() && arr.last().is_some_and(|last| std::ptr::eq(item, last)) {
             if let Some(id_s) = item.get("id").map(val_to_str).filter(|s| !s.is_empty()) {
-                if arr.last().is_some_and(|last| std::ptr::eq(item, last)) {
-                    last_id.get_or_insert(id_s);
-                }
+                last_id = Some(id_s);
             }
         }
         let msg_id = item
@@ -2873,7 +3002,7 @@ pub fn parse_mediastore_page(
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| file_url.as_str());
+                    .unwrap_or(file_url.as_str());
                 ("chat.recommended".to_string(), format!("[Liên kết] {title}"))
             }
             "video" => ("chat.video.msg".to_string(), "[Video]".to_string()),
@@ -2931,6 +3060,9 @@ async fn fetch_group_mediastore_preview(
         .await
         .map_err(|e| format!("mediastore preview HTTP err: {e}"))?;
 
+    if !resp.status().is_success() {
+        return Err(format!("mediastore preview HTTP {}", resp.status()));
+    }
     let body = resp.text().await.map_err(|e| format!("mediastore preview read err: {e}"))?;
     let root: Value = serde_json::from_str(&body)
         .map_err(|e| format!("mediastore preview JSON err: {e}"))?;
@@ -2989,6 +3121,9 @@ async fn fetch_group_mediastore_list_all(
             else {
                 break;
             };
+            if !resp.status().is_success() {
+                break;
+            }
             let body = resp.text().await.unwrap_or_default();
             let Ok(root) = serde_json::from_str::<Value>(&body) else { break };
             if root.get("error_code").and_then(val_to_i64).unwrap_or(-1) != 0 {
@@ -3022,7 +3157,7 @@ async fn fetch_group_mediastore_list_all(
     Ok(all)
 }
 
-async fn resolve_unknown_profiles(ctx: &WorkerCtx, session: &SessionInfo, uids: Vec<String>) {
+async fn resolve_unknown_profiles(deps: &WorkerDeps, session: &SessionInfo, uids: Vec<String>) {
     let domain = session.domain_for("profile", DEFAULT_PROFILE_DOMAIN);
     let url = format!("{domain}/api/social/friend/getprofiles/v2?zpw_ver={API_VERSION}&zpw_type={API_TYPE}");
 
@@ -3043,7 +3178,7 @@ async fn resolve_unknown_profiles(ctx: &WorkerCtx, session: &SessionInfo, uids: 
             "params={}",
             utf8_percent_encode(&enc, NON_ALPHANUMERIC)
         );
-        let Ok(resp) = ctx
+        let Ok(resp) = deps
             .http
             .post(&url)
             .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
@@ -3057,6 +3192,9 @@ async fn resolve_unknown_profiles(ctx: &WorkerCtx, session: &SessionInfo, uids: 
         else {
             continue;
         };
+        if !resp.status().is_success() {
+            continue;
+        }
         let body = resp.text().await.unwrap_or_default();
         let Ok(root) = serde_json::from_str::<Value>(&body) else { continue };
         if root.get("error_code").and_then(val_to_i64).unwrap_or(-1) != 0 {
@@ -3090,20 +3228,20 @@ async fn resolve_unknown_profiles(ctx: &WorkerCtx, session: &SessionInfo, uids: 
                         continue;
                     }
                     profs.push((uid.clone(), name.clone(), avatar.clone()));
-                    if let Ok(st) = ctx.storage.lock() {
+                    if let Ok(st) = deps.storage.lock() {
                         let _ = st.update_conversation_profile(uid, uid, false, &name, &avatar);
                         if let Some(updated) = st.get_conversation(uid) {
-                            ctx.emit(AppEvent::ConversationUpdated(updated));
+                            deps.emit(AppEvent::ConversationUpdated(updated));
                         }
                     }
                     if !avatar.is_empty() {
-                        spawn_image_fetch(ctx, avatar, true);
+                        spawn_image_fetch(deps, avatar, true);
                     }
                 }
             }
         }
         if !profs.is_empty() {
-            if let Ok(mut st) = ctx.storage.lock() {
+            if let Ok(mut st) = deps.storage.lock() {
                 let _ = st.upsert_user_profiles(&profs);
                 st.backfill_missing_sender_names();
             }
@@ -3142,6 +3280,9 @@ async fn fetch_group_detail_and_members(
         .send()
         .await
         .map_err(|e| format!("getgi/v2 HTTP err: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("getgi/v2 HTTP {}", resp.status()));
+    }
     let body = resp.text().await.unwrap_or_default();
     let root: Value = serde_json::from_str(&body).map_err(|e| format!("getgi/v2 JSON err: {e}"))?;
     let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
@@ -3196,34 +3337,48 @@ async fn fetch_group_detail_and_members(
     Ok((name, avatar, members))
 }
 
-async fn resolve_unknown_groups(ctx: &WorkerCtx, session: &SessionInfo, gids: Vec<String>) {
+async fn resolve_unknown_groups(deps: &WorkerDeps, session: &SessionInfo, gids: Vec<String>) {
+    let sem = Arc::new(Semaphore::new(4));
+    let (rtx, mut rrx) = mpsc::unbounded_channel::<(String, String, String, Vec<(String, String, String)>)>();
+
     for raw_gid in gids.into_iter().take(25) {
         let gid = raw_gid.trim_start_matches('g').to_string();
         if gid.is_empty() {
             continue;
         }
-        let Ok((name, avatar, members)) = fetch_group_detail_and_members(&ctx.http, session, &gid).await else {
-            continue;
-        };
+        let sem = sem.clone();
+        let http = deps.http.clone();
+        let sess = session.clone();
+        let rtx = rtx.clone();
+        tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            if let Ok((name, avatar, members)) = fetch_group_detail_and_members(&http, &sess, &gid).await {
+                let _ = rtx.send((gid, name, avatar, members));
+            }
+        });
+    }
+    drop(rtx);
+
+    while let Some((gid, name, avatar, members)) = rrx.recv().await {
         let conv_id = format!("g{gid}");
         if !name.is_empty() || !avatar.is_empty() {
-            ctx.log(format!("[SYNC] Resolved group {conv_id} -> '{name}' ({} mems)", members.len()));
-            if let Ok(st) = ctx.storage.lock() {
+            deps.log(format!("[SYNC] Resolved group {conv_id} -> '{name}' ({} mems)", members.len()));
+            if let Ok(st) = deps.storage.lock() {
                 let _ = st.update_conversation_profile(&conv_id, &gid, true, &name, &avatar);
                 if let Some(updated) = st.get_conversation(&conv_id) {
-                    ctx.emit(AppEvent::ConversationUpdated(updated));
+                    deps.emit(AppEvent::ConversationUpdated(updated));
                 }
             }
             if !avatar.is_empty() {
-                spawn_image_fetch(ctx, avatar, true);
+                spawn_image_fetch(deps, avatar, true);
             }
         }
         if !members.is_empty() {
-            if let Ok(mut st) = ctx.storage.lock() {
+            if let Ok(mut st) = deps.storage.lock() {
                 let _ = st.upsert_user_profiles(&members);
                 if st.backfill_missing_sender_names() > 0 {
                     if let Ok(msgs) = st.load_messages(&conv_id, 500) {
-                        ctx.emit(AppEvent::MessagesLoaded {
+                        deps.emit(AppEvent::MessagesLoaded {
                             conv_id,
                             messages: msgs,
                         });
@@ -3301,7 +3456,7 @@ async fn resolve_stickers_detail(
 
     let mut seen = HashSet::new();
     for (conv_id, msg_id, sid) in stickers {
-        if sid <= 0 || !seen.insert((conv_id.clone(), msg_id.clone(), sid)) {
+        if conv_id.trim().is_empty() || msg_id.trim().is_empty() || sid <= 0 || !seen.insert((conv_id.clone(), msg_id.clone(), sid)) {
             continue;
         }
         let item = if let Some(cached) = ctx.sticker_cache.get(&sid) {
@@ -3324,6 +3479,9 @@ async fn resolve_stickers_detail(
             else {
                 continue;
             };
+            if !resp.status().is_success() {
+                continue;
+            }
             let body = resp.text().await.unwrap_or_default();
             let Ok(root) = serde_json::from_str::<Value>(&body) else { continue };
             if root.get("error_code").and_then(val_to_i64).unwrap_or(-1) != 0 {
@@ -3349,7 +3507,7 @@ async fn resolve_stickers_detail(
                 ctx.emit(AppEvent::MessageUpdated(updated));
             }
         }
-        spawn_image_fetch(ctx, resolved_url, false);
+        spawn_image_fetch(&ctx.deps(), resolved_url, false);
     }
 }
 
@@ -3382,6 +3540,15 @@ async fn handle_load_sticker_pack(ctx: &mut WorkerCtx, session: &SessionInfo, ca
             return;
         }
     };
+    if !resp.status().is_success() {
+        let st = resp.status();
+        ctx.log(format!("[STICKER] Pack {cate_id} HTTP {st}"));
+        ctx.emit(AppEvent::StickerPackLoaded {
+            cate_id,
+            items: Vec::new(),
+        });
+        return;
+    }
     let body = resp.text().await.unwrap_or_default();
     let root: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
@@ -3455,7 +3622,9 @@ async fn fetch_friends(
         .send()
         .await
         .map_err(|e| format!("HTTP err: {e}"))?;
-
+    if !resp.status().is_success() {
+        return Err(format!("Friends HTTP {}", resp.status()));
+    }
     let body = resp.text().await.map_err(|e| format!("Read err: {e}"))?;
     let root: Value = serde_json::from_str(&body).map_err(|e| format!("JSON err: {e}"))?;
     let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
@@ -3526,6 +3695,9 @@ async fn fetch_groups(
         .send()
         .await
         .map_err(|e| format!("HTTP err: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Groups HTTP {}", resp.status()));
+    }
     let body = resp.text().await.map_err(|e| format!("Read err: {e}"))?;
     let root: Value = serde_json::from_str(&body).map_err(|e| format!("JSON err: {e}"))?;
     if root.get("error_code").and_then(val_to_i64).unwrap_or(-1) != 0 {
@@ -3578,6 +3750,9 @@ async fn fetch_groups(
             .send()
             .await
             .map_err(|e| format!("getmg-v2 HTTP err: {e}"))?;
+        if !resp2.status().is_success() {
+            continue;
+        }
         let body2 = resp2.text().await.map_err(|e| format!("getmg read err: {e}"))?;
         let root2: Value =
             serde_json::from_str(&body2).map_err(|e| format!("getmg JSON err: {e}"))?;
@@ -3651,7 +3826,11 @@ async fn post_form_encrypted(
         .send()
         .await
         .map_err(|e| format!("Network err: {e}"))?;
+    let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("HTTP {status}: {body}"));
+    }
     let root: Value =
         serde_json::from_str(&body).map_err(|e| format!("Invalid JSON ({e}): {body}"))?;
     let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
@@ -3673,8 +3852,8 @@ async fn post_form_encrypted(
 }
 
 async fn handle_send_message(
-    ctx: &WorkerCtx,
-    session: &SessionInfo,
+    deps: WorkerDeps,
+    session: SessionInfo,
     conv_id: String,
     peer_id: String,
     is_group: bool,
@@ -3706,7 +3885,7 @@ async fn handle_send_message(
         )
     };
 
-    match post_form_encrypted(&ctx.http, session, &url, &payload).await {
+    match post_form_encrypted(&deps.http, &session, &url, &payload).await {
         Ok(dec) => {
             let id_candidate = dec
                 .get("msgId")
@@ -3733,7 +3912,7 @@ async fn handle_send_message(
                 is_self: true,
                 msg_type: "webchat".to_string(),
             };
-            if let Ok(st) = ctx.storage.lock() {
+            if let Ok(st) = deps.storage.lock() {
                 let _ = st.insert_message(&msg);
                 let _ = st.update_conversation_preview(
                     &conv_id,
@@ -3745,20 +3924,20 @@ async fn handle_send_message(
                     0,
                 );
             }
-            ctx.log(format!("[MSG] Sent text to {conv_id} (msg_id={})", msg.msg_id));
-            ctx.emit(AppEvent::MessageSent(msg));
+            deps.log(format!("[MSG] Sent text to {conv_id} (msg_id={})", msg.msg_id));
+            deps.emit(AppEvent::MessageSent(msg));
         }
         Err(error) => {
-            ctx.log(format!("[MSG] Send failed: {error}"));
-            ctx.emit(AppEvent::SendFailed { conv_id, error });
+            deps.log(format!("[MSG] Send failed: {error}"));
+            deps.emit(AppEvent::SendFailed { conv_id, error });
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_send_photo(
-    ctx: &WorkerCtx,
-    session: &SessionInfo,
+    deps: WorkerDeps,
+    session: SessionInfo,
     conv_id: String,
     peer_id: String,
     is_group: bool,
@@ -3800,7 +3979,7 @@ async fn handle_send_photo(
     let enc = match session_encode_aes(&session.zpw_enk, &payload.to_string()) {
         Ok(s) => s,
         Err(error) => {
-            ctx.emit(AppEvent::SendFailed { conv_id, error });
+            deps.emit(AppEvent::SendFailed { conv_id, error });
             return;
         }
     };
@@ -3813,7 +3992,7 @@ async fn handle_send_photo(
     let (content_type_hdr, body_bytes) =
         build_multipart_file_body("fileContent", &filename, mime, &bytes);
 
-    let resp = match ctx
+    let resp = match deps
         .http
         .post(&url)
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
@@ -3824,7 +4003,7 @@ async fn handle_send_photo(
     {
         Ok(r) => r,
         Err(e) => {
-            ctx.emit(AppEvent::SendFailed {
+            deps.emit(AppEvent::SendFailed {
                 conv_id,
                 error: format!("Photo upload HTTP err: {e}"),
             });
@@ -3832,11 +4011,20 @@ async fn handle_send_photo(
         }
     };
 
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body_err = resp.text().await.unwrap_or_default();
+        deps.emit(AppEvent::SendFailed {
+            conv_id,
+            error: format!("Photo upload HTTP {status}: {body_err}"),
+        });
+        return;
+    }
     let body = resp.text().await.unwrap_or_default();
     let root: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => {
-            ctx.emit(AppEvent::SendFailed {
+            deps.emit(AppEvent::SendFailed {
                 conv_id,
                 error: format!("Photo resp JSON err ({e}): {body}"),
             });
@@ -3846,14 +4034,14 @@ async fn handle_send_photo(
     let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
     if ec != 0 {
         let em = root.get("error_message").and_then(|v| v.as_str()).unwrap_or("Upload failed");
-        ctx.emit(AppEvent::SendFailed {
+        deps.emit(AppEvent::SendFailed {
             conv_id,
             error: format!("Photo upload error_code={ec}: {em}"),
         });
         return;
     }
 
-    let dec = decode_inner_envelope(session, &root);
+    let dec = decode_inner_envelope(&session, &root);
     let d = dec.get("data").unwrap_or(&dec);
     let msg_id = d
         .get("msgId")
@@ -3861,20 +4049,11 @@ async fn handle_send_photo(
         .map(val_to_str)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("local-photo-{client_id}"));
-    let thumb_url = d
-        .get("thumbUrl")
-        .or_else(|| d.get("thumb"))
-        .or_else(|| d.get("normalUrl"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let file_url = d
-        .get("normalUrl")
-        .or_else(|| d.get("hdUrl"))
-        .or_else(|| d.get("finishedUrl"))
-        .and_then(|v| v.as_str())
-        .unwrap_or(&thumb_url)
-        .to_string();
+    let thumb_url = first_valid_url(d, &["thumbUrl", "thumb", "normalUrl"]);
+    let mut file_url = first_valid_url(d, &["normalUrl", "hdUrl", "finishedUrl"]);
+    if file_url.is_empty() {
+        file_url = thumb_url.clone();
+    }
 
     // Also render instant local preview even if server doesn't return thumbUrl immediately.
     let preview_key = if !thumb_url.is_empty() {
@@ -3882,9 +4061,13 @@ async fn handle_send_photo(
     } else {
         format!("local://photo/{msg_id}")
     };
-    if let Ok(dyn_img) = image::load_from_memory(&bytes) {
-        let (pw, ph, rgba) = resize_media_rgba(dyn_img, 260);
-        ctx.emit(AppEvent::ImageReady {
+    let preview_bytes = bytes;
+    if let Ok(Ok((pw, ph, rgba))) = tokio::task::spawn_blocking(move || {
+        image::load_from_memory(&preview_bytes).map(|dyn_img| resize_media_rgba(dyn_img, 260))
+    })
+    .await
+    {
+        deps.emit(AppEvent::ImageReady {
             url: preview_key.clone(),
             width: pw,
             height: ph,
@@ -3914,7 +4097,7 @@ async fn handle_send_photo(
         msg_type: "chat.photo".to_string(),
     };
 
-    if let Ok(st) = ctx.storage.lock() {
+    if let Ok(st) = deps.storage.lock() {
         let _ = st.insert_message(&msg);
         let _ = st.update_conversation_preview(
             &conv_id,
@@ -3926,13 +4109,13 @@ async fn handle_send_photo(
             0,
         );
     }
-    ctx.log(format!("[MEDIA] Photo sent to {conv_id} (msg_id={})", msg.msg_id));
-    ctx.emit(AppEvent::MessageSent(msg));
+    deps.log(format!("[MEDIA] Photo sent to {conv_id} (msg_id={})", msg.msg_id));
+    deps.emit(AppEvent::MessageSent(msg));
 }
 
 async fn handle_send_file(
-    ctx: &WorkerCtx,
-    session: &SessionInfo,
+    deps: WorkerDeps,
+    session: SessionInfo,
     conv_id: String,
     peer_id: String,
     is_group: bool,
@@ -3942,26 +4125,22 @@ async fn handle_send_file(
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "file.bin".to_string());
-    let bytes = match tokio::task::spawn_blocking(move || std::fs::read(&path))
-        .await
-        .unwrap_or(Err(std::io::Error::other("join")))
-    {
+    let read_res = tokio::task::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path).map_err(|e| format!("Không đọc được file: {e}"))?;
+        if meta.len() > 100 * 1024 * 1024 {
+            return Err("File vượt giới hạn 100 MB cho sharefile_full".to_string());
+        }
+        std::fs::read(&path).map_err(|e| format!("Không đọc được file: {e}"))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Lỗi tác vụ đọc file: {e}")));
+    let bytes = match read_res {
         Ok(b) => b,
-        Err(e) => {
-            ctx.emit(AppEvent::SendFailed {
-                conv_id,
-                error: format!("Không đọc được file: {e}"),
-            });
+        Err(error) => {
+            deps.emit(AppEvent::SendFailed { conv_id, error });
             return;
         }
     };
-    if bytes.len() > 100 * 1024 * 1024 {
-        ctx.emit(AppEvent::SendFailed {
-            conv_id,
-            error: "File vượt giới hạn 100 MB cho sharefile_full".to_string(),
-        });
-        return;
-    }
 
     let client_id = now_ms();
     let domain = session.domain_for("file", DEFAULT_FILE_DOMAIN);
@@ -3982,7 +4161,7 @@ async fn handle_send_file(
     let enc = match session_encode_aes(&session.zpw_enk, &payload.to_string()) {
         Ok(s) => s,
         Err(error) => {
-            ctx.emit(AppEvent::SendFailed { conv_id, error });
+            deps.emit(AppEvent::SendFailed { conv_id, error });
             return;
         }
     };
@@ -3994,7 +4173,7 @@ async fn handle_send_file(
     let (content_type_hdr, body_bytes) =
         build_multipart_file_body("fileContent", &filename, mime, &bytes);
 
-    let resp = match ctx
+    let resp = match deps
         .http
         .post(&url)
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
@@ -4005,18 +4184,27 @@ async fn handle_send_file(
     {
         Ok(r) => r,
         Err(e) => {
-            ctx.emit(AppEvent::SendFailed {
+            deps.emit(AppEvent::SendFailed {
                 conv_id,
                 error: format!("File upload HTTP err: {e}"),
             });
             return;
         }
     };
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body_err = resp.text().await.unwrap_or_default();
+        deps.emit(AppEvent::SendFailed {
+            conv_id,
+            error: format!("File upload HTTP {status}: {body_err}"),
+        });
+        return;
+    }
     let body = resp.text().await.unwrap_or_default();
     let root: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
         Err(e) => {
-            ctx.emit(AppEvent::SendFailed {
+            deps.emit(AppEvent::SendFailed {
                 conv_id,
                 error: format!("File resp JSON err ({e}): {body}"),
             });
@@ -4026,14 +4214,14 @@ async fn handle_send_file(
     let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
     if ec != 0 {
         let em = root.get("error_message").and_then(|v| v.as_str()).unwrap_or("Upload failed");
-        ctx.emit(AppEvent::SendFailed {
+        deps.emit(AppEvent::SendFailed {
             conv_id,
             error: format!("File upload error_code={ec}: {em}"),
         });
         return;
     }
 
-    let dec = decode_inner_envelope(session, &root);
+    let dec = decode_inner_envelope(&session, &root);
     let d = dec.get("data").unwrap_or(&dec);
     let msg_id = d
         .get("msgId")
@@ -4041,12 +4229,7 @@ async fn handle_send_file(
         .map(val_to_str)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("local-file-{client_id}"));
-    let file_url = d
-        .get("url")
-        .or_else(|| d.get("href"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let file_url = first_valid_url(d, &["url", "href"]);
 
     let size_kb = (bytes.len() as f64) / 1024.0;
     let content = if size_kb >= 1024.0 {
@@ -4070,7 +4253,7 @@ async fn handle_send_file(
         is_self: true,
         msg_type: "share.file".to_string(),
     };
-    if let Ok(st) = ctx.storage.lock() {
+    if let Ok(st) = deps.storage.lock() {
         let _ = st.insert_message(&msg);
         let _ = st.update_conversation_preview(
             &conv_id,
@@ -4082,13 +4265,13 @@ async fn handle_send_file(
             0,
         );
     }
-    ctx.log(format!("[MEDIA] File '{filename}' sent to {conv_id} (msg_id={})", msg.msg_id));
-    ctx.emit(AppEvent::MessageSent(msg));
+    deps.log(format!("[MEDIA] File '{filename}' sent to {conv_id} (msg_id={})", msg.msg_id));
+    deps.emit(AppEvent::MessageSent(msg));
 }
 
 async fn handle_send_quote(
-    ctx: &WorkerCtx,
-    session: &SessionInfo,
+    deps: WorkerDeps,
+    session: SessionInfo,
     conv_id: String,
     peer_id: String,
     is_group: bool,
@@ -4139,7 +4322,7 @@ async fn handle_send_quote(
         )
     };
 
-    match post_form_encrypted(&ctx.http, session, &url, &payload).await {
+    match post_form_encrypted(&deps.http, &session, &url, &payload).await {
         Ok(dec) => {
             let msg_id = dec
                 .get("msgId")
@@ -4171,7 +4354,7 @@ async fn handle_send_quote(
                 is_self: true,
                 msg_type: "webchat".to_string(),
             };
-            if let Ok(st) = ctx.storage.lock() {
+            if let Ok(st) = deps.storage.lock() {
                 let _ = st.insert_message(&msg);
                 let _ = st.update_conversation_preview(
                     &conv_id,
@@ -4183,20 +4366,20 @@ async fn handle_send_quote(
                     0,
                 );
             }
-            ctx.log(format!("[MSG] Quote sent to {conv_id}"));
-            ctx.emit(AppEvent::MessageSent(msg));
+            deps.log(format!("[MSG] Quote sent to {conv_id}"));
+            deps.emit(AppEvent::MessageSent(msg));
         }
         Err(error) => {
-            ctx.log(format!("[MSG] Quote failed: {error}"));
-            ctx.emit(AppEvent::SendFailed { conv_id, error });
+            deps.log(format!("[MSG] Quote failed: {error}"));
+            deps.emit(AppEvent::SendFailed { conv_id, error });
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_send_reaction(
-    ctx: &WorkerCtx,
-    session: &SessionInfo,
+    deps: WorkerDeps,
+    session: SessionInfo,
     conv_id: String,
     peer_id: String,
     is_group: bool,
@@ -4254,23 +4437,23 @@ async fn handle_send_reaction(
         )
     };
 
-    match post_form_encrypted(&ctx.http, session, &url, &payload).await {
+    match post_form_encrypted(&deps.http, &session, &url, &payload).await {
         Ok(_) => {
             let emoji = reaction_icon_to_emoji(&r_icon, r_type);
-            if let Ok(st) = ctx.storage.lock() {
+            if let Ok(st) = deps.storage.lock() {
                 if let Some(updated) = st.append_message_reaction(&conv_id, &msg_id, emoji) {
-                    ctx.emit(AppEvent::MessageUpdated(updated));
+                    deps.emit(AppEvent::MessageUpdated(updated));
                 }
             }
-            ctx.log(format!("[REACT] Sent {emoji} to {msg_id}"));
+            deps.log(format!("[REACT] Sent {emoji} to {msg_id}"));
         }
-        Err(e) => ctx.log(format!("[REACT] Failed: {e}")),
+        Err(e) => deps.log(format!("[REACT] Failed: {e}")),
     }
 }
 
 async fn handle_undo_message(
-    ctx: &WorkerCtx,
-    session: &SessionInfo,
+    deps: WorkerDeps,
+    session: SessionInfo,
     conv_id: String,
     peer_id: String,
     is_group: bool,
@@ -4309,18 +4492,18 @@ async fn handle_undo_message(
         )
     };
 
-    match post_form_encrypted(&ctx.http, session, &url, &payload).await {
+    match post_form_encrypted(&deps.http, &session, &url, &payload).await {
         Ok(_) => {
-            if let Ok(st) = ctx.storage.lock() {
+            if let Ok(st) = deps.storage.lock() {
                 if let Some(updated) = st.mark_message_undone(&conv_id, &msg_id) {
-                    ctx.emit(AppEvent::MessageUpdated(updated));
+                    deps.emit(AppEvent::MessageUpdated(updated));
                 }
             }
-            ctx.log(format!("[UNDO] Recalled msg {msg_id}"));
+            deps.log(format!("[UNDO] Recalled msg {msg_id}"));
         }
         Err(e) => {
-            ctx.log(format!("[UNDO] Failed: {e}"));
-            ctx.emit(AppEvent::SendFailed { conv_id, error: format!("Thu hồi lỗi: {e}") });
+            deps.log(format!("[UNDO] Failed: {e}"));
+            deps.emit(AppEvent::SendFailed { conv_id, error: format!("Thu hồi lỗi: {e}") });
         }
     }
 }
@@ -4397,8 +4580,8 @@ async fn send_seen_req(
 
 fn map_msg_type_code(msg_type: &str) -> i32 {
     match msg_type {
-        "chat.photo" => 3,
-        "chat.video.msg" => 44,
+        "chat.photo" | "chat.doodle" => 3,
+        "chat.video.msg" | "chat.video.live.msg" => 44,
         "chat.voice" => 31,
         "chat.sticker" => 36,
         "share.file" => 46,
@@ -4408,8 +4591,8 @@ fn map_msg_type_code(msg_type: &str) -> i32 {
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_send_sticker(
-    ctx: &WorkerCtx,
-    session: &SessionInfo,
+    deps: WorkerDeps,
+    session: SessionInfo,
     conv_id: String,
     peer_id: String,
     is_group: bool,
@@ -4417,6 +4600,7 @@ async fn handle_send_sticker(
     cate_id: i64,
     stype: i32,
     preview_url: String,
+    thumb_override: Option<String>,
 ) {
     let client_id = now_ms();
     let (url, payload) = if is_group {
@@ -4449,7 +4633,7 @@ async fn handle_send_sticker(
         )
     };
 
-    match post_form_encrypted(&ctx.http, session, &url, &payload).await {
+    match post_form_encrypted(&deps.http, &session, &url, &payload).await {
         Ok(dec) => {
             let msg_id = dec
                 .get("msgId")
@@ -4457,17 +4641,13 @@ async fn handle_send_sticker(
                 .map(val_to_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("local-stk-{client_id}"));
-            let thumb_url = ctx
-                .sticker_cache
-                .get(&sticker_id)
-                .map(sticker_display_url)
-                .unwrap_or_else(|| {
-                    if !preview_url.is_empty() {
-                        preview_url
-                    } else {
-                        format!("https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid={sticker_id}&size=130")
-                    }
-                });
+            let thumb_url = thumb_override.unwrap_or_else(|| {
+                if !preview_url.is_empty() {
+                    preview_url
+                } else {
+                    format!("https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid={sticker_id}&size=130")
+                }
+            });
             let msg = ChatMessage {
                 msg_id,
                 cli_msg_id: client_id.to_string(),
@@ -4483,7 +4663,7 @@ async fn handle_send_sticker(
                 is_self: true,
                 msg_type: "chat.sticker".to_string(),
             };
-            if let Ok(st) = ctx.storage.lock() {
+            if let Ok(st) = deps.storage.lock() {
                 let _ = st.insert_message(&msg);
                 let _ = st.update_conversation_preview(
                     &conv_id,
@@ -4495,13 +4675,13 @@ async fn handle_send_sticker(
                     0,
                 );
             }
-            spawn_image_fetch(ctx, thumb_url, false);
-            ctx.log(format!("[STICKER] Sent id={sticker_id} to {conv_id}"));
-            ctx.emit(AppEvent::MessageSent(msg));
+            spawn_image_fetch(&deps, thumb_url, false);
+            deps.log(format!("[STICKER] Sent id={sticker_id} to {conv_id}"));
+            deps.emit(AppEvent::MessageSent(msg));
         }
         Err(error) => {
-            ctx.log(format!("[STICKER] Send failed: {error}"));
-            ctx.emit(AppEvent::SendFailed { conv_id, error });
+            deps.log(format!("[STICKER] Send failed: {error}"));
+            deps.emit(AppEvent::SendFailed { conv_id, error });
         }
     }
 }
@@ -4632,6 +4812,7 @@ async fn run_ws_loop(
 
     let backoffs = [2u64, 5, 10, 20, 30];
     let mut attempt = 0usize;
+    let mut authen_rejects = 0u32;
 
     loop {
         if cancel_rx.try_recv().is_ok() {
@@ -4664,7 +4845,6 @@ async fn run_ws_loop(
 
         match tokio_tungstenite::connect_async(req).await {
             Ok((mut ws_stream, resp_http)) => {
-                attempt = 0;
                 emit_log(
                     &event_tx,
                     &repaint,
@@ -4695,8 +4875,16 @@ async fn run_ws_loop(
                                     }
                                 }
                                 let frames = build_queue_pull_frames(&storage, &cached_queues, &bk_cmds);
+                                let mut send_failed = false;
                                 for f in frames {
-                                    let _ = ws_stream.send(Message::Binary(f.into())).await;
+                                    if let Err(e) = ws_stream.send(Message::Binary(f.into())).await {
+                                        emit_log(&event_tx, &repaint, format!("[WS] Repull send error: {e}"));
+                                        send_failed = true;
+                                        break;
+                                    }
+                                }
+                                if send_failed {
+                                    break;
                                 }
                                 emit_log(
                                     &event_tx,
@@ -4737,7 +4925,10 @@ async fn run_ws_loop(
                             };
                             match msg {
                                 Message::Ping(p) => {
-                                    let _ = ws_stream.send(Message::Pong(p)).await;
+                                    if let Err(e) = ws_stream.send(Message::Pong(p)).await {
+                                        emit_log(&event_tx, &repaint, format!("[WS] Pong send error: {e}"));
+                                        break;
+                                    }
                                 }
                                 Message::Close(cf) => {
                                     emit_log(&event_tx, &repaint, format!("[WS] Close frame: {cf:?}"));
@@ -4757,11 +4948,17 @@ async fn run_ws_loop(
                                     let outer_ec = env.get("error_code").and_then(val_to_i64).unwrap_or(0);
                                     if cmd == ws_cmd::AUTHEN {
                                         if outer_ec != 0 {
+                                            authen_rejects += 1;
                                             emit_log(
                                                 &event_tx,
                                                 &repaint,
-                                                format!("[WS] AUTHEN rejected (error_code={outer_ec})"),
+                                                format!("[WS] AUTHEN rejected (error_code={outer_ec}, count={authen_rejects})"),
                                             );
+                                            if authen_rejects >= 3 {
+                                                emit(AppEvent::WsStatusChanged(WsStatus::Error(
+                                                    "Phiên hết hạn — hãy đăng xuất và quét QR lại".to_string(),
+                                                )));
+                                            }
                                             break;
                                         }
                                         if let Some(k) = env.get("key").and_then(|v| v.as_str()) {
@@ -4783,6 +4980,9 @@ async fn run_ws_loop(
                                                 Ok(dec) => serde_json::from_str::<Value>(&dec).unwrap_or(Value::String(dec)),
                                                 Err(e) => {
                                                     emit_log(&event_tx, &repaint, format!("[WS] cmd={cmd} decrypt err: {e}"));
+                                                    if cmd == ws_cmd::AUTHEN {
+                                                        break;
+                                                    }
                                                     continue;
                                                 }
                                             }
@@ -4792,6 +4992,8 @@ async fn run_ws_loop(
                                     };
 
                                     if cmd == ws_cmd::AUTHEN {
+                                        attempt = 0;
+                                        authen_rejects = 0;
                                         authenticated = true;
                                         emit(AppEvent::WsStatusChanged(WsStatus::Connected));
                                         emit_log(&event_tx, &repaint, "[WS] AUTHEN OK — Realtime active!");
@@ -4834,8 +5036,16 @@ async fn run_ws_loop(
                                         );
                                         cached_queues = qlist.into_iter().chain(cqlist.into_iter()).collect();
                                         let frames = build_queue_pull_frames(&storage, &cached_queues, &bk_cmds);
+                                        let mut send_failed = false;
                                         for f in frames {
-                                            let _ = ws_stream.send(Message::Binary(f.into())).await;
+                                            if let Err(e) = ws_stream.send(Message::Binary(f.into())).await {
+                                                emit_log(&event_tx, &repaint, format!("[WS] Pull send error: {e}"));
+                                                send_failed = true;
+                                                break;
+                                            }
+                                        }
+                                        if send_failed {
+                                            break;
                                         }
                                         continue;
                                     }
@@ -4859,7 +5069,7 @@ async fn run_ws_loop(
                                             clear_ids.push(cid);
                                         }
                                         if !clear_ids.is_empty() {
-                                            if let Ok(st) = storage.lock() {
+                                            if let Ok(mut st) = storage.lock() {
                                                 for (cid, lmid) in seen_updates {
                                                     st.update_last_seen_msg_id(&cid, &lmid);
                                                 }
@@ -4880,7 +5090,7 @@ async fn run_ws_loop(
                                         let inner = decode_inner_envelope(&session, &data_field);
                                         let updates = extract_status_seen_updates(&inner, is_grp, &session.uid);
                                         if !updates.is_empty() {
-                                            if let Ok(st) = storage.lock() {
+                                            if let Ok(mut st) = storage.lock() {
                                                 for (cid, lmid) in updates {
                                                     st.update_last_seen_msg_id(&cid, &lmid);
                                                 }
@@ -4898,6 +5108,7 @@ async fn run_ws_loop(
                                         || cmd == ws_cmd::CTRL_PUSH_REACT
                                         || cmd == ws_cmd::CTRL_PULL_REACT
                                         || cmd == ws_cmd::CTRL_PULL_REACT_BIG_GR
+                                        || cmd == ws_cmd::CTRL_PUSH_CLEAR_REACT
                                         || cmd == ws_cmd::CTRL_PUSH_CTRL
                                         || cmd == ws_cmd::CTRL_PULL_CTRL;
 
@@ -4925,7 +5136,10 @@ async fn run_ws_loop(
                                                     let f = build_queue_continuation_frame(
                                                         &storage, cmd, sub_cmd, last_id,
                                                     );
-                                                    let _ = ws_stream.send(Message::Binary(f.into())).await;
+                                                    if let Err(e) = ws_stream.send(Message::Binary(f.into())).await {
+                                                        emit_log(&event_tx, &repaint, format!("[WS] Ctrl continuation send error: {e}"));
+                                                        break;
+                                                    }
                                                 }
                                             }
                                         }
@@ -4960,7 +5174,7 @@ async fn run_ws_loop(
                                                     }
                                                 }
                                             }
-                                            if let Ok(st) = storage.lock() {
+                                            if let Ok(mut st) = storage.lock() {
                                                 st.reconcile_conversation_timestamps();
                                                 st.reconcile_unread_counts();
                                                 if let Ok(convs) = st.load_conversations() {
@@ -4975,7 +5189,10 @@ async fn run_ws_loop(
                                                         let f = build_queue_continuation_frame(
                                                             &storage, cmd, sub_cmd, last_id,
                                                         );
-                                                        let _ = ws_stream.send(Message::Binary(f.into())).await;
+                                                        if let Err(e) = ws_stream.send(Message::Binary(f.into())).await {
+                                                            emit_log(&event_tx, &repaint, format!("[WS] Offline continuation send error: {e}"));
+                                                            break;
+                                                        }
                                                     }
                                                 }
                                             } else {
@@ -4997,9 +5214,11 @@ async fn run_ws_loop(
 
         let wait_s = backoffs[attempt.min(backoffs.len() - 1)];
         attempt += 1;
-        emit(AppEvent::WsStatusChanged(WsStatus::Error(format!(
-            "Mất kết nối, thử lại sau {wait_s}s..."
-        ))));
+        if authen_rejects < 3 {
+            emit(AppEvent::WsStatusChanged(WsStatus::Error(format!(
+                "Mất kết nối, thử lại sau {wait_s}s..."
+            ))));
+        }
         tokio::select! {
             _ = &mut cancel_rx => return,
             _ = tokio::time::sleep(Duration::from_secs(wait_s)) => {}
@@ -5064,7 +5283,7 @@ fn process_control_frame(
 
     let clear_entries = parse_clear_unreads_entries(root);
     if !clear_entries.is_empty() {
-        if let Ok(st) = storage.lock() {
+        if let Ok(mut st) = storage.lock() {
             for (cid, _pid, _is_grp, lmid) in clear_entries {
                 st.update_last_seen_msg_id(&cid, &lmid);
             }
@@ -5076,14 +5295,26 @@ fn process_control_frame(
         }
     }
 
-    for list_key in ["reacts", "reactGroups"] {
+    for (list_key, is_group, is_clear) in [
+        ("reacts", false, false),
+        ("reactGroups", true, false),
+        ("clearReacts", false, true),
+        ("clearReactGroups", true, true),
+    ] {
         if let Some(arr) = root.get(list_key).and_then(|v| v.as_array()) {
-            let is_group = list_key == "reactGroups";
             for r in arr {
-                let to_uid = r.get("toUid").or_else(|| r.get("idTo")).map(val_to_str).unwrap_or_default();
+                let to_uid = r
+                    .get("toUid")
+                    .or_else(|| r.get("idTo"))
+                    .map(val_to_str)
+                    .unwrap_or_default();
                 let from_uid = r.get("fromUid").map(val_to_str).unwrap_or_default();
                 let conv_id = if is_group {
-                    if to_uid.starts_with('g') { to_uid } else { format!("g{to_uid}") }
+                    if to_uid.starts_with('g') {
+                        to_uid
+                    } else {
+                        format!("g{to_uid}")
+                    }
                 } else if from_uid == session.uid || from_uid == "0" {
                     to_uid
                 } else {
@@ -5092,24 +5323,35 @@ fn process_control_frame(
                 if conv_id.is_empty() {
                     continue;
                 }
-                if let Some(params_val) = r.get("content").and_then(|c| c.get("params")).or_else(|| r.get("content")) {
-                    let parsed = match params_val {
-                        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
-                        other => other.clone(),
-                    };
-                    let r_icon = parsed.get("rIcon").and_then(|v| v.as_str()).unwrap_or("");
-                    let r_type = parsed.get("rType").and_then(val_to_i64).unwrap_or(3) as i32;
-                    let emoji = reaction_icon_to_emoji(r_icon, r_type);
-                    if let Some(rmsg) = parsed.get("rMsg").and_then(|v| v.as_array()) {
-                        for target in rmsg {
-                            let mid = target.get("gMsgID").map(val_to_str).filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| target.get("cMsgID").map(val_to_str).unwrap_or_default());
-                            if !mid.is_empty() {
-                                if let Ok(st) = storage.lock() {
-                                    if let Some(updated) = st.append_message_reaction(&conv_id, &mid, emoji) {
-                                        let _ = event_tx.send(AppEvent::MessageUpdated(updated));
-                                        (repaint)();
-                                    }
+                let params_val = r
+                    .get("content")
+                    .and_then(|c| c.get("params"))
+                    .or_else(|| r.get("content"))
+                    .unwrap_or(r);
+                let parsed = match params_val {
+                    Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+                    other => other.clone(),
+                };
+                let r_icon = parsed.get("rIcon").and_then(|v| v.as_str()).unwrap_or("");
+                let r_type = parsed.get("rType").and_then(val_to_i64).unwrap_or(3) as i32;
+                let emoji = reaction_icon_to_emoji(r_icon, r_type);
+                if let Some(rmsg) = parsed.get("rMsg").and_then(|v| v.as_array()) {
+                    for target in rmsg {
+                        let mid = target
+                            .get("gMsgID")
+                            .map(val_to_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| target.get("cMsgID").map(val_to_str).unwrap_or_default());
+                        if !mid.is_empty() {
+                            if let Ok(st) = storage.lock() {
+                                let updated = if is_clear {
+                                    st.clear_message_reactions(&conv_id, &mid)
+                                } else {
+                                    st.append_message_reaction(&conv_id, &mid, emoji)
+                                };
+                                if let Some(updated) = updated {
+                                    let _ = event_tx.send(AppEvent::MessageUpdated(updated));
+                                    (repaint)();
                                 }
                             }
                         }
@@ -5463,7 +5705,7 @@ fn process_incoming_push(
     }
 
     if (had_extracted || !seen_updates.is_empty()) && !is_offline_batch {
-        if let Ok(st) = storage.lock() {
+        if let Ok(mut st) = storage.lock() {
             st.reconcile_unread_counts();
             if let Ok(convs) = st.load_conversations() {
                 let _ = event_tx.send(AppEvent::ConversationsLoaded(convs));
@@ -5850,41 +6092,81 @@ fn parse_znoise_response(
     dec_val: &Value,
     plain_uids: &[u64],
     plain_gids: &[u64],
-    existing_groups: &HashSet<String>,
-) -> HashMap<String, String> {
-    let mut out = HashMap::new();
+) -> Result<ZNoiseMap, String> {
+    let mut out = ZNoiseMap::default();
     let inner = unwrap_zalo_json_layers(dec_val.clone());
 
-    if let Some(arr) = inner.get("fids").and_then(|v| v.as_array()) {
-        for (plain, noise_val) in plain_uids.iter().zip(arr.iter()) {
-            let noise = val_to_str(noise_val);
-            if noise.is_empty() || noise == "0" {
-                continue;
+    match inner.get("fids") {
+        Some(Value::Array(arr)) => {
+            if arr.len() != plain_uids.len() {
+                return Err(format!(
+                    "znoise fids len mismatch: expected {}, got {}",
+                    plain_uids.len(),
+                    arr.len()
+                ));
             }
-            let as_group = format!("g{noise}");
-            let mapped = if existing_groups.contains(&as_group) {
-                as_group
-            } else {
-                noise
-            };
-            out.insert(plain.to_string(), mapped);
-        }
-    }
-    if let Some(arr) = inner.get("gids").and_then(|v| v.as_array()) {
-        for (plain, noise_val) in plain_gids.iter().zip(arr.iter()) {
-            let noise = val_to_str(noise_val);
-            if noise.is_empty() || noise == "0" {
-                continue;
+            for (plain, noise_val) in plain_uids.iter().zip(arr.iter()) {
+                let noise = val_to_str(noise_val);
+                if !noise.is_empty() && noise != "0" {
+                    out.uid_map.insert(plain.to_string(), noise);
+                }
             }
-            let mapped = if noise.starts_with('g') {
-                noise
-            } else {
-                format!("g{noise}")
-            };
-            out.insert(plain.to_string(), mapped);
         }
+        Some(Value::Object(map)) => {
+            for (plain, noise_val) in map {
+                let noise = val_to_str(noise_val);
+                if !noise.is_empty() && noise != "0" {
+                    out.uid_map.insert(plain.clone(), noise);
+                }
+            }
+        }
+        _ if !plain_uids.is_empty() => {
+            return Err("znoise response missing fids".to_string());
+        }
+        _ => {}
     }
-    out
+
+    match inner.get("gids") {
+        Some(Value::Array(arr)) => {
+            if arr.len() != plain_gids.len() {
+                return Err(format!(
+                    "znoise gids len mismatch: expected {}, got {}",
+                    plain_gids.len(),
+                    arr.len()
+                ));
+            }
+            for (plain, noise_val) in plain_gids.iter().zip(arr.iter()) {
+                let noise = val_to_str(noise_val);
+                if !noise.is_empty() && noise != "0" {
+                    let mapped = if noise.starts_with('g') {
+                        noise
+                    } else {
+                        format!("g{noise}")
+                    };
+                    out.gid_map.insert(plain.to_string(), mapped);
+                }
+            }
+        }
+        Some(Value::Object(map)) => {
+            for (plain, noise_val) in map {
+                let noise = val_to_str(noise_val);
+                if !noise.is_empty() && noise != "0" {
+                    let mapped = if noise.starts_with('g') {
+                        noise
+                    } else {
+                        format!("g{noise}")
+                    };
+                    out.gid_map.insert(plain.clone(), mapped);
+                }
+            }
+        }
+        _ if !plain_gids.is_empty() => {
+            return Err("znoise response missing gids".to_string());
+        }
+        _ => {}
+    }
+
+    Ok(out)
 }
 
 async fn fetch_znoise_map(
@@ -5892,9 +6174,8 @@ async fn fetch_znoise_map(
     session: &SessionInfo,
     plain_uids: &[u64],
     plain_gids: &[u64],
-    existing_groups: &HashSet<String>,
-) -> Result<HashMap<String, String>, String> {
-    let mut all_mapped = HashMap::new();
+) -> Result<ZNoiseMap, String> {
+    let mut all_mapped = ZNoiseMap::default();
     let mut uid_idx = 0usize;
     let mut gid_idx = 0usize;
 
@@ -5926,6 +6207,9 @@ async fn fetch_znoise_map(
             .send()
             .await
             .map_err(|e| format!("znoise HTTP err: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("znoise HTTP {}", resp.status()));
+        }
         let body = resp.text().await.map_err(|e| format!("znoise read err: {e}"))?;
         let root: Value =
             serde_json::from_str(&body).map_err(|e| format!("znoise JSON err: {e}"))?;
@@ -5941,8 +6225,9 @@ async fn fetch_znoise_map(
             Some(other) => other.clone(),
             None => Value::Null,
         };
-        let batch_map = parse_znoise_response(&dec_val, uid_slice, gid_slice, existing_groups);
-        all_mapped.extend(batch_map);
+        let batch_map = parse_znoise_response(&dec_val, uid_slice, gid_slice)?;
+        all_mapped.uid_map.extend(batch_map.uid_map);
+        all_mapped.gid_map.extend(batch_map.gid_map);
     }
 
     Ok(all_mapped)
@@ -6018,33 +6303,58 @@ async fn start_mobile_sync(
 
     match resp {
         Ok(r) => {
+            let status = r.status();
             let body = r.text().await.unwrap_or_default();
-            if let Ok(root) = serde_json::from_str::<Value>(&body) {
-                let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(0);
-                if ec != 0 {
-                    let em = root
-                        .get("error_message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Unknown error");
-                    ctx.log(format!("[MOBILE-SYNC] pull_mobile_msg error_code={ec}: {em}"));
-                    if is_auto {
-                        // Auto-sync failed (e.g. temp_key expired); fall back cleanly so user isn't stuck
-                        ctx.mobile_sync = None;
-                        ctx.emit(AppEvent::MobileSyncProgress {
-                            active: false,
-                            message: String::new(),
-                        });
+            if !status.is_success() {
+                ctx.log(format!("[MOBILE-SYNC] pull_mobile_msg HTTP {status}: {body}"));
+                ctx.mobile_sync = None;
+                ctx.emit(AppEvent::MobileSyncProgress {
+                    active: false,
+                    message: if is_auto {
+                        String::new()
                     } else {
-                        ctx.mobile_sync = None;
-                        ctx.emit(AppEvent::MobileSyncProgress {
-                            active: false,
-                            message: format!("Không thể gửi yêu cầu đồng bộ ĐT (mã {ec}: {em})."),
-                        });
-                    }
+                        format!("Lỗi HTTP {status} khi gửi yêu cầu đồng bộ ĐT.")
+                    },
+                });
+                return;
+            }
+            let root: Value = match serde_json::from_str(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    ctx.log(format!("[MOBILE-SYNC] pull_mobile_msg non-JSON response: {e}"));
+                    ctx.mobile_sync = None;
+                    ctx.emit(AppEvent::MobileSyncProgress {
+                        active: false,
+                        message: if is_auto {
+                            String::new()
+                        } else {
+                            format!("Phản hồi đồng bộ ĐT không hợp lệ: {e}")
+                        },
+                    });
                     return;
                 }
+            };
+            let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
+            if ec != 0 {
+                let em = root
+                    .get("error_message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Unknown error");
+                ctx.log(format!("[MOBILE-SYNC] pull_mobile_msg error_code={ec}: {em}"));
+                ctx.mobile_sync = None;
+                ctx.emit(AppEvent::MobileSyncProgress {
+                    active: false,
+                    message: if is_auto {
+                        String::new()
+                    } else {
+                        format!("Không thể gửi yêu cầu đồng bộ ĐT (mã {ec}: {em}).")
+                    },
+                });
+                return;
             }
-            ctx.log(format!("[MOBILE-SYNC] pull_mobile_msg accepted (auto={is_auto}, pc_name={pc_name})"));
+            ctx.log(format!(
+                "[MOBILE-SYNC] pull_mobile_msg accepted (auto={is_auto}, pc_name={pc_name})"
+            ));
         }
         Err(e) => {
             ctx.log(format!("[MOBILE-SYNC] pull_mobile_msg HTTP err: {e}"));
@@ -6169,6 +6479,12 @@ fn handle_mobile_sync_backup_ready(
             (repaint)();
             return;
         }
+        let Ok(parsed_url) = reqwest::Url::parse(&info.url) else {
+            return finish_err("URL tải bản sao lưu không hợp lệ.".to_string());
+        };
+        if parsed_url.scheme() != "https" {
+            return finish_err("Từ chối tải bản sao lưu qua kết nối không phải HTTPS.".to_string());
+        }
 
         let _ = event_tx.send(AppEvent::MobileSyncProgress {
             active: true,
@@ -6179,13 +6495,11 @@ fn handle_mobile_sync_backup_ready(
         });
         (repaint)();
 
-        let resp = match http
-            .get(&info.url)
-            .header(reqwest::header::COOKIE, format!("zpw_sek={}", sess.zpw_sek))
-            .timeout(Duration::from_secs(180))
-            .send()
-            .await
-        {
+        let mut dl_req = http.get(&info.url).timeout(Duration::from_secs(180));
+        if is_allowed_zalo_cookie_url(&info.url) {
+            dl_req = dl_req.header(reqwest::header::COOKIE, format!("zpw_sek={}", sess.zpw_sek));
+        }
+        let resp = match dl_req.send().await {
             Ok(r) => r,
             Err(e) => return finish_err(format!("Tải bản sao lưu thất bại: {e}")),
         };
@@ -6196,6 +6510,21 @@ fn handle_mobile_sync_backup_ready(
             Ok(b) => b.to_vec(),
             Err(e) => return finish_err(format!("Đọc dữ liệu sao lưu thất bại: {e}")),
         };
+        let expected_md5 = info.checksum.trim().to_ascii_lowercase();
+        if expected_md5.len() == 32 && expected_md5.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let actual_md5 = format!("{:x}", Md5::digest(&enc_bytes));
+            if actual_md5 != expected_md5 {
+                emit_log(
+                    &event_tx,
+                    &repaint,
+                    format!(
+                        "[MOBILE-SYNC] WARNING: Backup MD5 mismatch (expected={expected_md5}, actual={actual_md5})"
+                    ),
+                );
+            } else {
+                emit_log(&event_tx, &repaint, "[MOBILE-SYNC] Backup MD5 checksum verified");
+            }
+        }
         emit_log(
             &event_tx,
             &repaint,
@@ -6214,14 +6543,13 @@ fn handle_mobile_sync_backup_ready(
         };
 
         let db_format = info.db_format;
-        let work_dir = Storage::data_dir().join("mobile_sync_work");
         let raw_rows_res = tokio::task::spawn_blocking(move || {
             if db_format == 0 {
                 let db_bytes = decrypt_and_extract_v0(&enc_bytes, &raw_aes_key)?;
-                extract_raw_rows_v0(&db_bytes, &work_dir)
+                extract_raw_rows_v0(&db_bytes)
             } else {
                 let files = decrypt_and_extract_v2(&enc_bytes, &raw_aes_key)?;
-                extract_raw_rows_v1(&files, &work_dir)
+                extract_raw_rows_v1(&files)
             }
         })
         .await;
@@ -6266,19 +6594,6 @@ fn handle_mobile_sync_backup_ready(
         let plain_uids: Vec<u64> = uid_set.into_iter().collect();
         let plain_gids: Vec<u64> = gid_set.into_iter().collect();
 
-        let existing_groups: HashSet<String> = storage
-            .lock()
-            .ok()
-            .and_then(|st| st.load_conversations().ok())
-            .map(|convs| {
-                convs
-                    .into_iter()
-                    .filter(|c| c.is_group)
-                    .map(|c| c.id)
-                    .collect()
-            })
-            .unwrap_or_default();
-
         let _ = event_tx.send(AppEvent::MobileSyncProgress {
             active: true,
             message: format!(
@@ -6288,20 +6603,12 @@ fn handle_mobile_sync_backup_ready(
         });
         (repaint)();
 
-        let mut noise_map = match fetch_znoise_map(
-            &http,
-            &sess,
-            &plain_uids,
-            &plain_gids,
-            &existing_groups,
-        )
-        .await
-        {
+        let mut noise_map = match fetch_znoise_map(&http, &sess, &plain_uids, &plain_gids).await {
             Ok(m) => m,
             Err(e) => return finish_err(format!("Ánh xạ /api/znoise thất bại: {e}")),
         };
         if !info.raw_uid.is_empty() {
-            noise_map.insert(info.raw_uid.clone(), sess.uid.clone());
+            noise_map.uid_map.insert(info.raw_uid.clone(), sess.uid.clone());
         }
 
         let converted = convert_cross_msgs_to_chat_messages(
@@ -6344,7 +6651,7 @@ fn handle_mobile_sync_backup_ready(
                 }
             }
             if let Ok(convs) = st.load_conversations() {
-                for c in convs.iter().take(12) {
+                for c in convs.iter().take(50) {
                     if touched_convs.contains(&c.id) {
                         if let Ok(msgs) = st.load_messages(&c.id, 500) {
                             let _ = event_tx.send(AppEvent::MessagesLoaded {
@@ -6684,8 +6991,6 @@ mod tests {
 
     #[test]
     fn parse_znoise_and_syncmsg_info_handle_uids_gids_and_db_info() {
-        let mut existing_groups = HashSet::new();
-        existing_groups.insert("g8888".to_string());
         let zresp = json!({
             "error_code": 0,
             "data": {
@@ -6693,11 +6998,11 @@ mod tests {
                 "gids": ["9002", "g9003"]
             }
         });
-        let map = parse_znoise_response(&zresp, &[11, 22], &[33, 44], &existing_groups);
-        assert_eq!(map.get("11").map(String::as_str), Some("7001"));
-        assert_eq!(map.get("22").map(String::as_str), Some("g8888"));
-        assert_eq!(map.get("33").map(String::as_str), Some("g9002"));
-        assert_eq!(map.get("44").map(String::as_str), Some("g9003"));
+        let map = parse_znoise_response(&zresp, &[11, 22], &[33, 44]).unwrap();
+        assert_eq!(map.uid_map.get("11").map(String::as_str), Some("7001"));
+        assert_eq!(map.uid_map.get("22").map(String::as_str), Some("8888"));
+        assert_eq!(map.gid_map.get("33").map(String::as_str), Some("g9002"));
+        assert_eq!(map.gid_map.get("44").map(String::as_str), Some("g9003"));
 
         let sync_data = json!({
             "uid": 123456,
@@ -6713,5 +7018,54 @@ mod tests {
         assert_eq!(info.msg_thread, 12);
         assert_eq!(info.msg_total, 340);
         assert_eq!(info.checksum, "abcd");
+    }
+
+    #[test]
+    fn parse_znoise_rejects_mismatched_lengths() {
+        let zresp = json!({
+            "error_code": 0,
+            "data": {
+                "fids": ["7001"],
+                "gids": []
+            }
+        });
+        let err = parse_znoise_response(&zresp, &[11, 22], &[]).unwrap_err();
+        assert!(err.contains("mismatch"), "got: {err}");
+    }
+
+    #[test]
+    fn format_duration_ms_rounds_cleanly() {
+        assert_eq!(format_duration_ms(0), "");
+        assert_eq!(format_duration_ms(499), "0:01");
+        assert_eq!(format_duration_ms(500), "0:01");
+        assert_eq!(format_duration_ms(1_499), "0:01");
+        assert_eq!(format_duration_ms(1_500), "0:02");
+        assert_eq!(format_duration_ms(65_400), "1:05");
+        assert_eq!(format_duration_ms(65_600), "1:06");
+    }
+
+    #[test]
+    fn is_allowed_zalo_cookie_url_restricts_to_zalo_https() {
+        assert!(is_allowed_zalo_cookie_url("https://f21-zpc.zdn.vn/backup.enc"));
+        assert!(is_allowed_zalo_cookie_url("https://files.chat.zalo.me/x"));
+        assert!(!is_allowed_zalo_cookie_url("http://f21-zpc.zdn.vn/backup.enc"));
+        assert!(!is_allowed_zalo_cookie_url("https://evil.example/backup.enc"));
+        assert!(!is_allowed_zalo_cookie_url("https://zalo.me.evil.com/backup.enc"));
+    }
+
+    #[test]
+    fn multipart_header_strips_crlf_injection() {
+        let (_ct, body) = build_multipart_file_body(
+            "fileContent",
+            "evil\"\r\nX-Injected: 1\nnext.png",
+            "image/png",
+            b"abc",
+        );
+        let head = String::from_utf8_lossy(&body);
+        let first_lines: Vec<&str> = head.lines().take(3).collect();
+        assert_eq!(first_lines.len(), 3);
+        assert!(first_lines[1].starts_with("Content-Disposition: form-data;"));
+        assert!(first_lines[1].contains("filename=\"evil___X-Injected: 1_next.png\""));
+        assert_eq!(first_lines[2], "Content-Type: image/png");
     }
 }

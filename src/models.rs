@@ -163,7 +163,7 @@ pub enum UiCommand {
         peer_id: String,
         is_group: bool,
         text: String,
-        target: ChatMessage,
+        target: Box<ChatMessage>,
     },
     SendReaction {
         conv_id: String,

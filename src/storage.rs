@@ -145,6 +145,7 @@ impl Storage {
                 "
                 PRAGMA journal_mode = WAL;
                 PRAGMA synchronous = NORMAL;
+                PRAGMA busy_timeout = 5000;
                 CREATE TABLE IF NOT EXISTS kv (
                     k TEXT PRIMARY KEY,
                     v TEXT NOT NULL
@@ -265,6 +266,18 @@ impl Storage {
             .execute("DELETE FROM kv WHERE k LIKE 'ws_last_%' OR k LIKE 'ws_pre_%'", [])
             .map_err(|e| format!("reset cursors: {e}"))?;
         Ok(())
+    }
+
+    pub fn clear_account_data(&mut self) -> Result<(), String> {
+        let tx = self.conn.transaction().map_err(|e| format!("tx clear_acct: {e}"))?;
+        tx.execute_batch(
+            "DELETE FROM messages;
+             DELETE FROM conversations;
+             DELETE FROM user_profiles;
+             DELETE FROM kv WHERE k IN ('zpw_sek', 'uid', 'display_name', 'self_avatar_url', 'send2me_id') OR k LIKE 'ws_last_%' OR k LIKE 'ws_pre_%';",
+        )
+        .map_err(|e| format!("clear_account_data: {e}"))?;
+        tx.commit().map_err(|e| format!("commit clear_acct: {e}"))
     }
 
     pub fn upsert_user_profiles(&mut self, profiles: &[(String, String, String)]) -> Result<(), String> {
@@ -419,7 +432,7 @@ impl Storage {
                 (SELECT m.content FROM messages m
                  WHERE m.conv_id = conversations.id
                  ORDER BY m.timestamp_ms DESC,
-                          CASE WHEN m.msg_id GLOB '[0-9]*' THEN CAST(m.msg_id AS INTEGER) ELSE 0 END DESC,
+                          CASE WHEN m.msg_id != '' AND m.msg_id NOT GLOB '*[^0-9]*' THEN CAST(m.msg_id AS INTEGER) ELSE 0 END DESC,
                           m.msg_id DESC
                  LIMIT 1),
                 CASE
@@ -480,9 +493,12 @@ impl Storage {
         self.reconcile_unread_counts();
     }
 
-    pub fn reconcile_unread_counts(&self) {
+    pub fn reconcile_unread_counts(&mut self) {
+        let Ok(tx) = self.conn.transaction() else {
+            return;
+        };
         let rows: Vec<(String, String, i32, i32)> = {
-            let Ok(mut stmt) = self.conn.prepare(
+            let Ok(mut stmt) = tx.prepare(
                 "SELECT id, last_seen_msg_id, manual_unread, unread_count FROM conversations",
             ) else {
                 return;
@@ -495,45 +511,46 @@ impl Storage {
             mapped.filter_map(Result::ok).collect()
         };
 
-        for (conv_id, last_seen, manual_unread, cur_unread) in rows {
-            if !last_seen.is_empty() && last_seen != "0" {
-                let incoming_ids: Vec<String> = {
-                    let Ok(mut stmt) = self.conn.prepare(
-                        "SELECT msg_id FROM messages WHERE conv_id = ?1 AND is_self = 0",
-                    ) else {
+        {
+            let Ok(mut sel_stmt) = tx.prepare(
+                "SELECT msg_id FROM messages WHERE conv_id = ?1 AND is_self = 0",
+            ) else {
+                return;
+            };
+            let Ok(mut upd_stmt) = tx.prepare(
+                "UPDATE conversations SET unread_count = ?2 WHERE id = ?1",
+            ) else {
+                return;
+            };
+
+            for (conv_id, last_seen, manual_unread, cur_unread) in rows {
+                if !last_seen.is_empty() && last_seen != "0" {
+                    let Ok(mapped) = sel_stmt.query_map(params![&conv_id], |r| r.get::<_, String>(0)) else {
                         continue;
                     };
-                    let Ok(mapped) = stmt.query_map(params![&conv_id], |r| r.get(0)) else {
-                        continue;
+                    let newer_count = mapped
+                        .flatten()
+                        .filter(|mid| {
+                            !mid.is_empty()
+                                && mid.chars().all(|c| c.is_ascii_digit())
+                                && compare_zalo_msg_id(mid, &last_seen) == Ordering::Greater
+                        })
+                        .count() as i32;
+                    let final_unread = if manual_unread != 0 {
+                        newer_count.max(1)
+                    } else {
+                        newer_count
                     };
-                    mapped.filter_map(Result::ok).collect()
-                };
-                let newer_count = incoming_ids
-                    .iter()
-                    .filter(|mid| {
-                        !mid.is_empty()
-                            && mid.chars().all(|c| c.is_ascii_digit())
-                            && compare_zalo_msg_id(mid, &last_seen) == Ordering::Greater
-                    })
-                    .count() as i32;
-                let final_unread = if manual_unread != 0 {
-                    newer_count.max(1)
-                } else {
-                    newer_count
-                };
-                let _ = self.conn.execute(
-                    "UPDATE conversations SET unread_count = ?2 WHERE id = ?1",
-                    params![conv_id, final_unread],
-                );
-            } else if manual_unread != 0 && cur_unread < 1 {
-                let _ = self.conn.execute(
-                    "UPDATE conversations SET unread_count = 1 WHERE id = ?1",
-                    params![conv_id],
-                );
+                    let _ = upd_stmt.execute(params![conv_id, final_unread]);
+                } else if manual_unread != 0 && cur_unread < 1 {
+                    let _ = upd_stmt.execute(params![conv_id, 1i32]);
+                }
             }
         }
+        let _ = tx.commit();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_conversation_preview(
         &self,
         conv_id: &str,
@@ -634,10 +651,10 @@ impl Storage {
             )
             .map_err(|e| format!("clear_unread: {e}"))?;
         if let Ok(latest) = self.conn.query_row::<String, _, _>(
-            "SELECT msg_id FROM messages
-             WHERE conv_id = ?1 AND msg_id GLOB '[0-9]*' AND msg_id != '0'
-             ORDER BY timestamp_ms DESC, CAST(msg_id AS INTEGER) DESC
-             LIMIT 1",
+             "SELECT msg_id FROM messages
+              WHERE conv_id = ?1 AND msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' AND msg_id != '0'
+              ORDER BY timestamp_ms DESC, CAST(msg_id AS INTEGER) DESC
+              LIMIT 1",
             params![conv_id],
             |r| r.get(0),
         ) {
@@ -671,10 +688,8 @@ impl Storage {
             })
             .map_err(|e| format!("query conv: {e}"))?;
         let mut out = Vec::new();
-        for item in rows {
-            if let Ok(c) = item {
-                out.push(c);
-            }
+        for c in rows.flatten() {
+            out.push(c);
         }
         Ok(out)
     }
@@ -708,6 +723,15 @@ ON CONFLICT(conv_id, msg_id) DO UPDATE SET
 
 impl Storage {
     pub fn insert_message(&self, m: &ChatMessage) -> Result<(), String> {
+        if m.conv_id.trim().is_empty() || m.msg_id.trim().is_empty() {
+            return Ok(());
+        }
+        if !m.msg_id.starts_with("local-") && !m.cli_msg_id.trim().is_empty() {
+            let _ = self.conn.execute(
+                "DELETE FROM messages WHERE conv_id = ?1 AND msg_id LIKE 'local-%' AND cli_msg_id = ?2",
+                params![m.conv_id, m.cli_msg_id.trim()],
+            );
+        }
         self.conn
             .execute(
                 INSERT_MESSAGE_SQL,
@@ -738,12 +762,18 @@ impl Storage {
         let tx = self.conn.transaction().map_err(|e| format!("tx batch_msg: {e}"))?;
         let mut count = 0usize;
         {
+            let mut del_local_stmt = tx
+                .prepare("DELETE FROM messages WHERE conv_id = ?1 AND msg_id LIKE 'local-%' AND cli_msg_id = ?2")
+                .map_err(|e| format!("prep del_local_msg: {e}"))?;
             let mut stmt = tx
                 .prepare(INSERT_MESSAGE_SQL)
                 .map_err(|e| format!("prep batch_msg: {e}"))?;
             for m in msgs {
-                if m.conv_id.is_empty() || m.msg_id.is_empty() {
+                if m.conv_id.trim().is_empty() || m.msg_id.trim().is_empty() {
                     continue;
+                }
+                if !m.msg_id.starts_with("local-") && !m.cli_msg_id.trim().is_empty() {
+                    let _ = del_local_stmt.execute(params![m.conv_id, m.cli_msg_id.trim()]);
                 }
                 stmt.execute(params![
                     m.msg_id,
@@ -769,11 +799,16 @@ impl Storage {
     }
 
     pub fn get_message(&self, conv_id: &str, msg_id: &str) -> Option<ChatMessage> {
+        let cid = conv_id.trim();
+        let mid = msg_id.trim();
+        if cid.is_empty() || mid.is_empty() {
+            return None;
+        }
         self.conn
             .query_row(
                 "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
-                 FROM messages WHERE conv_id = ?1 AND (msg_id = ?2 OR cli_msg_id = ?2) LIMIT 1",
-                params![conv_id, msg_id],
+                 FROM messages WHERE conv_id = ?1 AND (msg_id = ?2 OR (cli_msg_id != '' AND cli_msg_id = ?2)) LIMIT 1",
+                params![cid, mid],
                 |r| {
                     Ok(ChatMessage {
                         msg_id: r.get(0)?,
@@ -796,27 +831,37 @@ impl Storage {
     }
 
     pub fn mark_message_undone(&self, conv_id: &str, msg_id: &str) -> Option<ChatMessage> {
+        let cid = conv_id.trim();
+        let mid = msg_id.trim();
+        if cid.is_empty() || mid.is_empty() {
+            return None;
+        }
         let _ = self.conn.execute(
             "UPDATE messages SET content = '[Tin nhắn đã thu hồi]', thumb_url = '', file_url = '', msg_type = 'chat.undo'
-             WHERE conv_id = ?1 AND (msg_id = ?2 OR cli_msg_id = ?2)",
-            params![conv_id, msg_id],
+             WHERE conv_id = ?1 AND (msg_id = ?2 OR (cli_msg_id != '' AND cli_msg_id = ?2))",
+            params![cid, mid],
         );
-        self.get_message(conv_id, msg_id)
+        self.get_message(cid, mid)
     }
 
     pub fn mark_message_deleted(&self, conv_id: &str, msg_id: &str) -> Option<ChatMessage> {
+        let cid = conv_id.trim();
+        let mid = msg_id.trim();
+        if cid.is_empty() || mid.is_empty() {
+            return None;
+        }
         let _ = self.conn.execute(
             "UPDATE messages SET content = '[Tin nhắn đã xóa]', thumb_url = '', file_url = '', msg_type = 'chat.delete'
-             WHERE conv_id = ?1 AND (msg_id = ?2 OR cli_msg_id = ?2)",
-            params![conv_id, msg_id],
+             WHERE conv_id = ?1 AND (msg_id = ?2 OR (cli_msg_id != '' AND cli_msg_id = ?2))",
+            params![cid, mid],
         );
-        self.get_message(conv_id, msg_id)
+        self.get_message(cid, mid)
     }
 
     pub fn get_latest_msg_ids_by_conv(&self) -> HashMap<String, String> {
         let mut out: HashMap<String, String> = HashMap::new();
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT conv_id, msg_id FROM messages WHERE msg_id GLOB '[0-9]*' AND msg_id != '0'",
+            "SELECT conv_id, msg_id FROM messages WHERE msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' AND msg_id != '0'",
         ) else {
             return out;
         };
@@ -841,7 +886,7 @@ impl Storage {
         self.conn
             .query_row(
                 "SELECT msg_id FROM messages
-                 WHERE conv_id = ?1 AND msg_id GLOB '[0-9]*' AND msg_id != '0'
+                 WHERE conv_id = ?1 AND msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' AND msg_id != '0'
                  ORDER BY timestamp_ms ASC, CAST(msg_id AS INTEGER) ASC
                  LIMIT 1",
                 params![conv_id],
@@ -869,27 +914,54 @@ impl Storage {
     }
 
     pub fn append_message_reaction(&self, conv_id: &str, msg_id: &str, emoji: &str) -> Option<ChatMessage> {
-        if let Some(mut msg) = self.get_message(conv_id, msg_id) {
-            if msg.reactions.is_empty() {
-                msg.reactions = emoji.to_string();
-            } else {
-                msg.reactions = format!("{} {}", msg.reactions, emoji);
+        let cid = conv_id.trim();
+        let mid = msg_id.trim();
+        let emoji = emoji.trim();
+        if cid.is_empty() || mid.is_empty() || emoji.is_empty() {
+            return None;
+        }
+        if let Some(mut msg) = self.get_message(cid, mid) {
+            if !msg.reactions.split_whitespace().any(|t| t == emoji) {
+                if msg.reactions.is_empty() {
+                    msg.reactions = emoji.to_string();
+                } else {
+                    msg.reactions = format!("{} {}", msg.reactions, emoji);
+                }
+                let _ = self.conn.execute(
+                    "UPDATE messages SET reactions = ?3 WHERE conv_id = ?1 AND msg_id = ?2",
+                    params![cid, msg.msg_id, msg.reactions],
+                );
             }
-            let _ = self.conn.execute(
-                "UPDATE messages SET reactions = ?3 WHERE conv_id = ?1 AND msg_id = ?2",
-                params![conv_id, msg.msg_id, msg.reactions],
-            );
             return Some(msg);
         }
         None
     }
 
-    pub fn update_message_thumb(&self, conv_id: &str, msg_id: &str, thumb_url: &str) -> Option<ChatMessage> {
+    pub fn clear_message_reactions(&self, conv_id: &str, msg_id: &str) -> Option<ChatMessage> {
+        let cid = conv_id.trim();
+        let mid = msg_id.trim();
+        if cid.is_empty() || mid.is_empty() {
+            return None;
+        }
+        let msg = self.get_message(cid, mid)?;
         let _ = self.conn.execute(
-            "UPDATE messages SET thumb_url = ?3 WHERE conv_id = ?1 AND (msg_id = ?2 OR cli_msg_id = ?2)",
-            params![conv_id, msg_id, thumb_url],
+            "UPDATE messages SET reactions = '' WHERE conv_id = ?1 AND msg_id = ?2",
+            params![cid, msg.msg_id],
         );
-        self.get_message(conv_id, msg_id)
+        self.get_message(cid, &msg.msg_id)
+    }
+
+    pub fn update_message_thumb(&self, conv_id: &str, msg_id: &str, thumb_url: &str) -> Option<ChatMessage> {
+        let cid = conv_id.trim();
+        let mid = msg_id.trim();
+        if cid.is_empty() || mid.is_empty() {
+            return None;
+        }
+        let _ = self.conn.execute(
+            "UPDATE messages SET thumb_url = ?3 WHERE conv_id = ?1 AND (msg_id = ?2 OR (cli_msg_id != '' AND cli_msg_id = ?2))",
+            params![cid, mid, thumb_url],
+        );
+        self.get_message(cid, mid)
     }
 
     pub fn load_messages(&self, conv_id: &str, limit: usize) -> Result<Vec<ChatMessage>, String> {
@@ -899,7 +971,9 @@ impl Storage {
                 "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
                  FROM messages
                  WHERE conv_id = ?1
-                 ORDER BY timestamp_ms DESC, msg_id DESC
+                 ORDER BY timestamp_ms DESC,
+                          CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
+                          msg_id DESC
                  LIMIT ?2",
             )
             .map_err(|e| format!("prep load_msg: {e}"))?;
@@ -923,10 +997,8 @@ impl Storage {
             })
             .map_err(|e| format!("query msg: {e}"))?;
         let mut out = Vec::new();
-        for item in rows {
-            if let Ok(m) = item {
-                out.push(m);
-            }
+        for m in rows.flatten() {
+            out.push(m);
         }
         out.reverse();
         Ok(out)
@@ -1240,5 +1312,175 @@ mod tests {
         assert!(st.get_conversation("g789").is_some());
         assert!(st.get_conversation("c1").is_some());
         assert_eq!(st.count_messages_for_conv("g789"), 2);
+    }
+
+    #[test]
+    fn empty_msg_id_never_mutates_other_messages() {
+        let st = Storage::open_in_memory().expect("in-memory sqlite");
+        st.insert_message(&ChatMessage {
+            msg_id: "5001".to_string(),
+            cli_msg_id: String::new(),
+            conv_id: "u1".to_string(),
+            sender_id: "u1".to_string(),
+            sender_name: "Alice".to_string(),
+            content: "Keep me intact".to_string(),
+            thumb_url: String::new(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1000,
+            is_self: false,
+            msg_type: "webchat".to_string(),
+        })
+        .unwrap();
+
+        assert!(st.get_message("u1", "").is_none());
+        assert!(st.mark_message_deleted("u1", "").is_none());
+        assert!(st.mark_message_undone("u1", "   ").is_none());
+        assert!(st.update_message_thumb("u1", "", "https://bad.test").is_none());
+        assert!(st.append_message_reaction("u1", "", "❤️").is_none());
+        assert!(st.clear_message_reactions("u1", "").is_none());
+
+        let intact = st.get_message("u1", "5001").unwrap();
+        assert_eq!(intact.content, "Keep me intact");
+        assert_eq!(intact.msg_type, "webchat");
+    }
+
+    #[test]
+    fn server_echo_replaces_local_optimistic_message_by_cli_msg_id() {
+        let mut st = Storage::open_in_memory().expect("in-memory sqlite");
+        let local = ChatMessage {
+            msg_id: "local-1700000000123".to_string(),
+            cli_msg_id: "1700000000123".to_string(),
+            conv_id: "u1".to_string(),
+            sender_id: "self".to_string(),
+            sender_name: "Me".to_string(),
+            content: "Hello server".to_string(),
+            thumb_url: String::new(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1700000000123,
+            is_self: true,
+            msg_type: "webchat".to_string(),
+        };
+        st.insert_message(&local).unwrap();
+        assert_eq!(st.count_messages_for_conv("u1"), 1);
+
+        let echo = ChatMessage {
+            msg_id: "90012345".to_string(),
+            ..local.clone()
+        };
+        st.insert_messages_batch(&[echo]).unwrap();
+        assert_eq!(st.count_messages_for_conv("u1"), 1);
+        assert!(st.get_message("u1", "local-1700000000123").is_none());
+        assert!(st.get_message("u1", "90012345").is_some());
+        assert_eq!(
+            st.load_messages("u1", 10).unwrap()[0].msg_id,
+            "90012345"
+        );
+    }
+
+    #[test]
+    fn append_reaction_is_idempotent_and_clear_removes() {
+        let st = Storage::open_in_memory().expect("in-memory sqlite");
+        st.insert_message(&ChatMessage {
+            msg_id: "7001".to_string(),
+            cli_msg_id: "7001".to_string(),
+            conv_id: "u1".to_string(),
+            sender_id: "u2".to_string(),
+            sender_name: "Bob".to_string(),
+            content: "Nice".to_string(),
+            thumb_url: String::new(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 2000,
+            is_self: false,
+            msg_type: "webchat".to_string(),
+        })
+        .unwrap();
+
+        let r1 = st.append_message_reaction("u1", "7001", "❤️").unwrap();
+        assert_eq!(r1.reactions, "❤️");
+        let r2 = st.append_message_reaction("u1", "7001", "❤️").unwrap();
+        assert_eq!(r2.reactions, "❤️", "duplicate reaction must not repeat");
+        let r3 = st.append_message_reaction("u1", "7001", "👍").unwrap();
+        assert_eq!(r3.reactions, "❤️ 👍");
+
+        let cleared = st.clear_message_reactions("u1", "7001").unwrap();
+        assert_eq!(cleared.reactions, "");
+    }
+
+    #[test]
+    fn clear_account_data_wipes_user_tables_and_keeps_imei() {
+        let mut st = Storage::open_in_memory().expect("in-memory sqlite");
+        st.set_kv("imei", "device-imei-uuid").unwrap();
+        st.set_kv("zpw_sek", "secret-cookie").unwrap();
+        st.set_kv("uid", "1001").unwrap();
+        st.record_queue_cursor("510_1", "999").unwrap();
+        st.upsert_user_profiles(&[("1001".to_string(), "Alice".to_string(), "".to_string())])
+            .unwrap();
+        st.ensure_conversation_stub("u1", "1", false);
+        st.insert_message(&ChatMessage {
+            msg_id: "1".to_string(),
+            cli_msg_id: "1".to_string(),
+            conv_id: "u1".to_string(),
+            sender_id: "1".to_string(),
+            sender_name: "Alice".to_string(),
+            content: "old".to_string(),
+            thumb_url: String::new(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1000,
+            is_self: false,
+            msg_type: "webchat".to_string(),
+        })
+        .unwrap();
+
+        st.clear_account_data().unwrap();
+        assert_eq!(st.get_kv("imei").as_deref(), Some("device-imei-uuid"));
+        assert_eq!(st.get_kv("zpw_sek"), None);
+        assert_eq!(st.get_kv("uid"), None);
+        assert_eq!(st.get_queue_last_id("510_1"), None);
+        assert!(st.load_conversations().unwrap().is_empty());
+        assert_eq!(st.total_message_count(), 0);
+        assert_eq!(st.get_user_name("1001"), None);
+    }
+
+    #[test]
+    fn numeric_msg_id_filter_ignores_alphanumeric_prefixes_and_sorts_numerically() {
+        let st = Storage::open_in_memory().expect("in-memory sqlite");
+        for (mid, ts) in [("9abc", 1000), ("20", 1000), ("100", 1000)] {
+            st.insert_message(&ChatMessage {
+                msg_id: mid.to_string(),
+                cli_msg_id: mid.to_string(),
+                conv_id: "u1".to_string(),
+                sender_id: "u1".to_string(),
+                sender_name: "A".to_string(),
+                content: mid.to_string(),
+                thumb_url: String::new(),
+                file_url: String::new(),
+                quote_preview: String::new(),
+                reactions: String::new(),
+                timestamp_ms: ts,
+                is_self: false,
+                msg_type: "webchat".to_string(),
+            })
+            .unwrap();
+        }
+
+        let latest = st.get_latest_msg_ids_by_conv();
+        assert_eq!(latest.get("u1").map(String::as_str), Some("100"));
+        assert_eq!(st.get_oldest_msg_id("u1").as_deref(), Some("20"));
+
+        let loaded: Vec<String> = st
+            .load_messages("u1", 10)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.msg_id)
+            .collect();
+        assert_eq!(loaded, vec!["9abc", "20", "100"]);
     }
 }

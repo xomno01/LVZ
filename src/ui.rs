@@ -6,7 +6,7 @@ use crate::models::{
 };
 use crate::protocol::{parse_sprite_meta, resize_media_rgba, spawn_worker, WorkerHandle};
 use crate::ram_monitor::{sample_current_process_ram, RamStats};
-use crate::storage::{sanitize_profile_name, Storage};
+use crate::storage::{compare_zalo_msg_id, sanitize_profile_name, Storage};
 use crate::win_native::{pick_any_file, pick_photo_file, read_clipboard_image_png, WinNotifier};
 use chrono::{Local, TimeZone};
 use egui::{
@@ -61,6 +61,7 @@ enum PickerResult {
         is_group: bool,
         path: std::path::PathBuf,
     },
+    Error(String),
 }
 
 struct StagedPhoto {
@@ -240,6 +241,27 @@ impl ZaloNativeApp {
         }
     }
 
+    fn upsert_conv_message(&mut self, msg: ChatMessage) -> bool {
+        let list = self.messages_by_conv.entry(msg.conv_id.clone()).or_default();
+        if !msg.msg_id.starts_with("local-") && !msg.cli_msg_id.is_empty() {
+            list.retain(|m| !(m.msg_id.starts_with("local-") && m.cli_msg_id == msg.cli_msg_id));
+        }
+        let exists = list.iter().any(|m| {
+            m.msg_id == msg.msg_id
+                || (!msg.cli_msg_id.is_empty() && m.cli_msg_id == msg.cli_msg_id)
+        });
+        if exists {
+            return false;
+        }
+        list.push(msg);
+        list.sort_by(|a, b| {
+            a.timestamp_ms
+                .cmp(&b.timestamp_ms)
+                .then_with(|| compare_zalo_msg_id(&a.msg_id, &b.msg_id))
+        });
+        true
+    }
+
     fn drain_picker_results(&mut self) {
         while let Ok(res) = self.picker_rx.try_recv() {
             match res {
@@ -275,6 +297,9 @@ impl ZaloNativeApp {
                         is_group,
                         path,
                     });
+                }
+                PickerResult::Error(e) => {
+                    self.send_error = Some(e);
                 }
             }
         }
@@ -388,22 +413,18 @@ impl ZaloNativeApp {
                 AppEvent::IncomingMessage(msg) => {
                     let conv_id = msg.conv_id.clone();
                     let is_selected = self.selected_conv_id.as_deref() == Some(conv_id.as_str());
-                    self.bump_conversation_with_msg(&msg, !is_selected && !msg.is_self);
-                    let list = self.messages_by_conv.entry(conv_id.clone()).or_default();
-                    let is_new = !list.iter().any(|m| m.msg_id == msg.msg_id);
-                    if is_new {
-                        list.push(msg.clone());
-                        list.sort_by(|a, b| {
-                            a.timestamp_ms
-                                .cmp(&b.timestamp_ms)
-                                .then_with(|| a.msg_id.cmp(&b.msg_id))
-                        });
-                    }
+                    let is_self = msg.is_self;
+                    let msg_id = msg.msg_id.clone();
+                    let cli_msg_id = msg.cli_msg_id.clone();
+                    let sender_id = msg.sender_id.clone();
+                    let msg_type = msg.msg_type.clone();
+                    self.bump_conversation_with_msg(&msg, !is_selected && !is_self);
+                    self.upsert_conv_message(msg);
                     if is_selected {
                         let _ = self.worker.tx.send(UiCommand::MarkRead {
                             conv_id: conv_id.clone(),
                         });
-                        if !msg.is_self && self.seen_sent.insert(msg.msg_id.clone()) {
+                        if !is_self && self.seen_sent.insert(msg_id.clone()) {
                             if let Some(conv) =
                                 self.conversations.iter().find(|c| c.id == conv_id)
                             {
@@ -411,10 +432,10 @@ impl ZaloNativeApp {
                                     conv_id,
                                     peer_id: conv.peer_id.clone(),
                                     is_group: conv.is_group,
-                                    msg_id: msg.msg_id,
-                                    cli_msg_id: msg.cli_msg_id,
-                                    sender_id: msg.sender_id,
-                                    msg_type: msg.msg_type,
+                                    msg_id,
+                                    cli_msg_id,
+                                    sender_id,
+                                    msg_type,
                                 });
                             }
                         }
@@ -422,12 +443,8 @@ impl ZaloNativeApp {
                 }
                 AppEvent::MessageSent(msg) => {
                     self.send_error = None;
-                    let conv_id = msg.conv_id.clone();
                     self.bump_conversation_with_msg(&msg, false);
-                    let list = self.messages_by_conv.entry(conv_id).or_default();
-                    if !list.iter().any(|m| m.msg_id == msg.msg_id) {
-                        list.push(msg);
-                    }
+                    self.upsert_conv_message(msg);
                 }
                 AppEvent::MessageUpdated(updated) => {
                     if let Some(list) = self.messages_by_conv.get_mut(&updated.conv_id) {
@@ -591,9 +608,6 @@ impl ZaloNativeApp {
             c.unread_count = 0;
             peer_info = Some((c.peer_id.clone(), c.is_group));
         }
-        let _ = self.worker.tx.send(UiCommand::MarkRead {
-            conv_id: conv_id.clone(),
-        });
         if let Some((peer_id, is_group)) = peer_info {
             let _ = self.worker.tx.send(UiCommand::LoadConversationHistory {
                 conv_id,
@@ -637,7 +651,7 @@ impl ZaloNativeApp {
                 peer_id: conv.peer_id,
                 is_group: conv.is_group,
                 text,
-                target,
+                target: Box::new(target),
             });
         } else {
             let _ = self.worker.tx.send(UiCommand::SendMessage {
@@ -677,23 +691,45 @@ impl ZaloNativeApp {
         let is_group = conv.is_group;
         std::thread::spawn(move || {
             if let Some(path) = pick_photo_file() {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    let (w, h) = image::load_from_memory(&bytes)
-                        .map(|img| (img.width(), img.height()))
-                        .unwrap_or((800, 600));
-                    let filename = path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "photo.png".to_string());
-                    let _ = tx.send(PickerResult::Photo {
-                        conv_id: cid,
-                        peer_id: pid,
-                        is_group,
-                        filename,
-                        bytes,
-                        width: w,
-                        height: h,
-                    });
+                match std::fs::metadata(&path) {
+                    Ok(meta) if meta.len() > 25 * 1024 * 1024 => {
+                        let _ = tx.send(PickerResult::Error(
+                            "Ảnh vượt giới hạn 25 MB.".to_string(),
+                        ));
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(PickerResult::Error(format!(
+                            "Không đọc được thông tin ảnh: {e}"
+                        )));
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        let (w, h) = image::load_from_memory(&bytes)
+                            .map(|img| (img.width(), img.height()))
+                            .unwrap_or((800, 600));
+                        let filename = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "photo.png".to_string());
+                        let _ = tx.send(PickerResult::Photo {
+                            conv_id: cid,
+                            peer_id: pid,
+                            is_group,
+                            filename,
+                            bytes,
+                            width: w,
+                            height: h,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(PickerResult::Error(format!(
+                            "Không đọc được file ảnh: {e}"
+                        )));
+                    }
                 }
             }
         });
@@ -1228,9 +1264,13 @@ impl ZaloNativeApp {
                     return;
                 };
 
+                let extra_draft_lines =
+                    self.draft_text.lines().count().saturating_sub(2).min(4) as f32;
                 let extra_composer_h = if self.reply_target.is_some() { 36.0 } else { 0.0 }
                     + if self.staged_photo.is_some() { 84.0 } else { 0.0 }
-                    + if self.show_sticker_picker { 215.0 } else { 0.0 };
+                    + if self.show_sticker_picker { 215.0 } else { 0.0 }
+                    + if self.send_error.is_some() { 20.0 } else { 0.0 }
+                    + extra_draft_lines * 16.0;
                 let composer_height = 104.0 + extra_composer_h;
                 let avail_h = (ui.available_height() - composer_height).max(120.0);
 
@@ -1378,10 +1418,9 @@ impl ZaloNativeApp {
                                 .button("Dán ảnh (Ctrl+V)")
                                 .on_hover_text("Dán ảnh chụp màn hình từ Clipboard")
                                 .clicked()
+                                && !self.try_stage_clipboard_image(ctx)
                             {
-                                if !self.try_stage_clipboard_image(ctx) {
-                                    self.send_error = Some("Clipboard hiện chưa có ảnh".to_string());
-                                }
+                                self.send_error = Some("Clipboard hiện chưa có ảnh".to_string());
                             }
                             if ui
                                 .button(if self.show_sticker_picker { "Đóng Sticker" } else { "Sticker" })
@@ -1598,11 +1637,27 @@ impl ZaloNativeApp {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             let input_w = (ui.available_width() - 88.0).max(120.0);
+                            let draft_id = egui::Id::new(("draft-input", &conv.id));
+                            let enter_pressed = ctx.memory(|m| m.focused() == Some(draft_id))
+                                && ctx.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                });
+                            if enter_pressed {
+                                while self.draft_text.ends_with('\n') || self.draft_text.ends_with('\r') {
+                                    self.draft_text.pop();
+                                }
+                                self.submit_draft();
+                            }
+
                             let te = egui::TextEdit::multiline(&mut self.draft_text)
+                                .id(draft_id)
                                 .hint_text(format!("Nhập tin nhắn tới {}...", conv.name))
                                 .desired_rows(2)
                                 .desired_width(input_w);
                             let resp = ui.add(te);
+                            if enter_pressed {
+                                resp.request_focus();
+                            }
 
                             if resp.changed() && self.last_typing_sent.elapsed().as_secs() >= 5 {
                                 self.last_typing_sent = Instant::now();
@@ -1616,16 +1671,6 @@ impl ZaloNativeApp {
                                 && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V))
                             {
                                 let _ = self.try_stage_clipboard_image(ctx);
-                            }
-
-                            let enter_pressed = resp.has_focus()
-                                && ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-                            if enter_pressed {
-                                while self.draft_text.ends_with('\n') || self.draft_text.ends_with('\r') {
-                                    self.draft_text.pop();
-                                }
-                                self.submit_draft();
-                                resp.request_focus();
                             }
 
                             let send_btn = egui::Button::new(
@@ -1827,10 +1872,12 @@ impl ZaloNativeApp {
                                 "chat.recommended" => "Mở liên kết",
                                 _ => "Mở / Tải tệp",
                             };
-                            if ui
-                                .small_button(btn_label)
-                                .on_hover_text(&m.file_url)
-                                .clicked()
+                            if (m.file_url.starts_with("https://")
+                                || m.file_url.starts_with("http://"))
+                                && ui
+                                    .small_button(btn_label)
+                                    .on_hover_text(&m.file_url)
+                                    .clicked()
                             {
                                 let _ = webbrowser::open(&m.file_url);
                             }

@@ -4,8 +4,8 @@
 [Setup]
 AppId={{8E4C72C4-91D5-4E6B-8A10-37F1C2A9B401}
 AppName=LVZ
-AppVersion=0.4.1
-AppVerName=LVZ 0.4.1
+AppVersion=0.4.2
+AppVerName=LVZ 0.4.2
 AppPublisher=xomno01
 AppPublisherURL=https://github.com/xomno01/LVZ
 AppSupportURL=https://github.com/xomno01/LVZ
@@ -21,7 +21,7 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 OutputDir=..\dist
-OutputBaseFilename=LVZ-Setup-0.4.1-x64
+OutputBaseFilename=LVZ-Setup-0.4.2-x64
 CloseApplications=yes
 DisableProgramGroupPage=yes
 

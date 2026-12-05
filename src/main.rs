@@ -60,7 +60,13 @@ mod tests {
         assert_eq!(icon.height, 64);
         assert_eq!(icon.rgba.len(), 64 * 64 * 4);
         let corner_alpha = icon.rgba[3];
-        let opaque_count = icon.rgba.chunks_exact(4).filter(|p| p[3] > 200).count();
+        let opaque_count = icon
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 200)
+            .count();
         assert_eq!(corner_alpha, 0, "rounded icon corner should be transparent");
         assert!(opaque_count > 1000, "icon should contain visible opaque pixels");
     }

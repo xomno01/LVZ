@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
@@ -33,13 +33,20 @@ const TRAY_ICON_ID: u32 = 1001;
 
 fn utf16_fixed<const N: usize>(s: &str, out: &mut [u16; N]) {
     out.fill(0);
-    let mut idx = 0;
-    for ch in s.encode_utf16() {
-        if idx + 1 >= N {
+    if N <= 1 {
+        return;
+    }
+    let mut idx = 0usize;
+    for ch in s.chars() {
+        let mut tmp = [0u16; 2];
+        let units = ch.encode_utf16(&mut tmp);
+        if idx + units.len() >= N {
             break;
         }
-        out[idx] = ch;
-        idx += 1;
+        for u in units.iter().copied() {
+            out[idx] = u;
+            idx += 1;
+        }
     }
 }
 
@@ -61,9 +68,8 @@ pub struct WinNotifier {
     tray_added: bool,
     hicon: *mut core::ffi::c_void,
     tip_label: String,
+    creator_tid: u32,
 }
-
-unsafe impl Send for WinNotifier {}
 
 impl WinNotifier {
     pub fn new() -> Self {
@@ -102,7 +108,7 @@ impl WinNotifier {
                 hinst,
                 null_mut(),
             );
-            let mut hicon = LoadIconW(hinst, 1usize as *const u16);
+            let mut hicon = LoadIconW(hinst, std::ptr::without_provenance::<u16>(1));
             if hicon.is_null() {
                 hicon = LoadIconW(null_mut(), IDI_APPLICATION);
             }
@@ -111,6 +117,7 @@ impl WinNotifier {
                 tray_added: false,
                 hicon,
                 tip_label,
+                creator_tid: GetCurrentThreadId(),
             };
             notifier.ensure_tray_icon();
             notifier
@@ -177,7 +184,9 @@ impl Drop for WinNotifier {
                     nid.uID = TRAY_ICON_ID;
                     Shell_NotifyIconW(NIM_DELETE, &nid);
                 }
-                DestroyWindow(self.hwnd);
+                if GetCurrentThreadId() == self.creator_tid {
+                    DestroyWindow(self.hwnd);
+                }
             }
         }
     }
@@ -199,7 +208,7 @@ unsafe extern "system" fn enum_find_self_window(hwnd: HWND, lparam: LPARAM) -> B
     1
 }
 
-pub fn flash_app_window() {
+pub fn find_self_window_hwnd() -> HWND {
     unsafe {
         let mut ctx = FindHwndCtx {
             pid: GetCurrentProcessId(),
@@ -209,10 +218,17 @@ pub fn flash_app_window() {
             Some(enum_find_self_window),
             &mut ctx as *mut FindHwndCtx as LPARAM,
         );
-        if !ctx.found.is_null() {
+        ctx.found
+    }
+}
+
+pub fn flash_app_window() {
+    let hwnd = find_self_window_hwnd();
+    if !hwnd.is_null() {
+        unsafe {
             let fwi = FLASHWINFO {
                 cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
-                hwnd: ctx.found,
+                hwnd,
                 dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
                 uCount: 4,
                 dwTimeout: 0,
@@ -238,7 +254,7 @@ pub fn pick_file_dialog(title: &str, filter_pairs: &[(&str, &str)]) -> Option<Pa
     unsafe {
         let mut ofn: OPENFILENAMEW = std::mem::zeroed();
         ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-        ofn.hwndOwner = null_mut();
+        ofn.hwndOwner = find_self_window_hwnd();
         ofn.lpstrFilter = filter_utf16.as_ptr();
         ofn.nFilterIndex = 1;
         ofn.lpstrFile = file_buf.as_mut_ptr();
@@ -285,4 +301,30 @@ pub fn read_clipboard_image_png() -> Option<(Vec<u8>, u32, u32)> {
         .write_to(&mut cursor, ImageFormat::Png)
         .ok()?;
     Some((cursor.into_inner(), w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::utf16_fixed;
+
+    #[test]
+    fn utf16_fixed_never_splits_surrogate_pair() {
+        // Emoji requires 2 UTF-16 code units; at idx 3 in an N=5 buffer, only 1 unit fits before NUL,
+        // so it must not leave an unpaired high surrogate at buf[3].
+        let mut buf = [0u16; 5];
+        utf16_fixed("abc🚀z", &mut buf);
+        assert_eq!(buf[..3], [b'a' as u16, b'b' as u16, b'c' as u16]);
+        assert_eq!(buf[3], 0);
+        assert_eq!(buf[4], 0);
+        assert!(
+            !(0xD800..=0xDBFF).contains(&buf[3]),
+            "must never write an unpaired high surrogate"
+        );
+
+        let mut wide = [0u16; 16];
+        utf16_fixed("Chào 🚀!", &mut wide);
+        let nul_pos = wide.iter().position(|&c| c == 0).unwrap();
+        let decoded = String::from_utf16(&wide[..nul_pos]).expect("valid UTF-16");
+        assert_eq!(decoded, "Chào 🚀!");
+    }
 }

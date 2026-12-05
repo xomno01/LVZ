@@ -12,13 +12,80 @@ use aes::Aes256;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use cbc::cipher::{generic_array::GenericArray, BlockDecryptMut, KeyIvInit};
 use md5::{Digest, Md5};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::Path;
 use std::ptr;
+
+const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_V2_FILES: usize = 10_000;
+
+struct BoundedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for BoundedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let next = self.buf.len().saturating_add(data.len());
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("decompressed payload exceeds {} bytes limit", self.limit),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct InMemorySqlite<'a> {
+    conn: Connection,
+    _backing: std::marker::PhantomData<&'a [u8]>,
+}
+
+impl<'a> InMemorySqlite<'a> {
+    fn open_read_only(bytes: &'a [u8]) -> Result<Self, String> {
+        if bytes.len() < 100 || !bytes.starts_with(b"SQLite format 3\0") {
+            return Err("Invalid SQLite header".to_string());
+        }
+        let sz: i64 = bytes
+            .len()
+            .try_into()
+            .map_err(|_| "SQLite buffer too large".to_string())?;
+        let conn = Connection::open_in_memory().map_err(|e| format!("open_in_memory: {e}"))?;
+        let rc = unsafe {
+            rusqlite::ffi::sqlite3_deserialize(
+                conn.handle(),
+                c"main".as_ptr(),
+                bytes.as_ptr().cast_mut(),
+                sz,
+                sz,
+                rusqlite::ffi::SQLITE_DESERIALIZE_READONLY,
+            )
+        };
+        if rc != rusqlite::ffi::SQLITE_OK {
+            return Err(format!("sqlite3_deserialize failed (rc={rc})"));
+        }
+        Ok(Self {
+            conn,
+            _backing: std::marker::PhantomData,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ZNoiseMap {
+    pub uid_map: HashMap<String, String>,
+    pub gid_map: HashMap<String, String>,
+}
 
 type Aes256CbcDec = cbc::Decryptor<Aes256>;
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
@@ -409,7 +476,7 @@ pub fn decrypt_and_extract_v2(
                 GenericArray::from_slice(&key32),
                 GenericArray::from_slice(&iv),
             );
-            for block in buf.chunks_exact_mut(16) {
+            for block in buf.as_chunks_mut::<16>().0 {
                 dec.decrypt_block_mut(GenericArray::from_mut_slice(block));
             }
             decrypted.extend_from_slice(&buf);
@@ -449,8 +516,11 @@ pub fn decrypt_and_extract_v2(
         decrypted[pos + 3],
     ]) as usize;
     pos += 4;
+    if nfile > MAX_V2_FILES {
+        return Err(format!("invalid V2 file count: {nfile} (> {MAX_V2_FILES})"));
+    }
 
-    let mut toc: Vec<(String, usize)> = Vec::with_capacity(nfile.min(10_000));
+    let mut toc: Vec<(String, usize)> = Vec::with_capacity(nfile);
     let mut expected_uncompressed_total = 0usize;
     for _ in 0..nfile {
         if pos + 4 > total_len {
@@ -475,12 +545,17 @@ pub fn decrypt_and_extract_v2(
             decrypted[pos + 3],
         ]) as usize;
         pos += 4;
-        if file_size > 0x7735_9400 {
-            return Err(format!("invalid V2 file size: {file_size}"));
+        if file_size > MAX_DECOMPRESSED_BYTES {
+            return Err(format!("invalid V2 file size: {file_size} (> {MAX_DECOMPRESSED_BYTES})"));
         }
         expected_uncompressed_total = expected_uncompressed_total
             .checked_add(file_size)
             .ok_or("uncompressed total overflow")?;
+        if expected_uncompressed_total > MAX_DECOMPRESSED_BYTES {
+            return Err(format!(
+                "V2 total uncompressed size {expected_uncompressed_total} exceeds {MAX_DECOMPRESSED_BYTES} limit"
+            ));
+        }
         toc.push((name, file_size));
     }
 
@@ -489,11 +564,20 @@ pub fn decrypt_and_extract_v2(
     }
 
     let mut compressed = &decrypted[pos..total_len];
-    let mut decompressed = Vec::with_capacity(expected_uncompressed_total.min(64 * 1024 * 1024));
-    while !compressed.is_empty() && decompressed.len() < expected_uncompressed_total {
-        lzma_rs::xz_decompress(&mut compressed, &mut decompressed)
+    let mut writer = BoundedWriter {
+        buf: Vec::with_capacity(expected_uncompressed_total.min(64 * 1024 * 1024)),
+        limit: MAX_DECOMPRESSED_BYTES,
+    };
+    while !compressed.is_empty() && writer.buf.len() < expected_uncompressed_total {
+        let before_in = compressed.len();
+        let before_out = writer.buf.len();
+        lzma_rs::xz_decompress(&mut compressed, &mut writer)
             .map_err(|e| format!("XZ decompress fail: {e}"))?;
+        if compressed.len() >= before_in && writer.buf.len() <= before_out {
+            return Err("XZ decompress stalled without making progress".to_string());
+        }
     }
+    let decompressed = writer.buf;
 
     if decompressed.len() < expected_uncompressed_total {
         return Err(format!(
@@ -550,7 +634,7 @@ pub fn decrypt_and_extract_v0(
 
     let mut decrypted = ct.to_vec();
     let mut dec = Aes128CbcDec::new(GenericArray::from_slice(key16), GenericArray::from_slice(iv));
-    for block in decrypted.chunks_exact_mut(16) {
+    for block in decrypted.as_chunks_mut::<16>().0 {
         dec.decrypt_block_mut(GenericArray::from_mut_slice(block));
     }
 
@@ -569,11 +653,14 @@ pub fn decrypt_and_extract_v0(
         }
     }
 
-    let mut sqlite_out = Vec::new();
+    let mut writer = BoundedWriter {
+        buf: Vec::new(),
+        limit: MAX_DECOMPRESSED_BYTES,
+    };
     let mut reader = Cursor::new(&decrypted);
-    lzma_rs::lzma_decompress(&mut reader, &mut sqlite_out)
+    lzma_rs::lzma_decompress(&mut reader, &mut writer)
         .map_err(|e| format!("V0 LZMA decompress fail: {e}"))?;
-    Ok(sqlite_out)
+    Ok(writer.buf)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -854,12 +941,8 @@ fn col_as_text(row: &rusqlite::Row<'_>, idx: usize) -> String {
 
 const SKIPPED_V1_MSG_TYPES: &[i64] = &[20, 21, 25, 26, 29, 32, 34, 35, 45, 51, 52];
 
-/// Extracts messages from Format-1 per-conversation SQLite databases (`<id>.db`, `group_<id>.db`).
-pub fn extract_raw_rows_v1(
-    files: &[(String, Vec<u8>)],
-    work_dir: &Path,
-) -> Result<Vec<RawCrossMsg>, String> {
-    std::fs::create_dir_all(work_dir).map_err(|e| format!("create mobile_sync work dir: {e}"))?;
+/// Extracts messages directly in-memory from Format-1 per-conversation SQLite databases (`<id>.db`, `group_<id>.db`).
+pub fn extract_raw_rows_v1(files: &[(String, Vec<u8>)]) -> Result<Vec<RawCrossMsg>, String> {
     let mut all = Vec::new();
 
     for (raw_name, bytes) in files {
@@ -881,14 +964,10 @@ pub fn extract_raw_rows_v1(
             continue;
         }
 
-        let db_path = work_dir.join(fname);
-        if std::fs::write(&db_path, bytes).is_err() {
-            continue;
-        }
-        let Ok(conn) = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        let Ok(mem_db) = InMemorySqlite::open_read_only(bytes) else {
             continue;
         };
-        let Ok(mut stmt) = conn.prepare(
+        let Ok(mut stmt) = mem_db.conn.prepare(
             "SELECT SenderId, MsgType, GlbMsgId, CliMsgId, MsgContent, TimeStamp, BinNet
              FROM ChatContent
              WHERE MsgStatus > 0 AND CliMsgId IS NOT NULL
@@ -953,16 +1032,12 @@ pub fn extract_raw_rows_v1(
     Ok(all)
 }
 
-/// Extracts messages from Format-0 single SQLite database (`threads` + `chats` tables).
-pub fn extract_raw_rows_v0(db_bytes: &[u8], work_dir: &Path) -> Result<Vec<RawCrossMsg>, String> {
-    std::fs::create_dir_all(work_dir).map_err(|e| format!("create mobile_sync work dir: {e}"))?;
-    let db_path = work_dir.join("format0.db");
-    std::fs::write(&db_path, db_bytes).map_err(|e| format!("write format0.db: {e}"))?;
-    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|e| format!("open format0.db: {e}"))?;
+/// Extracts messages directly in-memory from Format-0 single SQLite database (`threads` + `chats` tables).
+pub fn extract_raw_rows_v0(db_bytes: &[u8]) -> Result<Vec<RawCrossMsg>, String> {
+    let mem_db = InMemorySqlite::open_read_only(db_bytes)?;
 
     let mut owner_is_group: HashMap<String, bool> = HashMap::new();
-    if let Ok(mut stmt) = conn.prepare("SELECT ownerId, ownerType FROM threads") {
+    if let Ok(mut stmt) = mem_db.conn.prepare("SELECT ownerId, ownerType FROM threads") {
         if let Ok(rows) = stmt.query_map([], |row| {
             Ok((col_as_id_string(row, 0), col_as_i64(row, 1) == 1))
         }) {
@@ -974,7 +1049,8 @@ pub fn extract_raw_rows_v0(db_bytes: &[u8], work_dir: &Path) -> Result<Vec<RawCr
         }
     }
 
-    let mut stmt = conn
+    let mut stmt = mem_db
+        .conn
         .prepare(
             "SELECT ownerId, fromId, fromName, type, globalMsgId, cliMsgId, msg, attach, ts
              FROM chats
@@ -1068,20 +1144,25 @@ pub struct ConvertedCrossResult {
     pub unknown_sender_uids: Vec<String>,
 }
 
-/// Converts raw mobile CrossDB rows into LVZ `ChatMessage` rows using `/api/znoise` ID mappings.
+/// Converts raw mobile CrossDB rows into LVZ `ChatMessage` rows using namespace-separated `/api/znoise` mappings.
 pub fn convert_cross_msgs_to_chat_messages(
     raw_msgs: &[RawCrossMsg],
     raw_self_uid: &str,
     self_noise_uid: &str,
     self_display_name: &str,
-    noise_map: &HashMap<String, String>,
+    noise_map: &ZNoiseMap,
 ) -> ConvertedCrossResult {
     let mut messages = Vec::with_capacity(raw_msgs.len());
     let mut sticker_refs = Vec::new();
     let mut unknown_senders = HashSet::new();
 
-    for raw in raw_msgs {
-        let Some(conv_id) = noise_map.get(&raw.owner_plain_id).cloned() else {
+    for (idx, raw) in raw_msgs.iter().enumerate() {
+        let conv_lookup = if raw.is_group {
+            &noise_map.gid_map
+        } else {
+            &noise_map.uid_map
+        };
+        let Some(conv_id) = conv_lookup.get(&raw.owner_plain_id).cloned() else {
             continue;
         };
 
@@ -1091,6 +1172,7 @@ pub fn convert_cross_msgs_to_chat_messages(
             self_noise_uid.to_string()
         } else {
             noise_map
+                .uid_map
                 .get(&raw.sender_plain_id)
                 .cloned()
                 .unwrap_or_else(|| raw.sender_plain_id.clone())
@@ -1110,7 +1192,7 @@ pub fn convert_cross_msgs_to_chat_messages(
         } else if !raw.cli_msg_id.is_empty() && raw.cli_msg_id != "0" {
             raw.cli_msg_id.clone()
         } else {
-            format!("mb-{}", raw.ts_ms)
+            format!("mb-{}-{idx}", raw.ts_ms)
         };
         let cli_msg_id = if raw.cli_msg_id.is_empty() {
             msg_id.clone()
@@ -1418,7 +1500,7 @@ mod tests {
             .collect();
         let f2_name = "group_200002.db";
         let f2_data: Vec<u8> = (0..45_000usize)
-            .map(|i| ((i * 13 ^ (i >> 5)) & 0xff) as u8)
+            .map(|i| ((i * 13) ^ (i >> 5)) as u8)
             .collect();
 
         let mut raw_concat = Vec::with_capacity(f1_data.len() + f2_data.len());
@@ -1469,7 +1551,7 @@ mod tests {
                 GenericArray::from_slice(key32),
                 GenericArray::from_slice(&iv),
             );
-            for block in buf.chunks_exact_mut(16) {
+            for block in buf.as_chunks_mut::<16>().0 {
                 enc.encrypt_block_mut(GenericArray::from_mut_slice(block));
             }
             encrypted.extend_from_slice(&buf);
@@ -1567,12 +1649,12 @@ mod tests {
             ).unwrap();
         }
         let db_bytes = std::fs::read(&db_file).unwrap();
-        let raw_rows = extract_raw_rows_v1(&[("1001.db".to_string(), db_bytes)], &tmp).unwrap();
+        let raw_rows = extract_raw_rows_v1(&[("1001.db".to_string(), db_bytes)]).unwrap();
         assert_eq!(raw_rows.len(), 2);
 
-        let mut noise_map = HashMap::new();
-        noise_map.insert("1001".to_string(), "1000000000000001001".to_string());
-        noise_map.insert("9999".to_string(), "1000000000000009999".to_string());
+        let mut noise_map = ZNoiseMap::default();
+        noise_map.uid_map.insert("1001".to_string(), "1000000000000001001".to_string());
+        noise_map.uid_map.insert("9999".to_string(), "1000000000000009999".to_string());
         let res = convert_cross_msgs_to_chat_messages(
             &raw_rows,
             "9999",
@@ -1650,7 +1732,7 @@ mod tests {
             raw_blocks.push(0);
         }
         let mut enc_raw = Aes128CbcEnc::new(GenericArray::from_slice(key16), GenericArray::from_slice(&iv));
-        for block in raw_blocks.chunks_exact_mut(16) {
+        for block in raw_blocks.as_chunks_mut::<16>().0 {
             use cbc::cipher::BlockEncryptMut;
             enc_raw.encrypt_block_mut(GenericArray::from_mut_slice(block));
         }
@@ -1664,11 +1746,92 @@ mod tests {
             decrypt_and_extract_v0(&encrypted_trailer, raw_key).expect("v0 trailer decrypt");
         assert_eq!(recovered_trailer, plain_db);
 
-        let rows = extract_raw_rows_v0(&recovered_db, &tmp).expect("extract v0");
+        let rows = extract_raw_rows_v0(&recovered_db).expect("extract v0");
         assert_eq!(rows.len(), 1);
         assert!(rows[0].is_group);
         assert_eq!(rows[0].owner_plain_id, "555");
         assert_eq!(rows[0].sender_name, "Minh");
         assert_eq!(rows[0].text, "Hello V0 group");
+    }
+
+    #[test]
+    fn uid_and_gid_same_numeric_id_never_collide() {
+        let raws = vec![
+            RawCrossMsg {
+                owner_plain_id: "777".to_string(),
+                is_group: false,
+                sender_plain_id: "777".to_string(),
+                sender_name: "Alice".to_string(),
+                msg_type_str: "webchat".to_string(),
+                global_msg_id: "1".to_string(),
+                cli_msg_id: "1".to_string(),
+                text: "DM hello".to_string(),
+                ts_ms: 1000,
+                bin_net: None,
+                attach_json: None,
+            },
+            RawCrossMsg {
+                owner_plain_id: "777".to_string(),
+                is_group: true,
+                sender_plain_id: "777".to_string(),
+                sender_name: "Alice".to_string(),
+                msg_type_str: "webchat".to_string(),
+                global_msg_id: "2".to_string(),
+                cli_msg_id: "2".to_string(),
+                text: "Group hello".to_string(),
+                ts_ms: 2000,
+                bin_net: None,
+                attach_json: None,
+            },
+        ];
+        let mut map = ZNoiseMap::default();
+        map.uid_map.insert("777".to_string(), "1000000000000000777".to_string());
+        map.gid_map.insert("777".to_string(), "g2000000000000000777".to_string());
+
+        let converted = convert_cross_msgs_to_chat_messages(
+            &raws,
+            "999",
+            "1000000000000000999",
+            "Me",
+            &map,
+        );
+        assert_eq!(converted.messages.len(), 2);
+        assert_eq!(converted.messages[0].conv_id, "1000000000000000777");
+        assert_eq!(converted.messages[0].sender_id, "1000000000000000777");
+        assert_eq!(converted.messages[1].conv_id, "g2000000000000000777");
+        assert_eq!(converted.messages[1].sender_id, "1000000000000000777");
+    }
+
+    #[test]
+    fn v2_rejects_excessive_uncompressed_size_bomb() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u32.to_be_bytes());
+        body.extend_from_slice(&4u32.to_be_bytes());
+        body.extend_from_slice(b"1.db");
+        body.extend_from_slice(&((MAX_DECOMPRESSED_BYTES as u32) + 1).to_be_bytes());
+
+        let total_len = 14 + body.len();
+        let hash = xxhash32(&body, 0);
+        let mut container = Vec::new();
+        container.extend_from_slice(b"ZDB4.0");
+        container.extend_from_slice(&(total_len as u32).to_be_bytes());
+        container.extend_from_slice(&hash.to_be_bytes());
+        container.extend_from_slice(&body);
+        while container.len() % 16 != 0 {
+            container.push(0);
+        }
+
+        let raw_key = [0x33u8; 16];
+        let hex_upper = hex::encode_upper(raw_key);
+        let key32 = hex_upper.as_bytes();
+        let iv = [0u8; 16];
+        let mut enc = Aes256CbcEnc::new(GenericArray::from_slice(key32), GenericArray::from_slice(&iv));
+        for block in container.as_chunks_mut::<16>().0 {
+            use cbc::cipher::BlockEncryptMut;
+            enc.encrypt_block_mut(GenericArray::from_mut_slice(block));
+        }
+
+        let err = decrypt_and_extract_v2(&container, &raw_key).unwrap_err();
+        assert!(err.contains("exceeds") || err.contains("invalid V2 file size"), "got: {err}");
     }
 }
