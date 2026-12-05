@@ -1,0 +1,218 @@
+//! Core data models and UI <-> Worker channel messages.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub uid: String,
+    pub dkey: String,
+    pub display_name: String,
+    pub phone_number: String,
+    pub self_avatar_url: String,
+    pub send2me_id: String,
+    pub imei: String,
+    pub zpw_sek: String,
+    pub zpw_enk: String,
+    pub zpw_ws: Vec<String>,
+    pub service_map: HashMap<String, Vec<String>>,
+}
+
+impl SessionInfo {
+    pub fn domain_for(&self, key: &str, fallback: &str) -> String {
+        self.service_map
+            .get(key)
+            .and_then(|list| list.first())
+            .map(|s| s.trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrData {
+    pub base64_qr: String,
+    pub chk_wait_scan: String,
+    pub chk_wait_cfirm: String,
+    pub qr_timeout: u64,
+    pub qr_retry: u32,
+    pub qr_cnt: String,
+    pub token_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Conversation {
+    pub id: String,
+    pub peer_id: String,
+    pub name: String,
+    pub is_group: bool,
+    pub is_pinned: bool,
+    pub last_message: String,
+    pub last_ts: i64,
+    pub unread_count: i32,
+    pub avatar_url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub msg_id: String,
+    pub cli_msg_id: String,
+    pub conv_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub content: String,
+    pub thumb_url: String,
+    pub file_url: String,
+    pub quote_preview: String,
+    pub reactions: String,
+    pub timestamp_ms: i64,
+    pub is_self: bool,
+    pub msg_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsStatus {
+    Disconnected,
+    Connecting,
+    Connected,
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthPhase {
+    Initializing,
+    RequestingQr,
+    WaitingScan,
+    ScannedWaitingConfirm { user_name: String },
+    Expired(String),
+    Error(String),
+    Authenticated,
+}
+
+/// Commands sent from UI thread -> Tokio worker.
+#[derive(Debug, Clone)]
+pub enum UiCommand {
+    RefreshQr,
+    RefreshConversations,
+    LoadConversationHistory {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+    },
+    FetchImage {
+        url: String,
+        is_avatar: bool,
+    },
+    SendMessage {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        text: String,
+    },
+    SendPhotoBytes {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        filename: String,
+        bytes: Vec<u8>,
+        width: u32,
+        height: u32,
+        caption: String,
+    },
+    SendFilePath {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        path: PathBuf,
+    },
+    SendQuote {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        text: String,
+        target: ChatMessage,
+    },
+    SendReaction {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        msg_id: String,
+        cli_msg_id: String,
+        msg_type: String,
+        r_icon: String,
+        r_type: i32,
+    },
+    UndoMessage {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        msg_id: String,
+        cli_msg_id: String,
+    },
+    SendTyping {
+        peer_id: String,
+        is_group: bool,
+    },
+    SendSeen {
+        #[allow(dead_code)]
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        msg_id: String,
+        cli_msg_id: String,
+        sender_id: String,
+        msg_type: String,
+    },
+    MarkRead {
+        conv_id: String,
+    },
+    Logout,
+}
+
+/// Events pushed from Tokio worker -> UI thread.
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    Log(String),
+    AuthPhaseChanged(AuthPhase),
+    QrImageReady {
+        png_bytes: Vec<u8>,
+    },
+    LoggedIn {
+        uid: String,
+        display_name: String,
+        avatar_url: String,
+    },
+    SelfProfileUpdated {
+        display_name: String,
+        avatar_url: String,
+    },
+    SyncStatusChanged(String),
+    ConversationsLoaded(Vec<Conversation>),
+    ConversationUpdated(Conversation),
+    MessagesLoaded {
+        conv_id: String,
+        messages: Vec<ChatMessage>,
+    },
+    IncomingMessage(ChatMessage),
+    MessageSent(ChatMessage),
+    MessageUpdated(ChatMessage),
+    NotifyUser {
+        title: String,
+        body: String,
+    },
+    SendFailed {
+        #[allow(dead_code)]
+        conv_id: String,
+        error: String,
+    },
+    ImageReady {
+        url: String,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+        is_avatar: bool,
+    },
+    WsStatusChanged(WsStatus),
+    LoggedOut,
+}
