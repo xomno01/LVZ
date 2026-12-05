@@ -13,7 +13,7 @@
 
 ## Highlights
 
-- **Single tiny binary & installer:** Standalone `LVZ.exe` (~**6.1 MB**) and Windows x64 Inno Setup installer `LVZ-Setup-0.2.0-x64.exe` (~**4.7 MB**).
+- **Single tiny binary & installer:** Standalone `LVZ.exe` (~**6.1 MB**) and Windows x64 Inno Setup installer `LVZ-Setup-0.2.1-x64.exe` (~**4.7 MB**).
 - **Ultra-low memory footprint:** Measured **~36–48 MB** Task Manager `Working Set - Private` per account window (`eframe` / `egui` GPU UI + Tokio + `rustls` + `rusqlite`).
 - **Native Windows OS integration:** Embedded multi-size `.ico`, system tray balloon notifications (`Shell_NotifyIconW`), sound alerts (`MessageBeep`), taskbar flashing (`FlashWindowEx`), native file dialogs, and `Ctrl+V` clipboard image paste.
 - **Native Multi-Account:** Run unlimited independent Zalo accounts side-by-side in separate isolated profiles (`data/profiles/<name>`).
@@ -34,7 +34,7 @@
 
 ## Download & Install (Windows x64)
 
-1. Download **`LVZ-Setup-0.2.0-x64.exe`** from the [Releases](https://github.com/xomno01/LVZ/releases) page.
+1. Download **`LVZ-Setup-0.2.1-x64.exe`** from the [Releases](https://github.com/xomno01/LVZ/releases) page.
 2. Run the installer (installs to `%LocalAppData%\Programs\LVZ`, no administrator privileges required) and launch **LVZ** from Desktop or Start Menu.
 
 ---
@@ -65,6 +65,6 @@ cargo test
 # Build release executable (target\release\LVZ.exe)
 cargo build --release --bin LVZ
 
-# Optional: build single-file Windows installer (dist\LVZ-Setup-0.2.0-x64.exe)
+# Optional: build single-file Windows installer (dist\LVZ-Setup-0.2.1-x64.exe)
 ISCC.exe installer\LVZ.iss
 ```

@@ -106,6 +106,15 @@ impl Storage {
         let conn = Connection::open(&db_path).map_err(|e| format!("open sqlite: {e}"))?;
         let s = Self { conn };
         s.init_schema()?;
+        s.reconcile_conversation_timestamps();
+        Ok(s)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory().map_err(|e| format!("open memory sqlite: {e}"))?;
+        let s = Self { conn };
+        s.init_schema()?;
         Ok(s)
     }
 
@@ -253,6 +262,33 @@ impl Storage {
             }
         }
         tx.commit().map_err(|e| format!("commit pin: {e}"))
+    }
+
+    pub fn ensure_conversation_stub(&self, conv_id: &str, peer_id: &str, is_group: bool) {
+        let _ = self.conn.execute(
+            "INSERT OR IGNORE INTO conversations(id, peer_id, name, is_group, is_pinned, last_message, last_ts, unread_count, avatar_url)
+             VALUES (?1, ?2, ?2, ?3, 0, '', 0, 0, '')",
+            params![conv_id, peer_id, if is_group { 1 } else { 0 }],
+        );
+    }
+
+    pub fn reconcile_conversation_timestamps(&self) {
+        let _ = self.conn.execute_batch(
+            "
+            UPDATE conversations
+            SET last_ts = COALESCE(
+                (SELECT MAX(m.timestamp_ms) FROM messages m WHERE m.conv_id = conversations.id),
+                0
+            ),
+            last_message = COALESCE(
+                (SELECT m.content FROM messages m WHERE m.conv_id = conversations.id ORDER BY m.timestamp_ms DESC, m.msg_id DESC LIMIT 1),
+                CASE
+                    WHEN conversations.last_message = 'Lưu trữ đám mây cá nhân' THEN conversations.last_message
+                    ELSE ''
+                END
+            );
+            ",
+        );
     }
 
     pub fn set_unread_marks(&self, unread_ids: &[String]) {
@@ -406,7 +442,12 @@ impl Storage {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(conv_id, msg_id) DO UPDATE SET
                     cli_msg_id = CASE WHEN excluded.cli_msg_id != '' THEN excluded.cli_msg_id ELSE messages.cli_msg_id END,
-                    thumb_url = CASE WHEN excluded.thumb_url != '' THEN excluded.thumb_url ELSE messages.thumb_url END,
+                    sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
+                    thumb_url = CASE
+                        WHEN INSTR(messages.thumb_url, '#frames=') > 0 AND INSTR(excluded.thumb_url, '#frames=') = 0 THEN messages.thumb_url
+                        WHEN excluded.thumb_url != '' THEN excluded.thumb_url
+                        ELSE messages.thumb_url
+                    END,
                     file_url = CASE WHEN excluded.file_url != '' THEN excluded.file_url ELSE messages.file_url END,
                     quote_preview = CASE WHEN excluded.quote_preview != '' THEN excluded.quote_preview ELSE messages.quote_preview END,
                     content = CASE WHEN excluded.content != '' THEN excluded.content ELSE messages.content END",
@@ -534,6 +575,7 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::{sanitize_profile_name, Storage};
+    use crate::models::{ChatMessage, Conversation};
     use std::path::Path;
 
     #[test]
@@ -557,5 +599,108 @@ mod tests {
             Storage::data_dir_for_profile(root, Some("acc2")),
             Path::new(r"C:\app\data\profiles\acc2")
         );
+    }
+
+    #[test]
+    fn insert_message_preserves_sprite_and_sender_name() {
+        let st = Storage::open_in_memory().expect("in-memory sqlite");
+        let animated = ChatMessage {
+            msg_id: "m1".to_string(),
+            cli_msg_id: "c1".to_string(),
+            conv_id: "g10".to_string(),
+            sender_id: "u2".to_string(),
+            sender_name: "Alice".to_string(),
+            content: "[Sticker]".to_string(),
+            thumb_url: "https://cdn/sprite.png#frames=3&dur=300".to_string(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1000,
+            is_self: false,
+            msg_type: "chat.sticker".to_string(),
+        };
+        st.insert_message(&animated).unwrap();
+
+        let static_overwrite = ChatMessage {
+            sender_name: String::new(),
+            thumb_url: "https://cdn/static.png".to_string(),
+            ..animated.clone()
+        };
+        st.insert_message(&static_overwrite).unwrap();
+
+        let got = st.get_message("g10", "m1").expect("msg exists");
+        assert_eq!(got.thumb_url, "https://cdn/sprite.png#frames=3&dur=300");
+        assert_eq!(got.sender_name, "Alice");
+    }
+
+    #[test]
+    fn reconcile_fixes_bogus_timestamps_and_keeps_cloud_label() {
+        let mut st = Storage::open_in_memory().expect("in-memory sqlite");
+        st.upsert_conversations(&[
+            Conversation {
+                id: "u1".to_string(),
+                peer_id: "1".to_string(),
+                name: "Friend No Msgs".to_string(),
+                is_group: false,
+                is_pinned: false,
+                last_message: "stale".to_string(),
+                last_ts: 9999999,
+                unread_count: 0,
+                avatar_url: String::new(),
+            },
+            Conversation {
+                id: "cloud1".to_string(),
+                peer_id: "cloud1".to_string(),
+                name: "Cloud của tôi".to_string(),
+                is_group: false,
+                is_pinned: true,
+                last_message: "Lưu trữ đám mây cá nhân".to_string(),
+                last_ts: 0,
+                unread_count: 0,
+                avatar_url: String::new(),
+            },
+            Conversation {
+                id: "g2".to_string(),
+                peer_id: "2".to_string(),
+                name: "Group Two".to_string(),
+                is_group: true,
+                is_pinned: false,
+                last_message: String::new(),
+                last_ts: 100,
+                unread_count: 0,
+                avatar_url: String::new(),
+            },
+        ])
+        .unwrap();
+
+        st.insert_message(&ChatMessage {
+            msg_id: "gm1".to_string(),
+            cli_msg_id: "gc1".to_string(),
+            conv_id: "g2".to_string(),
+            sender_id: "1".to_string(),
+            sender_name: "A".to_string(),
+            content: "Latest msg".to_string(),
+            thumb_url: String::new(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 5000,
+            is_self: false,
+            msg_type: "webchat".to_string(),
+        })
+        .unwrap();
+
+        st.reconcile_conversation_timestamps();
+        let convs = st.load_conversations().unwrap();
+        let u1 = convs.iter().find(|c| c.id == "u1").unwrap();
+        assert_eq!(u1.last_ts, 0);
+        assert_eq!(u1.last_message, "");
+
+        let cl = convs.iter().find(|c| c.id == "cloud1").unwrap();
+        assert_eq!(cl.last_message, "Lưu trữ đám mây cá nhân");
+
+        let g2 = convs.iter().find(|c| c.id == "g2").unwrap();
+        assert_eq!(g2.last_ts, 5000);
+        assert_eq!(g2.last_message, "Latest msg");
     }
 }
