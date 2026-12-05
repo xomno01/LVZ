@@ -3,6 +3,7 @@
 
 mod config;
 mod crypto;
+mod mobile_sync;
 mod models;
 mod protocol;
 mod ram_monitor;

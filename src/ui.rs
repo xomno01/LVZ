@@ -94,6 +94,8 @@ pub struct ZaloNativeApp {
 
     ws_status: WsStatus,
     sync_status: String,
+    mobile_sync_active: bool,
+    mobile_sync_banner: String,
     conversations: Vec<Conversation>,
     selected_conv_id: Option<String>,
     messages_by_conv: HashMap<String, Vec<ChatMessage>>,
@@ -165,6 +167,8 @@ impl ZaloNativeApp {
             self_avatar_url: String::new(),
             ws_status: WsStatus::Disconnected,
             sync_status: String::new(),
+            mobile_sync_active: false,
+            mobile_sync_banner: String::new(),
             conversations: Vec::new(),
             selected_conv_id: None,
             messages_by_conv: HashMap::new(),
@@ -330,11 +334,27 @@ impl ZaloNativeApp {
                 AppEvent::SyncStatusChanged(st) => {
                     self.sync_status = st;
                 }
+                AppEvent::MobileSyncProgress { active, message } => {
+                    self.mobile_sync_active = active;
+                    self.mobile_sync_banner = message;
+                }
                 AppEvent::ConversationsLoaded(convs) => {
                     self.conversations = convs;
-                    if let Some(first_id) = self.conversations.first().map(|c| c.id.clone()) {
-                        if self.selected_conv_id.is_none() {
-                            self.select_conversation(first_id);
+                    let current_missing = self
+                        .selected_conv_id
+                        .as_ref()
+                        .is_none_or(|cur| !self.conversations.iter().any(|c| &c.id == cur));
+                    if current_missing {
+                        if let Some(best_id) = self
+                            .conversations
+                            .iter()
+                            .find(|c| c.last_ts > 0)
+                            .or_else(|| self.conversations.first())
+                            .map(|c| c.id.clone())
+                        {
+                            self.select_conversation(best_id);
+                        } else {
+                            self.selected_conv_id = None;
                         }
                     }
                 }
@@ -488,6 +508,8 @@ impl ZaloNativeApp {
                     self.logged_name.clear();
                     self.self_avatar_url.clear();
                     self.sync_status.clear();
+                    self.mobile_sync_active = false;
+                    self.mobile_sync_banner.clear();
                     self.reply_target = None;
                     self.staged_photo = None;
                     self.show_sticker_picker = false;
@@ -1375,6 +1397,15 @@ impl ZaloNativeApp {
 
                                 ui.add_space(6.0);
                                 if ui
+                                    .small_button("Đồng bộ ĐT")
+                                    .on_hover_text("Kéo toàn bộ lịch sử tin nhắn 1-1 & nhóm từ Zalo trên điện thoại sang LVZ")
+                                    .clicked()
+                                {
+                                    let _ = self.worker.tx.send(UiCommand::SyncFromMobile);
+                                }
+
+                                ui.add_space(6.0);
+                                if ui
                                     .small_button("Đồng bộ sâu")
                                     .on_hover_text("Đồng bộ sâu toàn bộ tin nhắn offline, trạng thái đã đọc, thành viên nhóm & file/ảnh nhóm từ máy chủ Zalo")
                                     .clicked()
@@ -1428,6 +1459,46 @@ impl ZaloNativeApp {
                         });
                     });
 
+                if !self.mobile_sync_banner.is_empty() {
+                    let mut dismiss_banner = false;
+                    let mut cancel_mobile = false;
+                    let banner_fill = if self.mobile_sync_active {
+                        Color32::from_rgba_unmultiplied(0, 104, 255, 22)
+                    } else {
+                        Color32::from_rgba_unmultiplied(22, 163, 74, 22)
+                    };
+                    Frame::new()
+                        .fill(banner_fill)
+                        .inner_margin(Margin::symmetric(14, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if self.mobile_sync_active {
+                                    ui.spinner();
+                                }
+                                ui.label(
+                                    RichText::new(&self.mobile_sync_banner)
+                                        .size(12.0)
+                                        .color(text_primary),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if self.mobile_sync_active {
+                                        if ui.small_button("Hủy").clicked() {
+                                            cancel_mobile = true;
+                                        }
+                                    } else if ui.small_button("Đóng").clicked() {
+                                        dismiss_banner = true;
+                                    }
+                                });
+                            });
+                        });
+                    if cancel_mobile {
+                        let _ = self.worker.tx.send(UiCommand::CancelMobileSync);
+                    }
+                    if dismiss_banner {
+                        self.mobile_sync_banner.clear();
+                    }
+                }
+
                 let Some(conv) = selected else {
                     ui.vertical_centered(|ui| {
                         ui.add_space((ui.available_height() * 0.28).max(32.0));
@@ -1458,6 +1529,7 @@ impl ZaloNativeApp {
                 let hist_note = self.history_notes.get(&conv.id).cloned();
                 let mut trigger_older_history = false;
                 let mut trigger_full_resync = false;
+                let mut trigger_mobile_sync = false;
 
                 ScrollArea::vertical()
                     .id_salt(("msg-scroll", &conv.id))
@@ -1494,20 +1566,25 @@ impl ZaloNativeApp {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(32.0);
                                 ui.label(
-                                    RichText::new("Chưa có tin nhắn cục bộ trong phiên này.\nGửi chữ/ảnh/file hoặc bấm đồng bộ sâu để kéo lại toàn bộ dữ liệu máy chủ Zalo.")
+                                    RichText::new("Chưa có tin nhắn cục bộ trong phiên này.\nTài khoản mới đăng nhập cần bấm 'Đồng bộ từ điện thoại' (hoặc xác nhận trên Zalo mobile) để kéo toàn bộ tin nhắn 1-1 & nhóm.")
                                         .size(13.0)
                                         .color(text_muted),
                                 );
                                 ui.add_space(10.0);
-                                let sync_btn = egui::Button::new(
-                                    RichText::new("Đồng bộ sâu ngay")
-                                        .color(Color32::WHITE)
-                                        .strong(),
-                                )
-                                .fill(ZALO_BLUE);
-                                if ui.add(sync_btn).clicked() {
-                                    trigger_full_resync = true;
-                                }
+                                ui.horizontal(|ui| {
+                                    let mob_btn = egui::Button::new(
+                                        RichText::new("Đồng bộ từ điện thoại")
+                                            .color(Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(ZALO_BLUE);
+                                    if ui.add(mob_btn).clicked() {
+                                        trigger_mobile_sync = true;
+                                    }
+                                    if ui.button("Đồng bộ sâu máy chủ").clicked() {
+                                        trigger_full_resync = true;
+                                    }
+                                });
                             });
                         }
                         for m in &msgs {
@@ -1547,6 +1624,9 @@ impl ZaloNativeApp {
                 }
                 if trigger_full_resync {
                     let _ = self.worker.tx.send(UiCommand::FullResync);
+                }
+                if trigger_mobile_sync {
+                    let _ = self.worker.tx.send(UiCommand::SyncFromMobile);
                 }
 
                 // Rich bottom composer bar (Media toolbar + reply/photo preview + input)

@@ -1,6 +1,6 @@
 [package]
 name = "zalo-native"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "LVZ — Ultra-lightweight native Rust Zalo PC client (Zero Electron, Zero Chromium, Zero WebView)"
 
@@ -23,6 +23,7 @@ base64 = "0.22"
 hex = "0.4"
 flate2 = "1.0"
 percent-encoding = "2.3"
+lzma-rs = "0.3"
 url = "2.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

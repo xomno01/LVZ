@@ -20,6 +20,10 @@ use crate::crypto::{
     random_hex, session_decode_aes, session_encode_aes, ws_build_frame,
     ws_decrypt_and_decompress, ws_parse_header, ParamsEncryptor,
 };
+use crate::mobile_sync::{
+    convert_cross_msgs_to_chat_messages, decrypt_and_extract_v0, decrypt_and_extract_v2,
+    extract_raw_rows_v0, extract_raw_rows_v1, RsaSyncKeyPair,
+};
 use crate::models::{
     AppEvent, AuthPhase, ChatMessage, Conversation, QrData, SessionInfo, StickerItem, UiCommand,
     WsStatus,
@@ -342,6 +346,23 @@ pub fn spawn_worker(
     WorkerHandle { tx: cmd_tx }
 }
 
+struct ActiveMobileSync {
+    keypair: Arc<RsaSyncKeyPair>,
+    pc_name: String,
+}
+
+#[derive(Debug, Clone)]
+struct SyncMsgInfo {
+    raw_uid: String,
+    url: String,
+    checksum: String,
+    public_key: String,
+    encrypted_key: String,
+    db_format: i64,
+    msg_thread: i64,
+    msg_total: i64,
+}
+
 struct WorkerCtx {
     http: reqwest::Client,
     storage: Arc<Mutex<Storage>>,
@@ -355,6 +376,8 @@ struct WorkerCtx {
     img_sem: Arc<Semaphore>,
     img_inflight: Arc<Mutex<HashSet<String>>>,
     sticker_cache: HashMap<i64, StickerItem>,
+    mobile_sync: Option<ActiveMobileSync>,
+    last_auto_transfer_ts: i64,
 }
 
 enum WsControlCmd {
@@ -452,6 +475,8 @@ async fn worker_main(
         img_sem: Arc::new(Semaphore::new(6)),
         img_inflight: Arc::new(Mutex::new(HashSet::new())),
         sticker_cache: HashMap::new(),
+        mobile_sync: None,
+        last_auto_transfer_ts: 0,
     };
 
     ctx.log(format!("[BOOT] LVZ initialized (imei={})", ctx.imei));
@@ -517,6 +542,16 @@ async fn worker_main(
                             if let Some(tx) = &ctx.ws_repull_tx {
                                 let _ = tx.send(WsControlCmd::FullResync);
                             }
+                        }
+                    }
+                    UiCommand::SyncFromMobile => {
+                        if let Some(sess) = ctx.session.clone() {
+                            start_mobile_sync(&mut ctx, &sess, String::new(), false).await;
+                        }
+                    }
+                    UiCommand::CancelMobileSync => {
+                        if let Some(sess) = ctx.session.clone() {
+                            cancel_mobile_sync(&mut ctx, &sess).await;
                         }
                     }
                     UiCommand::LoadOlderHistory { conv_id, peer_id, is_group, oldest_msg_id } => {
@@ -683,11 +718,16 @@ async fn worker_main(
                         ctx.cancel_qr();
                         ctx.cancel_ws();
                         ctx.session = None;
+                        ctx.mobile_sync = None;
                         if let Ok(st) = ctx.storage.lock() {
                             let _ = st.remove_kv("zpw_sek");
                             let _ = st.remove_kv("self_avatar_url");
                         }
                         ctx.emit(AppEvent::WsStatusChanged(WsStatus::Disconnected));
+                        ctx.emit(AppEvent::MobileSyncProgress {
+                            active: false,
+                            message: String::new(),
+                        });
                         ctx.emit(AppEvent::LoggedOut);
                         start_qr_flow(&mut ctx, &internal_tx).await;
                     }
@@ -731,6 +771,115 @@ async fn worker_main(
                             refresh_pins_and_unreads(&ctx, &sess).await;
                         }
                     }
+                    InternalMsg::TransferAfterLoginReceived { temp_key, imei, ts } => {
+                        if let Some(sess) = ctx.session.clone() {
+                            let imei_ok = imei.is_empty() || imei == sess.imei;
+                            let total_msgs = ctx
+                                .storage
+                                .lock()
+                                .ok()
+                                .map(|st| st.total_message_count())
+                                .unwrap_or(0);
+                            let now = now_ms();
+                            let age_ok = ts <= 0 || (now - normalize_ts_ms(ts)).abs() < 600_000;
+                            if imei_ok
+                                && age_ok
+                                && !temp_key.is_empty()
+                                && ctx.mobile_sync.is_none()
+                                && total_msgs < 10
+                                && now - ctx.last_auto_transfer_ts > 60_000
+                            {
+                                ctx.last_auto_transfer_ts = now;
+                                ctx.log("[MOBILE-SYNC] Auto-starting transfer_after_login pull_mobile_msg...");
+                                start_mobile_sync(&mut ctx, &sess, temp_key, true).await;
+                            }
+                        }
+                    }
+                    InternalMsg::MobileSyncUserConfirm {
+                        pc_name,
+                        public_key,
+                        user_action,
+                    } => {
+                        let matches = ctx.mobile_sync.as_ref().is_some_and(|a| {
+                            a.keypair.public_key_spki_b64 == public_key
+                                && (pc_name.is_empty() || a.pc_name == pc_name)
+                        });
+                        if matches {
+                            match user_action {
+                                1 | 3 => {
+                                    ctx.log("[MOBILE-SYNC] User confirmed transfer on phone");
+                                    ctx.emit(AppEvent::MobileSyncProgress {
+                                        active: true,
+                                        message: "Điện thoại đã xác nhận! Đang chuẩn bị dữ liệu lịch sử...".to_string(),
+                                    });
+                                }
+                                0 => {
+                                    ctx.log("[MOBILE-SYNC] User rejected transfer on phone");
+                                    ctx.mobile_sync = None;
+                                    ctx.emit(AppEvent::MobileSyncProgress {
+                                        active: false,
+                                        message: "Bạn đã từ chối yêu cầu đồng bộ trên điện thoại.".to_string(),
+                                    });
+                                }
+                                2 => {
+                                    ctx.log("[MOBILE-SYNC] Phone busy restoring");
+                                    ctx.mobile_sync = None;
+                                    ctx.emit(AppEvent::MobileSyncProgress {
+                                        active: false,
+                                        message: "Điện thoại đang bận khôi phục dữ liệu, vui lòng thử lại sau.".to_string(),
+                                    });
+                                }
+                                other => {
+                                    ctx.log(format!("[MOBILE-SYNC] user_confirm action={other}"));
+                                }
+                            }
+                        }
+                    }
+                    InternalMsg::MobileSyncTransferError {
+                        pc_name,
+                        public_key,
+                        status,
+                        error_code,
+                    } => {
+                        let matches = ctx.mobile_sync.as_ref().is_some_and(|a| {
+                            a.keypair.public_key_spki_b64 == public_key
+                                && (pc_name.is_empty() || a.pc_name == pc_name)
+                        });
+                        if matches {
+                            if error_code != 0 {
+                                ctx.log(format!("[MOBILE-SYNC] transfer_error error_code={error_code}"));
+                                ctx.mobile_sync = None;
+                                ctx.emit(AppEvent::MobileSyncProgress {
+                                    active: false,
+                                    message: format!("Đồng bộ từ điện thoại thất bại (mã lỗi {error_code})."),
+                                });
+                            } else if status == 1 {
+                                ctx.emit(AppEvent::MobileSyncProgress {
+                                    active: true,
+                                    message: "Điện thoại đang đóng gói & tải lên lịch sử tin nhắn...".to_string(),
+                                });
+                            } else if status == 2 {
+                                ctx.emit(AppEvent::MobileSyncProgress {
+                                    active: true,
+                                    message: "Điện thoại đang chờ — hãy mở ứng dụng Zalo trên điện thoại.".to_string(),
+                                });
+                            }
+                        }
+                    }
+                    InternalMsg::MobileSyncBackupReady(info) => {
+                        if let Some(sess) = ctx.session.clone() {
+                            handle_mobile_sync_backup_ready(&ctx, &sess, &internal_tx, info);
+                        }
+                    }
+                    InternalMsg::MobileSyncFinished(pk) => {
+                        if ctx
+                            .mobile_sync
+                            .as_ref()
+                            .is_some_and(|a| a.keypair.public_key_spki_b64 == pk)
+                        {
+                            ctx.mobile_sync = None;
+                        }
+                    }
                 }
             }
             else => break,
@@ -751,6 +900,24 @@ enum InternalMsg {
     UnknownGroupsDiscovered(Vec<String>),
     StickersDiscovered(Vec<(String, String, i64)>),
     RefreshPinsAndUnreads,
+    TransferAfterLoginReceived {
+        temp_key: String,
+        imei: String,
+        ts: i64,
+    },
+    MobileSyncUserConfirm {
+        pc_name: String,
+        public_key: String,
+        user_action: i64,
+    },
+    MobileSyncTransferError {
+        pc_name: String,
+        public_key: String,
+        status: i64,
+        error_code: i64,
+    },
+    MobileSyncBackupReady(SyncMsgInfo),
+    MobileSyncFinished(String),
 }
 
 fn spawn_image_fetch(ctx: &WorkerCtx, url: String, is_avatar: bool) {
@@ -1466,16 +1633,31 @@ async fn sync_all_data(
 
     // 3. Resolve group member profiles (/api/group/getgi/v2 -> currentMems)
     if !group_peer_ids.is_empty() {
-        let mut member_profiles: Vec<(String, String, String)> = Vec::new();
-        for gid in group_peer_ids.iter().take(30) {
-            if let Ok((gname, gavatar, mems)) = fetch_group_detail_and_members(&ctx.http, session, gid).await {
-                if !gname.is_empty() || !gavatar.is_empty() {
-                    if let Ok(st) = ctx.storage.lock() {
-                        let _ = st.update_conversation_profile(&format!("g{gid}"), gid, true, &gname, &gavatar);
-                    }
+        let sem = Arc::new(Semaphore::new(4));
+        let (rtx, mut rrx) = mpsc::unbounded_channel::<(String, String, String, Vec<(String, String, String)>)>();
+        for gid in group_peer_ids.iter().take(60) {
+            let sem = sem.clone();
+            let http = ctx.http.clone();
+            let sess = session.clone();
+            let gid = gid.clone();
+            let rtx = rtx.clone();
+            tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                if let Ok((gname, gavatar, mems)) = fetch_group_detail_and_members(&http, &sess, &gid).await {
+                    let _ = rtx.send((gid, gname, gavatar, mems));
                 }
-                member_profiles.extend(mems);
+            });
+        }
+        drop(rtx);
+
+        let mut member_profiles: Vec<(String, String, String)> = Vec::new();
+        while let Some((gid, gname, gavatar, mems)) = rrx.recv().await {
+            if !gname.is_empty() || !gavatar.is_empty() {
+                if let Ok(st) = ctx.storage.lock() {
+                    let _ = st.update_conversation_profile(&format!("g{gid}"), &gid, true, &gname, &gavatar);
+                }
             }
+            member_profiles.extend(mems);
         }
         if !member_profiles.is_empty() {
             ctx.log(format!("[SYNC] Cached {} group member profiles", member_profiles.len()));
@@ -1507,16 +1689,11 @@ async fn sync_all_data(
         Err(e) => ctx.log(format!("[SYNC] Unread marks error: {e}")),
     }
 
-    // 6. Archived chat list (/api/archivedchat/list)
+    // 6. Archived chat list (/api/archivedchat/list) — log only; never spawn unnamed dead stubs
     match fetch_archived_chats(&ctx.http, session).await {
         Ok(archived) => {
             if !archived.is_empty() {
-                ctx.log(format!("[SYNC] Archived conversations: {}", archived.len()));
-                if let Ok(st) = ctx.storage.lock() {
-                    for (cid, pid, is_grp) in archived {
-                        st.ensure_conversation_stub(&cid, &pid, is_grp);
-                    }
-                }
+                ctx.log(format!("[SYNC] Archived conversations reported: {}", archived.len()));
             }
         }
         Err(e) => ctx.log(format!("[SYNC] Archived list error: {e}")),
@@ -1575,18 +1752,8 @@ async fn sync_all_data(
                 clear_unreads.len()
             ));
             if let Ok(st) = ctx.storage.lock() {
-                for (cid, pid, is_grp, last_mid) in clear_unreads {
-                    st.ensure_conversation_stub(&cid, &pid, is_grp);
+                for (cid, _pid, _is_grp, last_mid) in clear_unreads {
                     st.update_last_seen_msg_id(&cid, &last_mid);
-                    if let Some(existing) = st.get_conversation(&cid) {
-                        if existing.name == existing.peer_id || existing.avatar_url.is_empty() {
-                            if is_grp {
-                                unknown_gids.push(pid);
-                            } else {
-                                unknown_uids.push(pid);
-                            }
-                        }
-                    }
                 }
                 for mut m in preloaded {
                     if !m.is_self && m.sender_name.is_empty() && !m.sender_id.is_empty() {
@@ -1599,7 +1766,7 @@ async fn sync_all_data(
                     let peer_id = m.conv_id.trim_start_matches('g').to_string();
                     if is_group {
                         if let Some(existing) = st.get_conversation(&m.conv_id) {
-                            if existing.name == existing.peer_id || existing.avatar_url.is_empty() {
+                            if existing.name.is_empty() || existing.name == existing.peer_id || existing.name == existing.id {
                                 unknown_gids.push(existing.peer_id);
                             }
                         } else {
@@ -1607,7 +1774,7 @@ async fn sync_all_data(
                             unknown_gids.push(peer_id);
                         }
                     } else if let Some(existing) = st.get_conversation(&m.conv_id) {
-                        if existing.name == existing.peer_id || existing.avatar_url.is_empty() {
+                        if existing.name.is_empty() || existing.name == existing.peer_id || existing.name == existing.id {
                             unknown_uids.push(existing.peer_id);
                         }
                     } else {
@@ -1639,18 +1806,8 @@ async fn sync_all_data(
             if !seen_entries.is_empty() {
                 ctx.log(format!("[SYNC] Cross-device last-seen entries: {}", seen_entries.len()));
                 if let Ok(st) = ctx.storage.lock() {
-                    for (cid, pid, is_grp, last_mid) in seen_entries {
-                        st.ensure_conversation_stub(&cid, &pid, is_grp);
+                    for (cid, _pid, _is_grp, last_mid) in seen_entries {
                         st.update_last_seen_msg_id(&cid, &last_mid);
-                        if let Some(existing) = st.get_conversation(&cid) {
-                            if existing.name == existing.peer_id || existing.avatar_url.is_empty() {
-                                if is_grp {
-                                    unknown_gids.push(pid);
-                                } else {
-                                    unknown_uids.push(pid);
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -1658,28 +1815,42 @@ async fn sync_all_data(
         Err(e) => ctx.log(format!("[SYNC] get-last-seen error: {e}")),
     }
 
-    // 10. Group Cloud + Media Store history sync (/api/cm/getrecentv2 + /api/mediastore/preview & list)
-    for gid in group_peer_ids.iter().take(15) {
-        let conv_id = format!("g{gid}");
-        let mut group_msgs = Vec::new();
-        if let Ok(cloud) = fetch_cloud_history(&ctx.http, session, &conv_id, gid, true, false, None).await {
-            group_msgs.extend(cloud);
-        }
-        if let Ok(ms) = fetch_group_mediastore_preview(&ctx.http, session, &conv_id, gid).await {
-            group_msgs.extend(ms);
-        }
-        if full_mode {
-            if let Ok(all_ms) = fetch_group_mediastore_list_all(&ctx.http, session, &conv_id, gid, 2).await {
-                group_msgs.extend(all_ms);
-            }
-        }
-        if !group_msgs.is_empty() {
-            ctx.log(format!("[SYNC] Group {conv_id} synced {} historical/media items", group_msgs.len()));
-            touched_convs.insert(conv_id.clone());
-            if let Ok(st) = ctx.storage.lock() {
-                for m in &group_msgs {
-                    let _ = st.insert_message(m);
+    // 10. Group Cloud + Media Store history sync (/api/cm/getrecentv2 + /api/mediastore/preview & list) across ALL active groups
+    if !group_peer_ids.is_empty() {
+        let sem = Arc::new(Semaphore::new(4));
+        let (gtx, mut grx) = mpsc::unbounded_channel::<(String, Vec<ChatMessage>)>();
+        for gid in &group_peer_ids {
+            let sem = sem.clone();
+            let http = ctx.http.clone();
+            let sess = session.clone();
+            let gid = gid.clone();
+            let gtx = gtx.clone();
+            tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let conv_id = format!("g{gid}");
+                let mut group_msgs = Vec::new();
+                if let Ok(cloud) = fetch_cloud_history(&http, &sess, &conv_id, &gid, true, false, None).await {
+                    group_msgs.extend(cloud);
                 }
+                if let Ok(ms) = fetch_group_mediastore_preview(&http, &sess, &conv_id, &gid).await {
+                    group_msgs.extend(ms);
+                }
+                if full_mode {
+                    if let Ok(all_ms) = fetch_group_mediastore_list_all(&http, &sess, &conv_id, &gid, 2).await {
+                        group_msgs.extend(all_ms);
+                    }
+                }
+                if !group_msgs.is_empty() {
+                    let _ = gtx.send((conv_id, group_msgs));
+                }
+            });
+        }
+        drop(gtx);
+        while let Some((conv_id, group_msgs)) = grx.recv().await {
+            ctx.log(format!("[SYNC] Group {conv_id} synced {} historical/media items", group_msgs.len()));
+            touched_convs.insert(conv_id);
+            if let Ok(mut st) = ctx.storage.lock() {
+                let _ = st.insert_messages_batch(&group_msgs);
             }
         }
     }
@@ -1703,6 +1874,10 @@ async fn sync_all_data(
         }
         st.reconcile_conversation_timestamps();
         st.reconcile_unread_counts();
+        let pruned = st.prune_ghost_conversations();
+        if pruned > 0 {
+            ctx.log(format!("[SYNC] Pruned {pruned} unnamed empty ghost conversations"));
+        }
 
         for cid in touched_convs {
             if let Ok(msgs) = st.load_messages(&cid, 500) {
@@ -1712,7 +1887,7 @@ async fn sync_all_data(
         if let Ok(merged) = st.load_conversations() {
             let mut missing_groups = Vec::new();
             for c in &merged {
-                if c.is_group && (c.name == c.peer_id || c.avatar_url.is_empty()) {
+                if c.is_group && (c.name.is_empty() || c.name == c.peer_id || c.name == c.id) {
                     missing_groups.push(c.peer_id.clone());
                 }
             }
@@ -1768,8 +1943,7 @@ async fn refresh_pins_and_unreads(ctx: &WorkerCtx, session: &SessionInfo) {
         .unwrap_or_default();
     if let Ok(entries) = fetch_last_seen(&ctx.http, session, &groups, &oneone).await {
         if let Ok(st) = ctx.storage.lock() {
-            for (cid, pid, is_grp, last_mid) in entries {
-                st.ensure_conversation_stub(&cid, &pid, is_grp);
+            for (cid, _pid, _is_grp, last_mid) in entries {
                 st.update_last_seen_msg_id(&cid, &last_mid);
             }
             st.reconcile_unread_counts();
@@ -1899,8 +2073,7 @@ async fn handle_load_older_history(
         .await
         {
             if let Ok(st) = storage.lock() {
-                for (cid, pid, is_grp, last_mid) in clear_unreads {
-                    st.ensure_conversation_stub(&cid, &pid, is_grp);
+                for (cid, _pid, _is_grp, last_mid) in clear_unreads {
                     st.update_last_seen_msg_id(&cid, &last_mid);
                 }
                 for mut m in preloaded {
@@ -4892,8 +5065,7 @@ fn process_control_frame(
     let clear_entries = parse_clear_unreads_entries(root);
     if !clear_entries.is_empty() {
         if let Ok(st) = storage.lock() {
-            for (cid, pid, is_grp, lmid) in clear_entries {
-                st.ensure_conversation_stub(&cid, &pid, is_grp);
+            for (cid, _pid, _is_grp, lmid) in clear_entries {
                 st.update_last_seen_msg_id(&cid, &lmid);
             }
             st.reconcile_unread_counts();
@@ -4963,21 +5135,16 @@ fn process_control_frame(
                 .or_else(|| c.get("act"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            let act_type = content_val
+                .get("act_type")
+                .or_else(|| c.get("act_type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let msg_type = content_val
                 .get("msgType")
                 .or_else(|| c.get("msgType"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-
-            if act == "transfer_after_login" {
-                transfer_signal_seen = true;
-                continue;
-            }
-            if act.contains("pin") || act.contains("unread") {
-                need_refresh_pins_unreads = true;
-                continue;
-            }
-
             let data_obj = match content_val.get("data") {
                 Some(Value::String(s)) => {
                     serde_json::from_str::<Value>(s.trim()).unwrap_or(Value::Null)
@@ -4985,6 +5152,85 @@ fn process_control_frame(
                 Some(other) => other.clone(),
                 None => content_val.clone(),
             };
+
+            if act == "transfer_after_login" {
+                transfer_signal_seen = true;
+                if act_type != "transfer_sync2" {
+                    let temp_key = data_obj
+                        .get("temp_key")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let imei = data_obj
+                        .get("imei")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let ts = content_val
+                        .get("ts")
+                        .or_else(|| c.get("ts"))
+                        .and_then(val_to_i64)
+                        .unwrap_or(0);
+                    if !temp_key.is_empty() {
+                        let _ = internal_tx.send(InternalMsg::TransferAfterLoginReceived {
+                            temp_key,
+                            imei,
+                            ts,
+                        });
+                    }
+                }
+                continue;
+            }
+            if act == "user_confirm" {
+                let pc_name = data_obj
+                    .get("pc_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let public_key = data_obj
+                    .get("public_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let user_action = data_obj.get("user_action").and_then(val_to_i64).unwrap_or(-1);
+                let _ = internal_tx.send(InternalMsg::MobileSyncUserConfirm {
+                    pc_name,
+                    public_key,
+                    user_action,
+                });
+                continue;
+            }
+            if act == "transfer_error" {
+                let pc_name = data_obj
+                    .get("pc_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let public_key = data_obj
+                    .get("public_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let status = data_obj.get("status").and_then(val_to_i64).unwrap_or(0);
+                let error_code = data_obj.get("error_code").and_then(val_to_i64).unwrap_or(0);
+                let _ = internal_tx.send(InternalMsg::MobileSyncTransferError {
+                    pc_name,
+                    public_key,
+                    status,
+                    error_code,
+                });
+                continue;
+            }
+            if act == "syncmsg_info" {
+                if let Some(info) = parse_syncmsg_info_control(&data_obj) {
+                    let _ = internal_tx.send(InternalMsg::MobileSyncBackupReady(info));
+                }
+                continue;
+            }
+            if act.contains("pin") || act.contains("unread") {
+                need_refresh_pins_unreads = true;
+                continue;
+            }
 
             if act == "join" || act == "leave" || act.contains("group") {
                 let gid = data_obj
@@ -5057,7 +5303,7 @@ fn process_control_frame(
         emit_log(
             event_tx,
             repaint,
-            "[SYNC] Mobile transfer_after_login signal detected (mobile CrossDB sync requires phone confirmation)",
+            "[SYNC] Mobile transfer_after_login signal detected (ready for CrossDB sync)",
         );
     }
     if need_refresh_pins_unreads {
@@ -5129,9 +5375,6 @@ fn process_incoming_push(
     if !seen_updates.is_empty() {
         if let Ok(st) = storage.lock() {
             for (cid, lmid) in &seen_updates {
-                let is_grp = cid.starts_with('g');
-                let pid = cid.trim_start_matches('g');
-                st.ensure_conversation_stub(cid, pid, is_grp);
                 st.update_last_seen_msg_id(cid, lmid);
             }
         }
@@ -5195,9 +5438,9 @@ fn process_incoming_push(
                         conv.name.clone()
                     };
                 }
-                if is_group && (conv.name == conv.peer_id || conv.avatar_url.is_empty()) {
+                if is_group && (conv.name.is_empty() || conv.name == conv.peer_id || conv.name == conv.id) {
                     unknown_gids.push(conv.peer_id);
-                } else if !is_group && (conv.name == conv.peer_id || conv.avatar_url.is_empty()) {
+                } else if !is_group && (conv.name.is_empty() || conv.name == conv.peer_id || conv.name == conv.id) {
                     unknown_uids.push(conv.peer_id);
                 }
             }
@@ -5553,6 +5796,606 @@ fn parse_rich_content(
     (text, thumb_url, file_url, None)
 }
 
+fn parse_syncmsg_info_control(data_obj: &Value) -> Option<SyncMsgInfo> {
+    let url = data_obj.get("url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let public_key = data_obj
+        .get("public_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let encrypted_key = data_obj
+        .get("encrypted_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if public_key.is_empty() {
+        return None;
+    }
+
+    let db_info_val = match data_obj.get("db_info") {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s.trim()).unwrap_or(Value::Null),
+        Some(other) => other.clone(),
+        None => Value::Null,
+    };
+    let db_format = db_info_val.get("db_format").and_then(val_to_i64).unwrap_or(0);
+    let backup_db = db_info_val.get("backup_db");
+    let origin_db = db_info_val.get("origin_db");
+    let backup_total = backup_db.and_then(|x| x.get("msg_total")).and_then(val_to_i64).unwrap_or(0);
+    let origin_total = origin_db.and_then(|x| x.get("msg_total")).and_then(val_to_i64).unwrap_or(0);
+    let backup_thread = backup_db.and_then(|x| x.get("msg_thread")).and_then(val_to_i64).unwrap_or(0);
+    let origin_thread = origin_db.and_then(|x| x.get("msg_thread")).and_then(val_to_i64).unwrap_or(0);
+    let msg_total = if backup_total > 0 { backup_total } else { origin_total };
+    let msg_thread = if backup_thread > 0 { backup_thread } else { origin_thread };
+
+    Some(SyncMsgInfo {
+        raw_uid: data_obj.get("uid").map(val_to_str).unwrap_or_default(),
+        url,
+        checksum: data_obj
+            .get("checksum_code")
+            .or_else(|| data_obj.get("checksum"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        public_key,
+        encrypted_key,
+        db_format,
+        msg_thread,
+        msg_total,
+    })
+}
+
+fn parse_znoise_response(
+    dec_val: &Value,
+    plain_uids: &[u64],
+    plain_gids: &[u64],
+    existing_groups: &HashSet<String>,
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let inner = unwrap_zalo_json_layers(dec_val.clone());
+
+    if let Some(arr) = inner.get("fids").and_then(|v| v.as_array()) {
+        for (plain, noise_val) in plain_uids.iter().zip(arr.iter()) {
+            let noise = val_to_str(noise_val);
+            if noise.is_empty() || noise == "0" {
+                continue;
+            }
+            let as_group = format!("g{noise}");
+            let mapped = if existing_groups.contains(&as_group) {
+                as_group
+            } else {
+                noise
+            };
+            out.insert(plain.to_string(), mapped);
+        }
+    }
+    if let Some(arr) = inner.get("gids").and_then(|v| v.as_array()) {
+        for (plain, noise_val) in plain_gids.iter().zip(arr.iter()) {
+            let noise = val_to_str(noise_val);
+            if noise.is_empty() || noise == "0" {
+                continue;
+            }
+            let mapped = if noise.starts_with('g') {
+                noise
+            } else {
+                format!("g{noise}")
+            };
+            out.insert(plain.to_string(), mapped);
+        }
+    }
+    out
+}
+
+async fn fetch_znoise_map(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    plain_uids: &[u64],
+    plain_gids: &[u64],
+    existing_groups: &HashSet<String>,
+) -> Result<HashMap<String, String>, String> {
+    let mut all_mapped = HashMap::new();
+    let mut uid_idx = 0usize;
+    let mut gid_idx = 0usize;
+
+    while uid_idx < plain_uids.len() || gid_idx < plain_gids.len() {
+        let uid_slice = &plain_uids[uid_idx..(uid_idx + 300).min(plain_uids.len())];
+        let gid_slice = &plain_gids[gid_idx..(gid_idx + 300).min(plain_gids.len())];
+        uid_idx += uid_slice.len();
+        gid_idx += gid_slice.len();
+
+        let mut req_obj = serde_json::Map::new();
+        if !uid_slice.is_empty() {
+            req_obj.insert("fids".to_string(), json!(uid_slice));
+        }
+        if !gid_slice.is_empty() {
+            req_obj.insert("gids".to_string(), json!(gid_slice));
+        }
+        let payload_str = Value::Object(req_obj).to_string();
+        let enc = session_encode_aes(&session.zpw_enk, &payload_str)?;
+        let form_body = format!("params={}", utf8_percent_encode(&enc, NON_ALPHANUMERIC));
+        let url = format!(
+            "https://zwid.api.zalo.me/api/znoise?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"
+        );
+
+        let resp = http
+            .post(&url)
+            .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(form_body)
+            .send()
+            .await
+            .map_err(|e| format!("znoise HTTP err: {e}"))?;
+        let body = resp.text().await.map_err(|e| format!("znoise read err: {e}"))?;
+        let root: Value =
+            serde_json::from_str(&body).map_err(|e| format!("znoise JSON err: {e}"))?;
+        let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
+        if ec != 0 {
+            return Err(format!("znoise error_code={ec}"));
+        }
+        let dec_val = match root.get("data") {
+            Some(Value::String(s)) => {
+                let dec = session_decode_aes(&session.zpw_enk, s)?;
+                serde_json::from_str::<Value>(&dec).unwrap_or(Value::Null)
+            }
+            Some(other) => other.clone(),
+            None => Value::Null,
+        };
+        let batch_map = parse_znoise_response(&dec_val, uid_slice, gid_slice, existing_groups);
+        all_mapped.extend(batch_map);
+    }
+
+    Ok(all_mapped)
+}
+
+async fn start_mobile_sync(
+    ctx: &mut WorkerCtx,
+    session: &SessionInfo,
+    temp_key: String,
+    is_auto: bool,
+) {
+    let keypair = match RsaSyncKeyPair::generate() {
+        Ok(k) => Arc::new(k),
+        Err(e) => {
+            ctx.log(format!("[MOBILE-SYNC] RSA keygen failed: {e}"));
+            ctx.emit(AppEvent::MobileSyncProgress {
+                active: false,
+                message: format!("Không tạo được khóa RSA đồng bộ: {e}"),
+            });
+            return;
+        }
+    };
+
+    let pc_name = computer_name();
+    let payload = json!({
+        "pc_name": pc_name,
+        "public_key": keypair.public_key_spki_b64,
+        "from_seq_id": 0,
+        "is_retry": 0,
+        "min_seq_id": 0,
+        "temp_key": temp_key,
+        "imei": session.imei,
+    });
+    let enc = match session_encode_aes(&session.zpw_enk, &payload.to_string()) {
+        Ok(s) => s,
+        Err(e) => {
+            ctx.emit(AppEvent::MobileSyncProgress {
+                active: false,
+                message: format!("Lỗi mã hóa yêu cầu đồng bộ: {e}"),
+            });
+            return;
+        }
+    };
+
+    ctx.mobile_sync = Some(ActiveMobileSync {
+        keypair: keypair.clone(),
+        pc_name: pc_name.clone(),
+    });
+
+    let banner = if is_auto {
+        "Đang tự động đồng bộ tin nhắn từ điện thoại sang LVZ...".to_string()
+    } else {
+        "Đã gửi yêu cầu — hãy mở Zalo trên điện thoại và bấm 'Đồng ý' đồng bộ...".to_string()
+    };
+    ctx.emit(AppEvent::MobileSyncProgress {
+        active: true,
+        message: banner,
+    });
+
+    let domain = session.domain_for("file", DEFAULT_FILE_DOMAIN);
+    let url = format!("{domain}/api/message/pull_mobile_msg");
+    let resp = ctx
+        .http
+        .get(&url)
+        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+        .query(&[
+            ("zpw_ver", API_VERSION.to_string()),
+            ("zpw_type", API_TYPE.to_string()),
+            ("params", enc),
+        ])
+        .send()
+        .await;
+
+    match resp {
+        Ok(r) => {
+            let body = r.text().await.unwrap_or_default();
+            if let Ok(root) = serde_json::from_str::<Value>(&body) {
+                let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(0);
+                if ec != 0 {
+                    let em = root
+                        .get("error_message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Unknown error");
+                    ctx.log(format!("[MOBILE-SYNC] pull_mobile_msg error_code={ec}: {em}"));
+                    if is_auto {
+                        // Auto-sync failed (e.g. temp_key expired); fall back cleanly so user isn't stuck
+                        ctx.mobile_sync = None;
+                        ctx.emit(AppEvent::MobileSyncProgress {
+                            active: false,
+                            message: String::new(),
+                        });
+                    } else {
+                        ctx.mobile_sync = None;
+                        ctx.emit(AppEvent::MobileSyncProgress {
+                            active: false,
+                            message: format!("Không thể gửi yêu cầu đồng bộ ĐT (mã {ec}: {em})."),
+                        });
+                    }
+                    return;
+                }
+            }
+            ctx.log(format!("[MOBILE-SYNC] pull_mobile_msg accepted (auto={is_auto}, pc_name={pc_name})"));
+        }
+        Err(e) => {
+            ctx.log(format!("[MOBILE-SYNC] pull_mobile_msg HTTP err: {e}"));
+            ctx.mobile_sync = None;
+            ctx.emit(AppEvent::MobileSyncProgress {
+                active: false,
+                message: format!("Lỗi kết nối pull_mobile_msg: {e}"),
+            });
+        }
+    }
+}
+
+async fn cancel_mobile_sync(ctx: &mut WorkerCtx, session: &SessionInfo) {
+    let Some(active) = ctx.mobile_sync.take() else {
+        ctx.emit(AppEvent::MobileSyncProgress {
+            active: false,
+            message: String::new(),
+        });
+        return;
+    };
+    let domain = session.domain_for("file", DEFAULT_FILE_DOMAIN);
+    let payload = json!({
+        "pc_name": active.pc_name,
+        "public_key": active.keypair.public_key_spki_b64,
+        "imei": session.imei,
+    });
+    if let Ok(enc) = session_encode_aes(&session.zpw_enk, &payload.to_string()) {
+        let url = format!("{domain}/api/message/cancel_pull_mobile_msg");
+        let _ = ctx
+            .http
+            .get(&url)
+            .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+            .query(&[
+                ("zpw_ver", API_VERSION.to_string()),
+                ("zpw_type", API_TYPE.to_string()),
+                ("params", enc),
+            ])
+            .send()
+            .await;
+    }
+    ctx.log("[MOBILE-SYNC] Cancelled active mobile sync");
+    ctx.emit(AppEvent::MobileSyncProgress {
+        active: false,
+        message: "Đã hủy đồng bộ từ điện thoại.".to_string(),
+    });
+}
+
+async fn delete_snapshot_mobile_msg(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    public_key: &str,
+) {
+    let domain = session.domain_for("file", DEFAULT_FILE_DOMAIN);
+    let payload = json!({
+        "public_key": public_key,
+        "imei": session.imei,
+    });
+    if let Ok(enc) = session_encode_aes(&session.zpw_enk, &payload.to_string()) {
+        let url = format!("{domain}/api/message/delete_snapshot_mobile_msg");
+        let _ = http
+            .get(&url)
+            .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+            .query(&[
+                ("zpw_ver", API_VERSION.to_string()),
+                ("zpw_type", API_TYPE.to_string()),
+                ("params", enc),
+            ])
+            .send()
+            .await;
+    }
+}
+
+fn handle_mobile_sync_backup_ready(
+    ctx: &WorkerCtx,
+    session: &SessionInfo,
+    internal_tx: &mpsc::UnboundedSender<InternalMsg>,
+    info: SyncMsgInfo,
+) {
+    let Some(active) = ctx.mobile_sync.as_ref() else {
+        return;
+    };
+    if active.keypair.public_key_spki_b64 != info.public_key {
+        ctx.log("[MOBILE-SYNC] Ignoring syncmsg_info with mismatched public_key");
+        return;
+    }
+
+    let keypair = active.keypair.clone();
+    let http = ctx.http.clone();
+    let sess = session.clone();
+    let storage = ctx.storage.clone();
+    let event_tx = ctx.event_tx.clone();
+    let repaint = ctx.repaint.clone();
+    let itx = internal_tx.clone();
+
+    emit_log(
+        &event_tx,
+        &repaint,
+        format!(
+            "[MOBILE-SYNC] syncmsg_info ready: format={}, threads={}, msgs={}, checksum={}",
+            info.db_format, info.msg_thread, info.msg_total, info.checksum
+        ),
+    );
+
+    tokio::spawn(async move {
+        let finish_err = |msg: String| {
+            emit_log(&event_tx, &repaint, format!("[MOBILE-SYNC] Error: {msg}"));
+            let _ = event_tx.send(AppEvent::MobileSyncProgress {
+                active: false,
+                message: msg,
+            });
+            let _ = itx.send(InternalMsg::MobileSyncFinished(info.public_key.clone()));
+            (repaint)();
+        };
+
+        if info.url.is_empty() {
+            delete_snapshot_mobile_msg(&http, &sess, &info.public_key).await;
+            let _ = event_tx.send(AppEvent::MobileSyncProgress {
+                active: false,
+                message: "Điện thoại không trả về URL tải bản sao lưu.".to_string(),
+            });
+            let _ = itx.send(InternalMsg::MobileSyncFinished(info.public_key.clone()));
+            (repaint)();
+            return;
+        }
+
+        let _ = event_tx.send(AppEvent::MobileSyncProgress {
+            active: true,
+            message: format!(
+                "Đang tải bản sao lưu ({} hội thoại / {} tin nhắn)...",
+                info.msg_thread, info.msg_total
+            ),
+        });
+        (repaint)();
+
+        let resp = match http
+            .get(&info.url)
+            .header(reqwest::header::COOKIE, format!("zpw_sek={}", sess.zpw_sek))
+            .timeout(Duration::from_secs(180))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return finish_err(format!("Tải bản sao lưu thất bại: {e}")),
+        };
+        if !resp.status().is_success() {
+            return finish_err(format!("Tải bản sao lưu lỗi HTTP {}", resp.status()));
+        }
+        let enc_bytes = match resp.bytes().await {
+            Ok(b) => b.to_vec(),
+            Err(e) => return finish_err(format!("Đọc dữ liệu sao lưu thất bại: {e}")),
+        };
+        emit_log(
+            &event_tx,
+            &repaint,
+            format!("[MOBILE-SYNC] Downloaded {} bytes, decrypting...", enc_bytes.len()),
+        );
+
+        let _ = event_tx.send(AppEvent::MobileSyncProgress {
+            active: true,
+            message: "Đang giải mã & giải nén tin nhắn CrossDB...".to_string(),
+        });
+        (repaint)();
+
+        let raw_aes_key = match keypair.decrypt_pkcs1(&info.encrypted_key) {
+            Ok(k) => k,
+            Err(e) => return finish_err(format!("Giải mã RSA encrypted_key thất bại: {e}")),
+        };
+
+        let db_format = info.db_format;
+        let work_dir = Storage::data_dir().join("mobile_sync_work");
+        let raw_rows_res = tokio::task::spawn_blocking(move || {
+            if db_format == 0 {
+                let db_bytes = decrypt_and_extract_v0(&enc_bytes, &raw_aes_key)?;
+                extract_raw_rows_v0(&db_bytes, &work_dir)
+            } else {
+                let files = decrypt_and_extract_v2(&enc_bytes, &raw_aes_key)?;
+                extract_raw_rows_v1(&files, &work_dir)
+            }
+        })
+        .await;
+
+        let raw_rows = match raw_rows_res {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(e)) => return finish_err(format!("Giải nén CrossDB thất bại: {e}")),
+            Err(e) => return finish_err(format!("Tác vụ giải mã lỗi: {e}")),
+        };
+
+        if raw_rows.is_empty() {
+            delete_snapshot_mobile_msg(&http, &sess, &info.public_key).await;
+            let _ = event_tx.send(AppEvent::MobileSyncProgress {
+                active: false,
+                message: "Không có tin nhắn hợp lệ trong gói sao lưu.".to_string(),
+            });
+            let _ = itx.send(InternalMsg::MobileSyncFinished(info.public_key.clone()));
+            (repaint)();
+            return;
+        }
+
+        let mut uid_set = HashSet::new();
+        let mut gid_set = HashSet::new();
+        for row in &raw_rows {
+            if let Ok(oid) = row.owner_plain_id.parse::<u64>() {
+                if oid > 0 {
+                    if row.is_group {
+                        gid_set.insert(oid);
+                    } else {
+                        uid_set.insert(oid);
+                    }
+                }
+            }
+            if row.sender_plain_id != info.raw_uid && row.sender_plain_id != "0" {
+                if let Ok(sid) = row.sender_plain_id.parse::<u64>() {
+                    if sid > 0 {
+                        uid_set.insert(sid);
+                    }
+                }
+            }
+        }
+        let plain_uids: Vec<u64> = uid_set.into_iter().collect();
+        let plain_gids: Vec<u64> = gid_set.into_iter().collect();
+
+        let existing_groups: HashSet<String> = storage
+            .lock()
+            .ok()
+            .and_then(|st| st.load_conversations().ok())
+            .map(|convs| {
+                convs
+                    .into_iter()
+                    .filter(|c| c.is_group)
+                    .map(|c| c.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let _ = event_tx.send(AppEvent::MobileSyncProgress {
+            active: true,
+            message: format!(
+                "Đang ánh xạ ID & nhập {} tin nhắn từ điện thoại...",
+                raw_rows.len()
+            ),
+        });
+        (repaint)();
+
+        let mut noise_map = match fetch_znoise_map(
+            &http,
+            &sess,
+            &plain_uids,
+            &plain_gids,
+            &existing_groups,
+        )
+        .await
+        {
+            Ok(m) => m,
+            Err(e) => return finish_err(format!("Ánh xạ /api/znoise thất bại: {e}")),
+        };
+        if !info.raw_uid.is_empty() {
+            noise_map.insert(info.raw_uid.clone(), sess.uid.clone());
+        }
+
+        let converted = convert_cross_msgs_to_chat_messages(
+            &raw_rows,
+            &info.raw_uid,
+            &sess.uid,
+            &sess.display_name,
+            &noise_map,
+        );
+
+        let mut touched_convs: HashSet<String> = HashSet::new();
+        for m in &converted.messages {
+            touched_convs.insert(m.conv_id.clone());
+        }
+
+        let mut unknown_uids = converted.unknown_sender_uids.clone();
+        let mut unknown_gids = Vec::new();
+        let mut inserted = 0usize;
+        if let Ok(mut st) = storage.lock() {
+            for cid in &touched_convs {
+                let is_grp = cid.starts_with('g');
+                let pid = cid.trim_start_matches('g');
+                st.ensure_conversation_stub(cid, pid, is_grp);
+            }
+            inserted = st.insert_messages_batch(&converted.messages).unwrap_or(0);
+            st.backfill_missing_sender_names();
+            st.reconcile_conversation_timestamps();
+            st.reconcile_unread_counts();
+            st.prune_ghost_conversations();
+
+            for cid in &touched_convs {
+                if let Some(conv) = st.get_conversation(cid) {
+                    if conv.name.is_empty() || conv.name == conv.peer_id || conv.name == conv.id {
+                        if conv.is_group {
+                            unknown_gids.push(conv.peer_id);
+                        } else {
+                            unknown_uids.push(conv.peer_id);
+                        }
+                    }
+                }
+            }
+            if let Ok(convs) = st.load_conversations() {
+                for c in convs.iter().take(12) {
+                    if touched_convs.contains(&c.id) {
+                        if let Ok(msgs) = st.load_messages(&c.id, 500) {
+                            let _ = event_tx.send(AppEvent::MessagesLoaded {
+                                conv_id: c.id.clone(),
+                                messages: msgs,
+                            });
+                        }
+                    }
+                }
+                let _ = event_tx.send(AppEvent::ConversationsLoaded(convs));
+            }
+        }
+
+        if !unknown_uids.is_empty() {
+            unknown_uids.sort();
+            unknown_uids.dedup();
+            let _ = itx.send(InternalMsg::UnknownUidsDiscovered(unknown_uids));
+        }
+        if !unknown_gids.is_empty() {
+            unknown_gids.sort();
+            unknown_gids.dedup();
+            let _ = itx.send(InternalMsg::UnknownGroupsDiscovered(unknown_gids));
+        }
+        if !converted.sticker_refs.is_empty() {
+            let _ = itx.send(InternalMsg::StickersDiscovered(converted.sticker_refs));
+        }
+
+        delete_snapshot_mobile_msg(&http, &sess, &info.public_key).await;
+        emit_log(
+            &event_tx,
+            &repaint,
+            format!(
+                "[MOBILE-SYNC] Imported {inserted} msgs across {} conversations!",
+                touched_convs.len()
+            ),
+        );
+        let _ = event_tx.send(AppEvent::SyncStatusChanged(format!(
+            "Đã đồng bộ {inserted} tin nhắn ĐT"
+        )));
+        let _ = event_tx.send(AppEvent::MobileSyncProgress {
+            active: false,
+            message: format!(
+                "Đã đồng bộ thành công {inserted} tin nhắn từ điện thoại ({} hội thoại)!",
+                touched_convs.len()
+            ),
+        });
+        let _ = itx.send(InternalMsg::MobileSyncFinished(info.public_key.clone()));
+        (repaint)();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5837,5 +6680,38 @@ mod tests {
         let v1: Value = serde_json::from_slice(body1).unwrap();
         assert_eq!(v1["lastId"], json!(1));
         assert_eq!(v1["preIds"], json!([]));
+    }
+
+    #[test]
+    fn parse_znoise_and_syncmsg_info_handle_uids_gids_and_db_info() {
+        let mut existing_groups = HashSet::new();
+        existing_groups.insert("g8888".to_string());
+        let zresp = json!({
+            "error_code": 0,
+            "data": {
+                "fids": ["7001", "8888"],
+                "gids": ["9002", "g9003"]
+            }
+        });
+        let map = parse_znoise_response(&zresp, &[11, 22], &[33, 44], &existing_groups);
+        assert_eq!(map.get("11").map(String::as_str), Some("7001"));
+        assert_eq!(map.get("22").map(String::as_str), Some("g8888"));
+        assert_eq!(map.get("33").map(String::as_str), Some("g9002"));
+        assert_eq!(map.get("44").map(String::as_str), Some("g9003"));
+
+        let sync_data = json!({
+            "uid": 123456,
+            "url": "https://files.example/bak.enc",
+            "checksum_code": "abcd",
+            "public_key": "PUBKEY_B64",
+            "encrypted_key": "ENC_B64",
+            "db_info": r#"{"db_format":1,"backup_db":{"msg_thread":12,"msg_total":340}}"#
+        });
+        let info = parse_syncmsg_info_control(&sync_data).expect("syncmsg_info parses");
+        assert_eq!(info.raw_uid, "123456");
+        assert_eq!(info.db_format, 1);
+        assert_eq!(info.msg_thread, 12);
+        assert_eq!(info.msg_total, 340);
+        assert_eq!(info.checksum, "abcd");
     }
 }

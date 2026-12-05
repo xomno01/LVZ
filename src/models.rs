@@ -107,6 +107,8 @@ pub enum UiCommand {
     RefreshQr,
     RefreshConversations,
     FullResync,
+    SyncFromMobile,
+    CancelMobileSync,
     LoadOlderHistory {
         conv_id: String,
         peer_id: String,
@@ -218,6 +220,10 @@ pub enum AppEvent {
         avatar_url: String,
     },
     SyncStatusChanged(String),
+    MobileSyncProgress {
+        active: bool,
+        message: String,
+    },
     ConversationsLoaded(Vec<Conversation>),
     ConversationUpdated(Conversation),
     MessagesLoaded {

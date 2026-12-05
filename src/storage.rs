@@ -127,6 +127,7 @@ impl Storage {
         s.init_schema()?;
         s.backfill_missing_sender_names();
         s.reconcile_conversation_timestamps();
+        s.prune_ghost_conversations();
         Ok(s)
     }
 
@@ -430,6 +431,19 @@ impl Storage {
         );
     }
 
+    pub fn prune_ghost_conversations(&self) -> usize {
+        self.conn
+            .execute(
+                "DELETE FROM conversations
+                 WHERE last_ts = 0
+                   AND last_message = ''
+                   AND (name = '' OR name = peer_id OR name = id)
+                   AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conv_id = conversations.id)",
+                [],
+            )
+            .unwrap_or(0)
+    }
+
     pub fn update_last_seen_msg_id(&self, conv_id: &str, last_msg_id: &str) {
         let trimmed = last_msg_id.trim();
         if trimmed.is_empty() || trimmed == "0" {
@@ -664,34 +678,39 @@ impl Storage {
         }
         Ok(out)
     }
+}
 
+const INSERT_MESSAGE_SQL: &str = "
+INSERT INTO messages(msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+ON CONFLICT(conv_id, msg_id) DO UPDATE SET
+    cli_msg_id = CASE WHEN excluded.cli_msg_id != '' THEN excluded.cli_msg_id ELSE messages.cli_msg_id END,
+    sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
+    thumb_url = CASE
+        WHEN INSTR(messages.thumb_url, '#frames=') > 0 AND INSTR(excluded.thumb_url, '#frames=') = 0 THEN messages.thumb_url
+        WHEN excluded.thumb_url != '' THEN excluded.thumb_url
+        ELSE messages.thumb_url
+    END,
+    file_url = CASE WHEN excluded.file_url != '' THEN excluded.file_url ELSE messages.file_url END,
+    quote_preview = CASE WHEN excluded.quote_preview != '' THEN excluded.quote_preview ELSE messages.quote_preview END,
+    content = CASE
+        WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN excluded.content
+        WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN messages.content
+        WHEN messages.content = '' THEN excluded.content
+        WHEN LENGTH(excluded.content) > LENGTH(messages.content) THEN excluded.content
+        ELSE messages.content
+    END,
+    msg_type = CASE
+        WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN excluded.msg_type
+        WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN messages.msg_type
+        ELSE messages.msg_type
+    END";
+
+impl Storage {
     pub fn insert_message(&self, m: &ChatMessage) -> Result<(), String> {
         self.conn
             .execute(
-                "INSERT INTO messages(msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-                 ON CONFLICT(conv_id, msg_id) DO UPDATE SET
-                    cli_msg_id = CASE WHEN excluded.cli_msg_id != '' THEN excluded.cli_msg_id ELSE messages.cli_msg_id END,
-                    sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
-                    thumb_url = CASE
-                        WHEN INSTR(messages.thumb_url, '#frames=') > 0 AND INSTR(excluded.thumb_url, '#frames=') = 0 THEN messages.thumb_url
-                        WHEN excluded.thumb_url != '' THEN excluded.thumb_url
-                        ELSE messages.thumb_url
-                    END,
-                    file_url = CASE WHEN excluded.file_url != '' THEN excluded.file_url ELSE messages.file_url END,
-                    quote_preview = CASE WHEN excluded.quote_preview != '' THEN excluded.quote_preview ELSE messages.quote_preview END,
-                    content = CASE
-                        WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN excluded.content
-                        WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN messages.content
-                        WHEN messages.content = '' THEN excluded.content
-                        WHEN LENGTH(excluded.content) > LENGTH(messages.content) THEN excluded.content
-                        ELSE messages.content
-                    END,
-                    msg_type = CASE
-                        WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN excluded.msg_type
-                        WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN messages.msg_type
-                        ELSE messages.msg_type
-                    END",
+                INSERT_MESSAGE_SQL,
                 params![
                     m.msg_id,
                     m.cli_msg_id,
@@ -710,6 +729,43 @@ impl Storage {
             )
             .map_err(|e| format!("insert_msg: {e}"))?;
         Ok(())
+    }
+
+    pub fn insert_messages_batch(&mut self, msgs: &[ChatMessage]) -> Result<usize, String> {
+        if msgs.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction().map_err(|e| format!("tx batch_msg: {e}"))?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx
+                .prepare(INSERT_MESSAGE_SQL)
+                .map_err(|e| format!("prep batch_msg: {e}"))?;
+            for m in msgs {
+                if m.conv_id.is_empty() || m.msg_id.is_empty() {
+                    continue;
+                }
+                stmt.execute(params![
+                    m.msg_id,
+                    m.cli_msg_id,
+                    m.conv_id,
+                    m.sender_id,
+                    m.sender_name,
+                    m.content,
+                    m.thumb_url,
+                    m.file_url,
+                    m.quote_preview,
+                    m.reactions,
+                    m.timestamp_ms,
+                    if m.is_self { 1 } else { 0 },
+                    m.msg_type
+                ])
+                .map_err(|e| format!("exec batch_msg: {e}"))?;
+                count += 1;
+            }
+        }
+        tx.commit().map_err(|e| format!("commit batch_msg: {e}"))?;
+        Ok(count)
     }
 
     pub fn get_message(&self, conv_id: &str, msg_id: &str) -> Option<ChatMessage> {
@@ -1108,5 +1164,81 @@ mod tests {
         st.reset_all_queue_cursors().unwrap();
         assert_eq!(st.get_queue_last_id("510_1"), None);
         assert!(st.get_queue_pre_ids("510_1").is_empty());
+    }
+
+    #[test]
+    fn prune_ghost_conversations_keeps_real_convs_and_removes_unnamed_empty_stubs() {
+        let mut st = Storage::open_in_memory().expect("in-memory sqlite");
+        st.ensure_conversation_stub("g123", "123", true);
+        st.ensure_conversation_stub("g789", "789", true);
+        st.upsert_conversations(&[
+            Conversation {
+                id: "g456".to_string(),
+                peer_id: "456".to_string(),
+                name: "Dev Team".to_string(),
+                is_group: true,
+                is_pinned: false,
+                last_message: String::new(),
+                last_ts: 0,
+                unread_count: 0,
+                avatar_url: String::new(),
+            },
+            Conversation {
+                id: "c1".to_string(),
+                peer_id: "c1".to_string(),
+                name: "Cloud của tôi".to_string(),
+                is_group: false,
+                is_pinned: true,
+                last_message: "Lưu trữ đám mây cá nhân".to_string(),
+                last_ts: 0,
+                unread_count: 0,
+                avatar_url: String::new(),
+            },
+        ])
+        .unwrap();
+
+        let inserted = st
+            .insert_messages_batch(&[
+                ChatMessage {
+                    msg_id: "1001".to_string(),
+                    cli_msg_id: "1001".to_string(),
+                    conv_id: "g789".to_string(),
+                    sender_id: "u1".to_string(),
+                    sender_name: "Bob".to_string(),
+                    content: "Hello g789".to_string(),
+                    thumb_url: String::new(),
+                    file_url: String::new(),
+                    quote_preview: String::new(),
+                    reactions: String::new(),
+                    timestamp_ms: 1700000000000,
+                    is_self: false,
+                    msg_type: "webchat".to_string(),
+                },
+                ChatMessage {
+                    msg_id: "1002".to_string(),
+                    cli_msg_id: "1002".to_string(),
+                    conv_id: "g789".to_string(),
+                    sender_id: "u2".to_string(),
+                    sender_name: "Alice".to_string(),
+                    content: "Reply".to_string(),
+                    thumb_url: String::new(),
+                    file_url: String::new(),
+                    quote_preview: String::new(),
+                    reactions: String::new(),
+                    timestamp_ms: 1700000005000,
+                    is_self: false,
+                    msg_type: "webchat".to_string(),
+                },
+            ])
+            .unwrap();
+        assert_eq!(inserted, 2);
+
+        let pruned = st.prune_ghost_conversations();
+        assert_eq!(pruned, 1, "only unnamed empty g123 should be removed");
+        assert!(st.get_conversation("g123").is_none());
+        assert!(st.get_conversation("g456").is_some());
+        assert!(st.get_conversation("g789").is_some());
+        assert!(st.get_conversation("c1").is_some());
+        assert_eq!(st.count_messages_for_conv("g789"), 2);
     }
 }

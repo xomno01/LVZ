@@ -1,0 +1,1674 @@
+//! Native Mobile-to-PC CrossDB transfer sync crypto, XZ/LZMA extraction,
+//! `BinNet` binary parser, and SQLite conversation/message importer.
+//!
+//! All crypto, framing, container headers, and `BinNet` wire tags match
+//! Zalo Desktop build `26.11.20.3672` (`main-startup.js`, `shared-worker.js`,
+//! and `db-cross-v4-native.node`).
+
+use crate::models::ChatMessage;
+use crate::protocol::normalize_ts_ms;
+use aes::Aes128;
+use aes::Aes256;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use cbc::cipher::{generic_array::GenericArray, BlockDecryptMut, KeyIvInit};
+use md5::{Digest, Md5};
+use rusqlite::{Connection, OpenFlags};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::io::Cursor;
+use std::path::Path;
+use std::ptr;
+
+type Aes256CbcDec = cbc::Decryptor<Aes256>;
+type Aes128CbcDec = cbc::Decryptor<Aes128>;
+
+const BCRYPT_PAD_PKCS1: u32 = 0x0000_0002;
+const BCRYPT_RSAPUBLIC_MAGIC: u32 = 0x3141_5352; // "RSA1"
+
+#[repr(C)]
+struct BcryptRsaKeyBlob {
+    magic: u32,
+    bit_length: u32,
+    cb_public_exp: u32,
+    cb_modulus: u32,
+    cb_prime1: u32,
+    cb_prime2: u32,
+}
+
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptOpenAlgorithmProvider(
+        ph_algorithm: *mut *mut c_void,
+        psz_alg_id: *const u16,
+        psz_implementation: *const u16,
+        dw_flags: u32,
+    ) -> i32;
+    fn BCryptCloseAlgorithmProvider(h_algorithm: *mut c_void, dw_flags: u32) -> i32;
+    fn BCryptGenerateKeyPair(
+        h_algorithm: *mut c_void,
+        ph_key: *mut *mut c_void,
+        dw_length: u32,
+        dw_flags: u32,
+    ) -> i32;
+    fn BCryptFinalizeKeyPair(h_key: *mut c_void, dw_flags: u32) -> i32;
+    fn BCryptDestroyKey(h_key: *mut c_void) -> i32;
+    fn BCryptExportKey(
+        h_key: *mut c_void,
+        h_export_key: *mut c_void,
+        psz_blob_type: *const u16,
+        pb_output: *mut u8,
+        cb_output: u32,
+        pcb_result: *mut u32,
+        dw_flags: u32,
+    ) -> i32;
+    fn BCryptDecrypt(
+        h_key: *mut c_void,
+        pb_input: *const u8,
+        cb_input: u32,
+        p_padding_info: *const c_void,
+        pb_iv: *mut u8,
+        cb_iv: u32,
+        pb_output: *mut u8,
+        cb_output: u32,
+        pcb_result: *mut u32,
+        dw_flags: u32,
+    ) -> i32;
+    #[cfg(test)]
+    fn BCryptEncrypt(
+        h_key: *mut c_void,
+        pb_input: *const u8,
+        cb_input: u32,
+        p_padding_info: *const c_void,
+        pb_iv: *mut u8,
+        cb_iv: u32,
+        pb_output: *mut u8,
+        cb_output: u32,
+        pcb_result: *mut u32,
+        dw_flags: u32,
+    ) -> i32;
+}
+
+/// Windows CNG RSA-2048 ephemeral keypair for `/api/message/pull_mobile_msg`.
+pub struct RsaSyncKeyPair {
+    alg_handle: *mut c_void,
+    key_handle: *mut c_void,
+    pub public_key_spki_b64: String,
+}
+
+// Soundness: BCrypt handles are immutable after `BCryptFinalizeKeyPair`, `BCryptDecrypt` does not
+// mutate the finalized key object, and `Drop` runs exactly once when the final `Arc` owner drops.
+unsafe impl Send for RsaSyncKeyPair {}
+unsafe impl Sync for RsaSyncKeyPair {}
+
+impl Drop for RsaSyncKeyPair {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.key_handle.is_null() {
+                let _ = BCryptDestroyKey(self.key_handle);
+                self.key_handle = ptr::null_mut();
+            }
+            if !self.alg_handle.is_null() {
+                let _ = BCryptCloseAlgorithmProvider(self.alg_handle, 0);
+                self.alg_handle = ptr::null_mut();
+            }
+        }
+    }
+}
+
+fn utf16_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn encode_der_length(len: usize, out: &mut Vec<u8>) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        let mut tmp = Vec::new();
+        let mut v = len;
+        while v > 0 {
+            tmp.push((v & 0xff) as u8);
+            v >>= 8;
+        }
+        tmp.reverse();
+        out.push(0x80 | (tmp.len() as u8));
+        out.extend_from_slice(&tmp);
+    }
+}
+
+fn encode_der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + content.len());
+    out.push(tag);
+    encode_der_length(content.len(), &mut out);
+    out.extend_from_slice(content);
+    out
+}
+
+fn encode_der_integer(be: &[u8]) -> Vec<u8> {
+    let trimmed = match be.iter().position(|&b| b != 0) {
+        Some(idx) => &be[idx..],
+        None => &[0u8][..],
+    };
+    let mut content = Vec::with_capacity(trimmed.len() + 1);
+    if trimmed[0] & 0x80 != 0 {
+        content.push(0x00);
+    }
+    content.extend_from_slice(trimmed);
+    encode_der_tlv(0x02, &content)
+}
+
+/// Encodes big-endian RSA `(modulus, exponent)` into X.509 `SubjectPublicKeyInfo` DER,
+/// matching Node `crypto.generateKeyPairSync("rsa", { publicKeyEncoding: { type: "spki", format: "der" } })`.
+pub fn encode_der_spki_from_rsa_components(modulus_be: &[u8], exponent_be: &[u8]) -> Vec<u8> {
+    let mut rsa_seq_body = encode_der_integer(modulus_be);
+    rsa_seq_body.extend_from_slice(&encode_der_integer(exponent_be));
+    let rsa_pub_der = encode_der_tlv(0x30, &rsa_seq_body);
+
+    let mut bit_str_content = Vec::with_capacity(1 + rsa_pub_der.len());
+    bit_str_content.push(0x00); // unused bits = 0
+    bit_str_content.extend_from_slice(&rsa_pub_der);
+    let bit_string = encode_der_tlv(0x03, &bit_str_content);
+
+    // AlgorithmIdentifier: SEQUENCE { OID 1.2.840.113549.1.1.1 (rsaEncryption), NULL }
+    const RSA_ALG_ID: &[u8] = &[
+        0x30, 0x0D, 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01, 0x05, 0x00,
+    ];
+    let mut spki_body = Vec::with_capacity(RSA_ALG_ID.len() + bit_string.len());
+    spki_body.extend_from_slice(RSA_ALG_ID);
+    spki_body.extend_from_slice(&bit_string);
+    encode_der_tlv(0x30, &spki_body)
+}
+
+impl RsaSyncKeyPair {
+    pub fn generate() -> Result<Self, String> {
+        let alg_w = utf16_z("RSA");
+        let blob_w = utf16_z("RSAPUBLICBLOB");
+
+        let mut alg_handle: *mut c_void = ptr::null_mut();
+        let st = unsafe { BCryptOpenAlgorithmProvider(&mut alg_handle, alg_w.as_ptr(), ptr::null(), 0) };
+        if st < 0 || alg_handle.is_null() {
+            return Err(format!("BCryptOpenAlgorithmProvider failed: 0x{st:08x}"));
+        }
+
+        let mut key_handle: *mut c_void = ptr::null_mut();
+        let st = unsafe { BCryptGenerateKeyPair(alg_handle, &mut key_handle, 2048, 0) };
+        if st < 0 || key_handle.is_null() {
+            unsafe {
+                let _ = BCryptCloseAlgorithmProvider(alg_handle, 0);
+            }
+            return Err(format!("BCryptGenerateKeyPair failed: 0x{st:08x}"));
+        }
+
+        let mut pair = Self {
+            alg_handle,
+            key_handle,
+            public_key_spki_b64: String::new(),
+        };
+
+        let st = unsafe { BCryptFinalizeKeyPair(pair.key_handle, 0) };
+        if st < 0 {
+            return Err(format!("BCryptFinalizeKeyPair failed: 0x{st:08x}"));
+        }
+
+        let mut cb_blob = 0u32;
+        let st = unsafe {
+            BCryptExportKey(
+                pair.key_handle,
+                ptr::null_mut(),
+                blob_w.as_ptr(),
+                ptr::null_mut(),
+                0,
+                &mut cb_blob,
+                0,
+            )
+        };
+        if st < 0 || cb_blob < std::mem::size_of::<BcryptRsaKeyBlob>() as u32 {
+            return Err(format!("BCryptExportKey size query failed: 0x{st:08x}"));
+        }
+
+        let mut blob = vec![0u8; cb_blob as usize];
+        let mut cb_written = 0u32;
+        let st = unsafe {
+            BCryptExportKey(
+                pair.key_handle,
+                ptr::null_mut(),
+                blob_w.as_ptr(),
+                blob.as_mut_ptr(),
+                cb_blob,
+                &mut cb_written,
+                0,
+            )
+        };
+        if st < 0 {
+            return Err(format!("BCryptExportKey failed: 0x{st:08x}"));
+        }
+        blob.truncate(cb_written as usize);
+
+        if blob.len() < std::mem::size_of::<BcryptRsaKeyBlob>() {
+            return Err("RSAPUBLICBLOB truncated".to_string());
+        }
+        let hdr = unsafe { ptr::read_unaligned(blob.as_ptr() as *const BcryptRsaKeyBlob) };
+        if hdr.magic != BCRYPT_RSAPUBLIC_MAGIC {
+            return Err(format!("Unexpected RSA blob magic: 0x{:08x}", hdr.magic));
+        }
+
+        let hdr_sz = std::mem::size_of::<BcryptRsaKeyBlob>();
+        let exp_end = hdr_sz
+            .checked_add(hdr.cb_public_exp as usize)
+            .ok_or("RSA exponent overflow")?;
+        let mod_end = exp_end
+            .checked_add(hdr.cb_modulus as usize)
+            .ok_or("RSA modulus overflow")?;
+        if mod_end > blob.len() {
+            return Err("RSAPUBLICBLOB payload exceeds buffer".to_string());
+        }
+
+        let exp_be = &blob[hdr_sz..exp_end];
+        let mod_be = &blob[exp_end..mod_end];
+        let spki_der = encode_der_spki_from_rsa_components(mod_be, exp_be);
+        pair.public_key_spki_b64 = B64.encode(&spki_der);
+        Ok(pair)
+    }
+
+    pub fn decrypt_pkcs1(&self, encrypted_b64: &str) -> Result<Vec<u8>, String> {
+        let ct = B64
+            .decode(encrypted_b64.trim())
+            .map_err(|e| format!("encrypted_key base64 decode: {e}"))?;
+        if ct.is_empty() {
+            return Err("Empty encrypted_key".to_string());
+        }
+
+        let mut cb_out = 0u32;
+        let st = unsafe {
+            BCryptDecrypt(
+                self.key_handle,
+                ct.as_ptr(),
+                ct.len() as u32,
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+                &mut cb_out,
+                BCRYPT_PAD_PKCS1,
+            )
+        };
+        if st < 0 || cb_out == 0 {
+            return Err(format!("BCryptDecrypt size query failed: 0x{st:08x}"));
+        }
+
+        let mut pt = vec![0u8; cb_out as usize];
+        let mut cb_res = 0u32;
+        let st = unsafe {
+            BCryptDecrypt(
+                self.key_handle,
+                ct.as_ptr(),
+                ct.len() as u32,
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+                pt.as_mut_ptr(),
+                cb_out,
+                &mut cb_res,
+                BCRYPT_PAD_PKCS1,
+            )
+        };
+        if st < 0 {
+            return Err(format!("BCryptDecrypt failed: 0x{st:08x}"));
+        }
+        pt.truncate(cb_res as usize);
+        Ok(pt)
+    }
+}
+
+/// Standard 32-bit xxHash (little-endian 4-byte lanes), matching `db-cross-v4-native.node`.
+pub fn xxhash32(data: &[u8], seed: u32) -> u32 {
+    const P1: u32 = 0x9E37_79B1;
+    const P2: u32 = 0x85EB_CA77;
+    const P3: u32 = 0xC2B2_AE3D;
+    const P4: u32 = 0x27D4_EB2F;
+    const P5: u32 = 0x1656_67B1;
+
+    let mut i = 0usize;
+    let mut h32: u32 = if data.len() >= 16 {
+        let mut v1 = seed.wrapping_add(P1).wrapping_add(P2);
+        let mut v2 = seed.wrapping_add(P2);
+        let mut v3 = seed;
+        let mut v4 = seed.wrapping_sub(P1);
+
+        while i + 16 <= data.len() {
+            for (v, off) in [(&mut v1, 0), (&mut v2, 4), (&mut v3, 8), (&mut v4, 12)] {
+                let lane = u32::from_le_bytes([
+                    data[i + off],
+                    data[i + off + 1],
+                    data[i + off + 2],
+                    data[i + off + 3],
+                ]);
+                *v = v.wrapping_add(lane.wrapping_mul(P2));
+                *v = v.rotate_left(13);
+                *v = v.wrapping_mul(P1);
+            }
+            i += 16;
+        }
+        v1.rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18))
+    } else {
+        seed.wrapping_add(P5)
+    };
+
+    h32 = h32.wrapping_add(data.len() as u32);
+    while i + 4 <= data.len() {
+        let lane = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        h32 = h32.wrapping_add(lane.wrapping_mul(P3));
+        h32 = h32.rotate_left(17).wrapping_mul(P4);
+        i += 4;
+    }
+    while i < data.len() {
+        h32 = h32.wrapping_add((data[i] as u32).wrapping_mul(P5));
+        h32 = h32.rotate_left(11).wrapping_mul(P1);
+        i += 1;
+    }
+
+    h32 ^= h32 >> 15;
+    h32 = h32.wrapping_mul(P2);
+    h32 ^= h32 >> 13;
+    h32 = h32.wrapping_mul(P3);
+    h32 ^= h32 >> 16;
+    h32
+}
+
+/// Decrypts & extracts Format-1 CrossDB archives (`db_format == 1`).
+///
+/// Format verified from `db-cross-v4-native.node`:
+/// 1. `key32 = zero_pad_32(HEX_UPPER(raw_aes_key_bytes)[..32])`
+/// 2. AES-256-CBC with zero IV reset on every 65,536-byte (`0x10000`) chunk independently
+/// 3. Header: `"ZDB4.0"` + `total_len: u32 BE` + `xxhash32: u32 BE`
+/// 4. TOC (`14..`): `nfile: u32 BE` + `nfile * (name_len: u32 BE + name_utf8 + file_size: u32 BE)`
+/// 5. Payload (`header_end..total_len`): concatenated XZ streams sliced into `(name, file_size)` files.
+pub fn decrypt_and_extract_v2(
+    encrypted: &[u8],
+    raw_aes_key_bytes: &[u8],
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if encrypted.len() < 16 {
+        return Err("Encrypted V2 backup too short".to_string());
+    }
+    let hex_upper = hex::encode_upper(raw_aes_key_bytes);
+    let mut key32 = [0u8; 32];
+    let n = hex_upper.len().min(32);
+    key32[..n].copy_from_slice(&hex_upper.as_bytes()[..n]);
+
+    let mut decrypted = Vec::with_capacity(encrypted.len());
+    for chunk in encrypted.chunks(65_536) {
+        let full_len = (chunk.len() / 16) * 16;
+        if full_len > 0 {
+            let mut buf = chunk[..full_len].to_vec();
+            let iv = [0u8; 16];
+            let mut dec = Aes256CbcDec::new(
+                GenericArray::from_slice(&key32),
+                GenericArray::from_slice(&iv),
+            );
+            for block in buf.chunks_exact_mut(16) {
+                dec.decrypt_block_mut(GenericArray::from_mut_slice(block));
+            }
+            decrypted.extend_from_slice(&buf);
+        }
+        if full_len < chunk.len() {
+            decrypted.extend_from_slice(&chunk[full_len..]);
+        }
+    }
+
+    if decrypted.len() < 18 || &decrypted[..6] != b"ZDB4.0" {
+        return Err("invalid signature (expected ZDB4.0)".to_string());
+    }
+    let total_len = u32::from_be_bytes([decrypted[6], decrypted[7], decrypted[8], decrypted[9]]) as usize;
+    if total_len < 14 || total_len > decrypted.len() {
+        return Err(format!(
+            "invalid hash data length: total_len={total_len}, dec_len={}",
+            decrypted.len()
+        ));
+    }
+    let expected_hash =
+        u32::from_be_bytes([decrypted[10], decrypted[11], decrypted[12], decrypted[13]]);
+    let actual_hash = xxhash32(&decrypted[14..total_len], 0);
+    if actual_hash != expected_hash {
+        return Err(format!(
+            "checksum mismatch (expected=0x{expected_hash:08x}, actual=0x{actual_hash:08x})"
+        ));
+    }
+
+    let mut pos = 14usize;
+    if pos + 4 > total_len {
+        return Err("EOF reading file count".to_string());
+    }
+    let nfile = u32::from_be_bytes([
+        decrypted[pos],
+        decrypted[pos + 1],
+        decrypted[pos + 2],
+        decrypted[pos + 3],
+    ]) as usize;
+    pos += 4;
+
+    let mut toc: Vec<(String, usize)> = Vec::with_capacity(nfile.min(10_000));
+    let mut expected_uncompressed_total = 0usize;
+    for _ in 0..nfile {
+        if pos + 4 > total_len {
+            return Err("EOF reading filename length".to_string());
+        }
+        let name_len = u32::from_be_bytes([
+            decrypted[pos],
+            decrypted[pos + 1],
+            decrypted[pos + 2],
+            decrypted[pos + 3],
+        ]) as usize;
+        pos += 4;
+        if name_len > 128 || pos + name_len + 4 > total_len {
+            return Err(format!("invalid V2 header name_len={name_len}"));
+        }
+        let name = String::from_utf8_lossy(&decrypted[pos..pos + name_len]).to_string();
+        pos += name_len;
+        let file_size = u32::from_be_bytes([
+            decrypted[pos],
+            decrypted[pos + 1],
+            decrypted[pos + 2],
+            decrypted[pos + 3],
+        ]) as usize;
+        pos += 4;
+        if file_size > 0x7735_9400 {
+            return Err(format!("invalid V2 file size: {file_size}"));
+        }
+        expected_uncompressed_total = expected_uncompressed_total
+            .checked_add(file_size)
+            .ok_or("uncompressed total overflow")?;
+        toc.push((name, file_size));
+    }
+
+    if expected_uncompressed_total == 0 {
+        return Ok(toc.into_iter().map(|(name, _)| (name, Vec::new())).collect());
+    }
+
+    let mut compressed = &decrypted[pos..total_len];
+    let mut decompressed = Vec::with_capacity(expected_uncompressed_total.min(64 * 1024 * 1024));
+    while !compressed.is_empty() && decompressed.len() < expected_uncompressed_total {
+        lzma_rs::xz_decompress(&mut compressed, &mut decompressed)
+            .map_err(|e| format!("XZ decompress fail: {e}"))?;
+    }
+
+    if decompressed.len() < expected_uncompressed_total {
+        return Err(format!(
+            "Decompressed stream truncated: got {}, expected {}",
+            decompressed.len(),
+            expected_uncompressed_total
+        ));
+    }
+
+    let mut files = Vec::with_capacity(toc.len());
+    let mut cursor = 0usize;
+    for (name, sz) in toc {
+        let end = cursor + sz;
+        files.push((name, decompressed[cursor..end].to_vec()));
+        cursor = end;
+    }
+    Ok(files)
+}
+
+/// Decrypts & extracts Format-0 CrossDB archives (`db_format == 0`).
+///
+/// Format verified from `db-cross-v4-native.node` (`0x18002d42e`, `0x180034660`, `0x18003495f`):
+/// 1. Node passes `password_b64 = B64(raw_aes_key_bytes)`
+/// 2. `md5_hex = MD5(password_b64)` lowercase hex (32 ASCII bytes)
+/// 3. Header: `[4B skip][64B md5_xor][16B iv][ciphertext...][1B last_block_len]`
+///    where `iv = 68..84`, `ct = 84..`. When `ct.len() % 16 == 1`, the final byte is `last_len & 0x0F`
+///    (0 meaning 16 valid bytes in the final 16-byte AES-128-CBC block).
+/// 4. If `ct.len() % 16 == 0`, standard PKCS#7 unpadding is applied if valid.
+pub fn decrypt_and_extract_v0(
+    encrypted: &[u8],
+    raw_aes_key_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    if encrypted.len() < 4 + 64 + 16 + 16 {
+        return Err("Encrypted V0 backup too short".to_string());
+    }
+    let pass_b64 = B64.encode(raw_aes_key_bytes);
+    let md5_hex = format!("{:x}", Md5::digest(pass_b64.as_bytes()));
+    let md5_bytes = md5_hex.as_bytes();
+
+    let key16 = &md5_bytes[..16];
+    let iv = &encrypted[68..84];
+    let raw_tail = &encrypted[84..];
+    let (ct, trailer_last_len) = if raw_tail.len() % 16 == 1 && raw_tail.len() >= 17 {
+        let last_b = raw_tail[raw_tail.len() - 1] & 0x0F;
+        let keep = if last_b == 0 { 16usize } else { last_b as usize };
+        (&raw_tail[..raw_tail.len() - 1], Some(keep))
+    } else {
+        let full_len = (raw_tail.len() / 16) * 16;
+        (&raw_tail[..full_len], None)
+    };
+    if ct.is_empty() || ct.len() % 16 != 0 {
+        return Err("Encrypted V0 ciphertext empty or unaligned".to_string());
+    }
+
+    let mut decrypted = ct.to_vec();
+    let mut dec = Aes128CbcDec::new(GenericArray::from_slice(key16), GenericArray::from_slice(iv));
+    for block in decrypted.chunks_exact_mut(16) {
+        dec.decrypt_block_mut(GenericArray::from_mut_slice(block));
+    }
+
+    if let Some(keep_last) = trailer_last_len {
+        let keep_total = decrypted.len() - 16 + keep_last;
+        decrypted.truncate(keep_total);
+    } else if let Some(&pad) = decrypted.last() {
+        let pad_len = pad as usize;
+        if (1..=16).contains(&pad_len)
+            && decrypted.len() >= pad_len
+            && decrypted[decrypted.len() - pad_len..]
+                .iter()
+                .all(|&b| b == pad)
+        {
+            decrypted.truncate(decrypted.len() - pad_len);
+        }
+    }
+
+    let mut sqlite_out = Vec::new();
+    let mut reader = Cursor::new(&decrypted);
+    lzma_rs::lzma_decompress(&mut reader, &mut sqlite_out)
+        .map_err(|e| format!("V0 LZMA decompress fail: {e}"))?;
+    Ok(sqlite_out)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BinNetAttach {
+    pub attach_type: String,
+    pub cat_id: i32,
+    pub id: i32,
+    pub ext_info: String,
+    pub child_number: i32,
+    pub action: String,
+    pub params: String,
+    pub title: String,
+    pub href: String,
+    pub thumb: String,
+    pub description: String,
+    pub remains: String,
+    pub zinstant_data: String,
+    pub zinstant_msg: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BinNetQuote {
+    pub owner_id: i32,
+    pub cli_msg_id: i64,
+    pub global_msg_id: i64,
+    pub cli_msg_type: i32,
+    pub ts: i64,
+    pub ttl: i64,
+    pub msg: String,
+    pub attach: String,
+    pub from_d: String,
+    pub quote_status: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BinNetMention {
+    pub mtype: i32,
+    pub uid: i32,
+    pub pos: i32,
+    pub len: i32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BinNetProperty {
+    pub size: i32,
+    pub sub_type: i32,
+    pub ptype: i32,
+    pub ext: String,
+    pub color: i32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BinNetReference {
+    pub rtype: i32,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BinNetData {
+    pub attachs: Vec<BinNetAttach>,
+    pub quote: Option<BinNetQuote>,
+    pub mentions: Vec<BinNetMention>,
+    pub property: Option<BinNetProperty>,
+    pub reference: Option<BinNetReference>,
+}
+
+fn iter_tlv(mut data: &[u8]) -> Vec<(u32, &[u8])> {
+    let mut out = Vec::new();
+    while data.len() >= 8 {
+        let tag = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+        let len = i32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+        data = &data[8..];
+        if len < 0 || (len as usize) > data.len() {
+            break;
+        }
+        let ulen = len as usize;
+        out.push((tag, &data[..ulen]));
+        data = &data[ulen..];
+    }
+    out
+}
+
+fn be_i32(b: &[u8]) -> Option<i32> {
+    if b.len() >= 4 {
+        Some(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    } else if !b.is_empty() {
+        let mut arr = [0u8; 4];
+        let start = 4 - b.len();
+        arr[start..].copy_from_slice(b);
+        Some(i32::from_be_bytes(arr))
+    } else {
+        None
+    }
+}
+
+fn be_i64(b: &[u8]) -> Option<i64> {
+    if b.len() >= 8 {
+        Some(i64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    } else if b.len() == 4 {
+        Some(i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as i64)
+    } else {
+        None
+    }
+}
+
+fn be_str(b: &[u8]) -> String {
+    let end = b.iter().position(|&x| x == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).to_string()
+}
+
+fn parse_binnet_attach(blob: &[u8]) -> BinNetAttach {
+    let mut a = BinNetAttach::default();
+    for (tag, val) in iter_tlv(blob) {
+        match tag {
+            40 => a.attach_type = be_str(val),
+            41 => a.cat_id = be_i32(val).unwrap_or(0),
+            42 => a.id = be_i32(val).unwrap_or(0),
+            43 => a.ext_info = be_str(val),
+            44 => a.child_number = be_i32(val).unwrap_or(0),
+            45 => a.action = be_str(val),
+            46 => a.params = be_str(val),
+            47 => a.title = be_str(val),
+            48 => a.href = be_str(val),
+            49 => a.thumb = be_str(val),
+            50 => a.description = be_str(val),
+            66 => a.remains = be_str(val),
+            67 => a.zinstant_data = be_str(val),
+            68 => a.zinstant_msg = be_str(val),
+            _ => {}
+        }
+    }
+    a
+}
+
+fn parse_binnet_quote(blob: &[u8]) -> BinNetQuote {
+    let mut q = BinNetQuote::default();
+    for (tag, val) in iter_tlv(blob) {
+        match tag {
+            80 => q.owner_id = be_i32(val).unwrap_or(0),
+            81 => q.cli_msg_id = be_i64(val).unwrap_or(0),
+            82 => q.global_msg_id = be_i64(val).unwrap_or(0),
+            83 => q.cli_msg_type = be_i32(val).unwrap_or(0),
+            84 => q.ts = be_i64(val).unwrap_or(0),
+            85 => q.ttl = be_i64(val).unwrap_or(0),
+            86 => q.msg = be_str(val),
+            87 => q.attach = be_str(val),
+            88 => q.from_d = be_str(val),
+            90 => q.quote_status = be_str(val),
+            _ => {}
+        }
+    }
+    q
+}
+
+fn parse_binnet_mention(blob: &[u8]) -> BinNetMention {
+    let mut m = BinNetMention::default();
+    for (tag, val) in iter_tlv(blob) {
+        match tag {
+            100 => m.mtype = be_i32(val).unwrap_or(0),
+            101 => m.uid = be_i32(val).unwrap_or(0),
+            102 => m.pos = be_i32(val).unwrap_or(0),
+            103 => m.len = be_i32(val).unwrap_or(0),
+            _ => {}
+        }
+    }
+    m
+}
+
+/// Parses `ChatContent.BinNet` binary TLV buffer matching `db-cross-v4-native.node`.
+pub fn parse_bin_net(bytes: &[u8]) -> BinNetData {
+    let mut res = BinNetData::default();
+    if bytes.is_empty() {
+        return res;
+    }
+    for (tag, val) in iter_tlv(bytes) {
+        match tag {
+            6 => res.attachs.push(parse_binnet_attach(val)),
+            7 => res.quote = Some(parse_binnet_quote(val)),
+            8 => res.mentions.push(parse_binnet_mention(val)),
+            5 => {
+                let mut prop = BinNetProperty::default();
+                for (ptag, pval) in iter_tlv(val) {
+                    match ptag {
+                        30 => prop.size = be_i32(pval).unwrap_or(0),
+                        31 => prop.sub_type = be_i32(pval).unwrap_or(0),
+                        32 => prop.ptype = be_i32(pval).unwrap_or(0),
+                        33 => prop.ext = be_str(pval),
+                        34 => prop.color = be_i32(pval).unwrap_or(0),
+                        _ => {}
+                    }
+                }
+                res.property = Some(prop);
+            }
+            11 => {
+                let mut r = BinNetReference::default();
+                for (rtag, rval) in iter_tlv(val) {
+                    match rtag {
+                        170 => r.rtype = be_i32(rval).unwrap_or(0),
+                        171 => r.data = be_str(rval),
+                        _ => {}
+                    }
+                }
+                res.reference = Some(r);
+            }
+            _ => {}
+        }
+    }
+    res
+}
+
+pub fn map_cross_msg_type(code: i64) -> Option<&'static str> {
+    match code {
+        0 => Some("webchat"),
+        2 => Some("chat.doodle"),
+        3 | 4 | 31 => Some("chat.photo"),
+        6 => Some("chat.voice"),
+        10 => Some("chat.sticker"),
+        12 => Some("chat.recommended"),
+        15 => Some("chat.list.action"),
+        18 => Some("chat.location.new"),
+        19 => Some("chat.video.msg"),
+        22 => Some("share.file"),
+        23 => Some("chat.gif"),
+        24 => Some("chat.webcontent"),
+        25 => Some("chat.video.live.msg"),
+        26 => Some("group.poll"),
+        33 => Some("chat.delete"),
+        36 => Some("chat.undo"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RawCrossMsg {
+    pub owner_plain_id: String,
+    pub is_group: bool,
+    pub sender_plain_id: String,
+    pub sender_name: String,
+    pub msg_type_str: String,
+    pub global_msg_id: String,
+    pub cli_msg_id: String,
+    pub text: String,
+    pub ts_ms: i64,
+    pub bin_net: Option<BinNetData>,
+    pub attach_json: Option<Value>,
+}
+
+fn col_as_id_string(row: &rusqlite::Row<'_>, idx: usize) -> String {
+    match row.get_ref(idx) {
+        Ok(rusqlite::types::ValueRef::Integer(n)) => n.to_string(),
+        Ok(rusqlite::types::ValueRef::Text(b)) => String::from_utf8_lossy(b).trim().to_string(),
+        Ok(rusqlite::types::ValueRef::Real(f)) => (f as i64).to_string(),
+        _ => String::new(),
+    }
+}
+
+fn col_as_i64(row: &rusqlite::Row<'_>, idx: usize) -> i64 {
+    match row.get_ref(idx) {
+        Ok(rusqlite::types::ValueRef::Integer(n)) => n,
+        Ok(rusqlite::types::ValueRef::Text(b)) => {
+            String::from_utf8_lossy(b).trim().parse::<i64>().unwrap_or(0)
+        }
+        Ok(rusqlite::types::ValueRef::Real(f)) => f as i64,
+        _ => 0,
+    }
+}
+
+fn col_as_text(row: &rusqlite::Row<'_>, idx: usize) -> String {
+    match row.get_ref(idx) {
+        Ok(rusqlite::types::ValueRef::Text(b)) => String::from_utf8_lossy(b).to_string(),
+        Ok(rusqlite::types::ValueRef::Integer(n)) => n.to_string(),
+        Ok(rusqlite::types::ValueRef::Real(f)) => f.to_string(),
+        _ => String::new(),
+    }
+}
+
+const SKIPPED_V1_MSG_TYPES: &[i64] = &[20, 21, 25, 26, 29, 32, 34, 35, 45, 51, 52];
+
+/// Extracts messages from Format-1 per-conversation SQLite databases (`<id>.db`, `group_<id>.db`).
+pub fn extract_raw_rows_v1(
+    files: &[(String, Vec<u8>)],
+    work_dir: &Path,
+) -> Result<Vec<RawCrossMsg>, String> {
+    std::fs::create_dir_all(work_dir).map_err(|e| format!("create mobile_sync work dir: {e}"))?;
+    let mut all = Vec::new();
+
+    for (raw_name, bytes) in files {
+        let Some(fname) = Path::new(raw_name).file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.ends_with(".db") || bytes.len() < 100 {
+            continue;
+        }
+        let is_group = fname.starts_with("group_");
+        let owner_plain_id = fname
+            .strip_prefix("group_")
+            .unwrap_or(fname)
+            .strip_suffix(".db")
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if owner_plain_id.is_empty() || !owner_plain_id.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+
+        let db_path = work_dir.join(fname);
+        if std::fs::write(&db_path, bytes).is_err() {
+            continue;
+        }
+        let Ok(conn) = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+            continue;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT SenderId, MsgType, GlbMsgId, CliMsgId, MsgContent, TimeStamp, BinNet
+             FROM ChatContent
+             WHERE MsgStatus > 0 AND CliMsgId IS NOT NULL
+             ORDER BY TimeStamp DESC
+             LIMIT 500",
+        ) else {
+            continue;
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            let sender_plain_id = col_as_id_string(row, 0);
+            let msg_type_code = col_as_i64(row, 1);
+            let global_msg_id = col_as_id_string(row, 2);
+            let cli_msg_id = col_as_id_string(row, 3);
+            let text = col_as_text(row, 4);
+            let ts_ms = normalize_ts_ms(col_as_i64(row, 5));
+            let bin_blob: Vec<u8> = match row.get_ref(6) {
+                Ok(rusqlite::types::ValueRef::Blob(b)) => b.to_vec(),
+                _ => Vec::new(),
+            };
+            Ok((
+                sender_plain_id,
+                msg_type_code,
+                global_msg_id,
+                cli_msg_id,
+                text,
+                ts_ms,
+                bin_blob,
+            ))
+        }) else {
+            continue;
+        };
+
+        for item in rows.flatten() {
+            let (sender_plain_id, msg_type_code, global_msg_id, cli_msg_id, text, ts_ms, bin_blob) =
+                item;
+            if SKIPPED_V1_MSG_TYPES.contains(&msg_type_code) {
+                continue;
+            }
+            let Some(msg_type_str) = map_cross_msg_type(msg_type_code) else {
+                continue;
+            };
+            let bin_net = if bin_blob.is_empty() {
+                None
+            } else {
+                Some(parse_bin_net(&bin_blob))
+            };
+            all.push(RawCrossMsg {
+                owner_plain_id: owner_plain_id.clone(),
+                is_group,
+                sender_plain_id,
+                sender_name: String::new(),
+                msg_type_str: msg_type_str.to_string(),
+                global_msg_id,
+                cli_msg_id,
+                text,
+                ts_ms,
+                bin_net,
+                attach_json: None,
+            });
+        }
+    }
+    Ok(all)
+}
+
+/// Extracts messages from Format-0 single SQLite database (`threads` + `chats` tables).
+pub fn extract_raw_rows_v0(db_bytes: &[u8], work_dir: &Path) -> Result<Vec<RawCrossMsg>, String> {
+    std::fs::create_dir_all(work_dir).map_err(|e| format!("create mobile_sync work dir: {e}"))?;
+    let db_path = work_dir.join("format0.db");
+    std::fs::write(&db_path, db_bytes).map_err(|e| format!("write format0.db: {e}"))?;
+    let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("open format0.db: {e}"))?;
+
+    let mut owner_is_group: HashMap<String, bool> = HashMap::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT ownerId, ownerType FROM threads") {
+        if let Ok(rows) = stmt.query_map([], |row| {
+            Ok((col_as_id_string(row, 0), col_as_i64(row, 1) == 1))
+        }) {
+            for (oid, is_grp) in rows.flatten() {
+                if !oid.is_empty() {
+                    owner_is_group.insert(oid, is_grp);
+                }
+            }
+        }
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT ownerId, fromId, fromName, type, globalMsgId, cliMsgId, msg, attach, ts
+             FROM chats
+             WHERE cliMsgId NOT NULL
+               AND type != 'chat.webcontent'
+               AND type != 'chat.livelocation'
+               AND type != 'chat.video.live.msg'
+             ORDER BY ts DESC
+             LIMIT 20000",
+        )
+        .map_err(|e| format!("prepare format0 chats: {e}"))?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            let owner_plain_id = col_as_id_string(row, 0);
+            let sender_plain_id = col_as_id_string(row, 1);
+            let sender_name = col_as_text(row, 2);
+            let msg_type_str = col_as_text(row, 3);
+            let global_msg_id = col_as_id_string(row, 4);
+            let cli_msg_id = col_as_id_string(row, 5);
+            let text = col_as_text(row, 6);
+            let attach_raw = col_as_text(row, 7);
+            let ts_ms = normalize_ts_ms(col_as_i64(row, 8));
+            Ok((
+                owner_plain_id,
+                sender_plain_id,
+                sender_name,
+                msg_type_str,
+                global_msg_id,
+                cli_msg_id,
+                text,
+                attach_raw,
+                ts_ms,
+            ))
+        })
+        .map_err(|e| format!("query format0 chats: {e}"))?;
+
+    let mut out = Vec::new();
+    for item in rows.flatten() {
+        let (
+            owner_plain_id,
+            sender_plain_id,
+            sender_name,
+            msg_type_str,
+            global_msg_id,
+            cli_msg_id,
+            text,
+            attach_raw,
+            ts_ms,
+        ) = item;
+        if owner_plain_id.is_empty() {
+            continue;
+        }
+        let is_group = owner_is_group.get(&owner_plain_id).copied().unwrap_or(false);
+        let attach_json = if attach_raw.trim().starts_with('{') {
+            serde_json::from_str::<Value>(attach_raw.trim()).ok()
+        } else {
+            None
+        };
+        out.push(RawCrossMsg {
+            owner_plain_id,
+            is_group,
+            sender_plain_id,
+            sender_name,
+            msg_type_str,
+            global_msg_id,
+            cli_msg_id,
+            text,
+            ts_ms,
+            bin_net: None,
+            attach_json,
+        });
+    }
+    Ok(out)
+}
+
+fn clean_http_url(raw: &str) -> String {
+    let s = raw.trim();
+    if s.starts_with("https://") || s.starts_with("http://") {
+        s.to_string()
+    } else if s.starts_with("//") {
+        format!("https:{s}")
+    } else {
+        String::new()
+    }
+}
+
+pub struct ConvertedCrossResult {
+    pub messages: Vec<ChatMessage>,
+    pub sticker_refs: Vec<(String, String, i64)>,
+    pub unknown_sender_uids: Vec<String>,
+}
+
+/// Converts raw mobile CrossDB rows into LVZ `ChatMessage` rows using `/api/znoise` ID mappings.
+pub fn convert_cross_msgs_to_chat_messages(
+    raw_msgs: &[RawCrossMsg],
+    raw_self_uid: &str,
+    self_noise_uid: &str,
+    self_display_name: &str,
+    noise_map: &HashMap<String, String>,
+) -> ConvertedCrossResult {
+    let mut messages = Vec::with_capacity(raw_msgs.len());
+    let mut sticker_refs = Vec::new();
+    let mut unknown_senders = HashSet::new();
+
+    for raw in raw_msgs {
+        let Some(conv_id) = noise_map.get(&raw.owner_plain_id).cloned() else {
+            continue;
+        };
+
+        let is_self = (!raw_self_uid.is_empty() && raw.sender_plain_id == raw_self_uid)
+            || raw.sender_plain_id == "0";
+        let sender_id = if is_self {
+            self_noise_uid.to_string()
+        } else {
+            noise_map
+                .get(&raw.sender_plain_id)
+                .cloned()
+                .unwrap_or_else(|| raw.sender_plain_id.clone())
+        };
+        if !is_self && !sender_id.is_empty() && sender_id != raw.sender_plain_id {
+            unknown_senders.insert(sender_id.clone());
+        }
+
+        let sender_name = if is_self {
+            self_display_name.to_string()
+        } else {
+            raw.sender_name.clone()
+        };
+
+        let msg_id = if !raw.global_msg_id.is_empty() && raw.global_msg_id != "0" {
+            raw.global_msg_id.clone()
+        } else if !raw.cli_msg_id.is_empty() && raw.cli_msg_id != "0" {
+            raw.cli_msg_id.clone()
+        } else {
+            format!("mb-{}", raw.ts_ms)
+        };
+        let cli_msg_id = if raw.cli_msg_id.is_empty() {
+            msg_id.clone()
+        } else {
+            raw.cli_msg_id.clone()
+        };
+
+        let mut quote_preview = String::new();
+        let mut attach_opt: Option<BinNetAttach> = None;
+        if let Some(bn) = &raw.bin_net {
+            attach_opt = bn.attachs.first().cloned();
+            if let Some(q) = &bn.quote {
+                if !q.msg.trim().is_empty() {
+                    let who = if !q.from_d.trim().is_empty() {
+                        q.from_d.trim()
+                    } else {
+                        "Trả lời"
+                    };
+                    quote_preview = format!("{who}: {}", q.msg.trim());
+                }
+            }
+        }
+        if attach_opt.is_none() {
+            if let Some(aj) = &raw.attach_json {
+                if let Some(q) = aj.get("quote") {
+                    let qmsg = q.get("msg").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if !qmsg.is_empty() {
+                        let who = q
+                            .get("fromD")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Trả lời")
+                            .trim();
+                        quote_preview = format!("{who}: {qmsg}");
+                    }
+                }
+                if let Some(att) = aj.get("attach") {
+                    attach_opt = Some(BinNetAttach {
+                        attach_type: att
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        cat_id: att.get("catId").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        id: att.get("id").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                        action: att
+                            .get("action")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        params: att
+                            .get("params")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        title: att
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        href: att
+                            .get("href")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        thumb: att
+                            .get("thumb")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        description: att
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
+        let mut thumb_url = String::new();
+        let mut file_url = String::new();
+        let mut msg_type = raw.msg_type_str.clone();
+        let content = match msg_type.as_str() {
+            "webchat" => raw.text.clone(),
+            "chat.sticker" => {
+                if let Some(att) = &attach_opt {
+                    if att.id > 0 {
+                        let sid = att.id as i64;
+                        thumb_url = format!(
+                            "https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid={sid}&size=130"
+                        );
+                        sticker_refs.push((conv_id.clone(), msg_id.clone(), sid));
+                    }
+                }
+                "[Sticker]".to_string()
+            }
+            "chat.photo" | "chat.doodle" => {
+                if let Some(att) = &attach_opt {
+                    thumb_url = clean_http_url(&att.thumb);
+                    file_url = clean_http_url(&att.href);
+                    if thumb_url.is_empty() {
+                        thumb_url = file_url.clone();
+                    }
+                    if file_url.is_empty() {
+                        file_url = thumb_url.clone();
+                    }
+                    let t = if !att.title.trim().is_empty() {
+                        att.title.trim()
+                    } else {
+                        att.description.trim()
+                    };
+                    if t.is_empty() {
+                        "[Hình ảnh]".to_string()
+                    } else {
+                        format!("[Hình ảnh] {t}")
+                    }
+                } else {
+                    "[Hình ảnh]".to_string()
+                }
+            }
+            "share.file" => {
+                if let Some(att) = &attach_opt {
+                    file_url = clean_http_url(&att.href);
+                    let title = att.title.trim();
+                    if title.is_empty() {
+                        "[File đính kèm]".to_string()
+                    } else {
+                        format!("[File] {title}")
+                    }
+                } else {
+                    "[File đính kèm]".to_string()
+                }
+            }
+            "chat.video.msg" | "chat.video.live.msg" => {
+                if let Some(att) = &attach_opt {
+                    thumb_url = clean_http_url(&att.thumb);
+                    file_url = clean_http_url(&att.href);
+                }
+                "[Video]".to_string()
+            }
+            "chat.voice" => {
+                if let Some(att) = &attach_opt {
+                    file_url = clean_http_url(&att.href);
+                }
+                "[Tin nhắn thoại]".to_string()
+            }
+            "chat.gif" => {
+                if let Some(att) = &attach_opt {
+                    thumb_url = clean_http_url(&att.thumb);
+                    file_url = clean_http_url(&att.href);
+                    if thumb_url.is_empty() {
+                        thumb_url = file_url.clone();
+                    }
+                }
+                "[GIF]".to_string()
+            }
+            "chat.recommended" => {
+                if let Some(att) = &attach_opt {
+                    file_url = clean_http_url(&att.href);
+                    thumb_url = clean_http_url(&att.thumb);
+                    let t = if !att.title.trim().is_empty() {
+                        att.title.trim()
+                    } else {
+                        file_url.as_str()
+                    };
+                    if t.is_empty() {
+                        "[Liên kết]".to_string()
+                    } else {
+                        format!("[Liên kết] {t}")
+                    }
+                } else {
+                    "[Liên kết]".to_string()
+                }
+            }
+            "chat.undo" => "[Tin nhắn đã thu hồi]".to_string(),
+            "chat.delete" | "chat.delete.everyone" => {
+                msg_type = "chat.delete".to_string();
+                "[Tin nhắn đã xóa]".to_string()
+            }
+            "chat.location.new" => {
+                if let Some(att) = &attach_opt {
+                    file_url = clean_http_url(&att.href);
+                    if !att.title.trim().is_empty() {
+                        format!("[Vị trí] {}", att.title.trim())
+                    } else {
+                        "[Vị trí]".to_string()
+                    }
+                } else {
+                    "[Vị trí]".to_string()
+                }
+            }
+            _ => {
+                if !raw.text.trim().is_empty() {
+                    raw.text.clone()
+                } else {
+                    format!("[{msg_type}]")
+                }
+            }
+        };
+
+        messages.push(ChatMessage {
+            msg_id,
+            cli_msg_id,
+            conv_id,
+            sender_id,
+            sender_name,
+            content,
+            thumb_url,
+            file_url,
+            quote_preview,
+            reactions: String::new(),
+            timestamp_ms: raw.ts_ms,
+            is_self,
+            msg_type,
+        });
+    }
+
+    let mut unknown_sender_uids: Vec<String> = unknown_senders.into_iter().collect();
+    unknown_sender_uids.sort();
+
+    ConvertedCrossResult {
+        messages,
+        sticker_refs,
+        unknown_sender_uids,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cbc::cipher::BlockEncryptMut;
+    type Aes256CbcEnc = cbc::Encryptor<Aes256>;
+
+    fn put_tlv(buf: &mut Vec<u8>, tag: u32, val: &[u8]) {
+        buf.extend_from_slice(&tag.to_be_bytes());
+        buf.extend_from_slice(&(val.len() as u32).to_be_bytes());
+        buf.extend_from_slice(val);
+    }
+
+    #[test]
+    fn cng_rsa2048_spki_export_and_pkcs1_roundtrip() {
+        let kp = RsaSyncKeyPair::generate().expect("RSA-2048 keygen");
+        let spki = B64.decode(&kp.public_key_spki_b64).expect("SPKI b64");
+        assert_eq!(spki[0], 0x30, "DER SEQUENCE tag");
+        // Verify rsaEncryption OID 1.2.840.113549.1.1.1 is present in header
+        let oid = [0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+        assert!(spki.windows(oid.len()).any(|w| w == oid));
+
+        let secret = b"ZaloCrossSyncTestKey16B!";
+        let mut cb_ct = 0u32;
+        let st = unsafe {
+            BCryptEncrypt(
+                kp.key_handle,
+                secret.as_ptr(),
+                secret.len() as u32,
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+                &mut cb_ct,
+                BCRYPT_PAD_PKCS1,
+            )
+        };
+        assert!(st >= 0 && cb_ct == 256);
+
+        let mut ct = vec![0u8; cb_ct as usize];
+        let mut cb_written = 0u32;
+        let st = unsafe {
+            BCryptEncrypt(
+                kp.key_handle,
+                secret.as_ptr(),
+                secret.len() as u32,
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+                ct.as_mut_ptr(),
+                cb_ct,
+                &mut cb_written,
+                BCRYPT_PAD_PKCS1,
+            )
+        };
+        assert!(st >= 0 && cb_written == 256);
+        let b64_ct = B64.encode(&ct);
+
+        let dec = kp.decrypt_pkcs1(&b64_ct).expect("PKCS1 decrypt");
+        assert_eq!(dec, secret);
+    }
+
+    #[test]
+    fn xxhash32_known_vectors() {
+        assert_eq!(xxhash32(b"", 0), 0x02CC_5D05);
+        assert_eq!(xxhash32(b"hello world", 0), 0xCEBB_6622);
+        let long: Vec<u8> = (0..100).map(|i| (i * 17) as u8).collect();
+        assert_eq!(xxhash32(&long, 0), xxhash32(&long[..], 0));
+        assert_ne!(xxhash32(&long, 0), 0);
+    }
+
+    #[test]
+    fn v2_decrypt_and_extract_multi_chunk_64kb_boundary() {
+        let f1_name = "100001.db";
+        let f1_data: Vec<u8> = (0..50_000usize)
+            .map(|i| ((i * 7 + (i >> 8)) & 0xff) as u8)
+            .collect();
+        let f2_name = "group_200002.db";
+        let f2_data: Vec<u8> = (0..45_000usize)
+            .map(|i| ((i * 13 ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+
+        let mut raw_concat = Vec::with_capacity(f1_data.len() + f2_data.len());
+        raw_concat.extend_from_slice(&f1_data);
+        raw_concat.extend_from_slice(&f2_data);
+
+        let mut compressed = Vec::new();
+        lzma_rs::xz_compress(&mut Cursor::new(&raw_concat), &mut compressed)
+            .expect("xz_compress");
+
+        // Ensure compressed stream + header exceeds 65,536 bytes so we test chunk boundary reset!
+        let mut body_after_hash = Vec::new();
+        body_after_hash.extend_from_slice(&2u32.to_be_bytes());
+        for (nm, dt) in [(f1_name, &f1_data), (f2_name, &f2_data)] {
+            body_after_hash.extend_from_slice(&(nm.len() as u32).to_be_bytes());
+            body_after_hash.extend_from_slice(nm.as_bytes());
+            body_after_hash.extend_from_slice(&(dt.len() as u32).to_be_bytes());
+        }
+        body_after_hash.extend_from_slice(&compressed);
+        assert!(
+            body_after_hash.len() > 65_536,
+            "test data should cross 64KB chunk boundary (got {})",
+            body_after_hash.len()
+        );
+
+        let total_len = 14 + body_after_hash.len();
+        let hash = xxhash32(&body_after_hash, 0);
+
+        let mut container = Vec::with_capacity(total_len + 16);
+        container.extend_from_slice(b"ZDB4.0");
+        container.extend_from_slice(&(total_len as u32).to_be_bytes());
+        container.extend_from_slice(&hash.to_be_bytes());
+        container.extend_from_slice(&body_after_hash);
+        while container.len() % 16 != 0 {
+            container.push(0);
+        }
+
+        let raw_key = [0x12u8, 0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let hex_upper = hex::encode_upper(raw_key);
+        let key32 = hex_upper.as_bytes();
+        assert_eq!(key32.len(), 32);
+
+        let mut encrypted = Vec::with_capacity(container.len());
+        for chunk in container.chunks(65_536) {
+            let mut buf = chunk.to_vec();
+            let iv = [0u8; 16];
+            let mut enc = Aes256CbcEnc::new(
+                GenericArray::from_slice(key32),
+                GenericArray::from_slice(&iv),
+            );
+            for block in buf.chunks_exact_mut(16) {
+                enc.encrypt_block_mut(GenericArray::from_mut_slice(block));
+            }
+            encrypted.extend_from_slice(&buf);
+        }
+
+        let extracted = decrypt_and_extract_v2(&encrypted, &raw_key).expect("V2 extract");
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0].0, f1_name);
+        assert_eq!(extracted[0].1, f1_data);
+        assert_eq!(extracted[1].0, f2_name);
+        assert_eq!(extracted[1].1, f2_data);
+    }
+
+    #[test]
+    fn parse_bin_net_extracts_attach_quote_mentions() {
+        let mut att = Vec::new();
+        put_tlv(&mut att, 40, b"sticker");
+        put_tlv(&mut att, 41, &14i32.to_be_bytes());
+        put_tlv(&mut att, 42, &394i32.to_be_bytes());
+        put_tlv(&mut att, 48, b"https://cdn.example/s.png");
+        put_tlv(&mut att, 49, b"https://cdn.example/t.png");
+
+        let mut quote = Vec::new();
+        put_tlv(&mut quote, 80, &777i32.to_be_bytes());
+        put_tlv(&mut quote, 81, &810000123456i64.to_be_bytes());
+        put_tlv(&mut quote, 82, &920000654321i64.to_be_bytes());
+        put_tlv(&mut quote, 86, "Tin nhắn gốc".as_bytes());
+        put_tlv(&mut quote, 88, b"Alice");
+
+        let mut mention = Vec::new();
+        put_tlv(&mut mention, 100, &0i32.to_be_bytes());
+        put_tlv(&mut mention, 101, &555i32.to_be_bytes());
+        put_tlv(&mut mention, 102, &0i32.to_be_bytes());
+        put_tlv(&mut mention, 103, &6i32.to_be_bytes());
+
+        let mut root = Vec::new();
+        put_tlv(&mut root, 6, &att);
+        put_tlv(&mut root, 7, &quote);
+        put_tlv(&mut root, 8, &mention);
+
+        let parsed = parse_bin_net(&root);
+        assert_eq!(parsed.attachs.len(), 1);
+        assert_eq!(parsed.attachs[0].attach_type, "sticker");
+        assert_eq!(parsed.attachs[0].cat_id, 14);
+        assert_eq!(parsed.attachs[0].id, 394);
+        assert_eq!(parsed.attachs[0].href, "https://cdn.example/s.png");
+        let pq = parsed.quote.expect("quote present");
+        assert_eq!(pq.owner_id, 777);
+        assert_eq!(pq.cli_msg_id, 810000123456);
+        assert_eq!(pq.global_msg_id, 920000654321);
+        assert_eq!(pq.msg, "Tin nhắn gốc");
+        assert_eq!(pq.from_d, "Alice");
+        assert_eq!(parsed.mentions.len(), 1);
+        assert_eq!(parsed.mentions[0].uid, 555);
+    }
+
+    #[test]
+    fn v1_sqlite_and_message_conversion_produce_clean_chat_messages() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lvz_mobile_sync_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let db_file = tmp.join("src_1001.db");
+        {
+            let conn = Connection::open(&db_file).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ChatContent (
+                    SenderId INTEGER,
+                    MsgType INTEGER,
+                    GlbMsgId INTEGER,
+                    CliMsgId INTEGER,
+                    MsgContent TEXT,
+                    TimeStamp INTEGER,
+                    TTL INTEGER,
+                    MsgStatus INTEGER,
+                    BinNet BLOB
+                );",
+            )
+            .unwrap();
+            let mut att = Vec::new();
+            put_tlv(&mut att, 48, b"https://cdn.example/photo.jpg");
+            put_tlv(&mut att, 49, b"https://cdn.example/thumb.jpg");
+            put_tlv(&mut att, 47, b"Pic");
+            let mut root = Vec::new();
+            put_tlv(&mut root, 6, &att);
+
+            conn.execute(
+                "INSERT INTO ChatContent VALUES (1001, 0, 50001, 50001, 'Xin chao PC', 1700000001000, 0, 1, NULL)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO ChatContent VALUES (9999, 3, 50002, 50002, '', 1700000002000, 0, 1, ?1)",
+                rusqlite::params![root],
+            ).unwrap();
+        }
+        let db_bytes = std::fs::read(&db_file).unwrap();
+        let raw_rows = extract_raw_rows_v1(&[("1001.db".to_string(), db_bytes)], &tmp).unwrap();
+        assert_eq!(raw_rows.len(), 2);
+
+        let mut noise_map = HashMap::new();
+        noise_map.insert("1001".to_string(), "1000000000000001001".to_string());
+        noise_map.insert("9999".to_string(), "1000000000000009999".to_string());
+        let res = convert_cross_msgs_to_chat_messages(
+            &raw_rows,
+            "9999",
+            "1000000000000009999",
+            "Me",
+            &noise_map,
+        );
+        assert_eq!(res.messages.len(), 2);
+        let m_photo = res.messages.iter().find(|m| m.msg_id == "50002").unwrap();
+        assert!(m_photo.is_self);
+        assert_eq!(m_photo.content, "[Hình ảnh] Pic");
+        assert_eq!(m_photo.thumb_url, "https://cdn.example/thumb.jpg");
+        assert_eq!(m_photo.file_url, "https://cdn.example/photo.jpg");
+
+        let m_text = res.messages.iter().find(|m| m.msg_id == "50001").unwrap();
+        assert!(!m_text.is_self);
+        assert_eq!(m_text.conv_id, "1000000000000001001");
+        assert_eq!(m_text.content, "Xin chao PC");
+    }
+
+    #[test]
+    fn v0_decrypt_extract_and_sqlite_roundtrip() {
+        use cbc::cipher::block_padding::Pkcs7;
+        type Aes128CbcEnc = cbc::Encryptor<Aes128>;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "lvz_mobile_sync_v0_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let db_file = tmp.join("v0_src.db");
+        {
+            let conn = Connection::open(&db_file).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE threads (ownerId TEXT, ownerType INTEGER, ts INTEGER);
+                 CREATE TABLE chats (ownerId TEXT, fromId TEXT, fromName TEXT, type TEXT, globalMsgId TEXT, cliMsgId TEXT, msg TEXT, attach TEXT, ts INTEGER);",
+            )
+            .unwrap();
+            conn.execute("INSERT INTO threads VALUES ('555', 1, 1700000000000)", []).unwrap();
+            conn.execute(
+                "INSERT INTO chats VALUES ('555', '222', 'Minh', 'webchat', '8001', '8001', 'Hello V0 group', '{}', 1700000000000)",
+                [],
+            )
+            .unwrap();
+        }
+        let plain_db = std::fs::read(&db_file).unwrap();
+        let mut lzma_buf = Vec::new();
+        lzma_rs::lzma_compress(&mut Cursor::new(&plain_db), &mut lzma_buf).expect("lzma_compress");
+
+        let raw_key = b"raw-v0-secret-key";
+        let pass_b64 = B64.encode(raw_key);
+        let md5_hex = format!("{:x}", Md5::digest(pass_b64.as_bytes()));
+        let key16 = &md5_hex.as_bytes()[..16];
+        let iv = [0x42u8; 16];
+
+        let mut ct_buf = lzma_buf.clone();
+        let pt_len = ct_buf.len();
+        ct_buf.resize(pt_len + 16, 0);
+        let ct = Aes128CbcEnc::new(GenericArray::from_slice(key16), GenericArray::from_slice(&iv))
+            .encrypt_padded_mut::<Pkcs7>(&mut ct_buf, pt_len)
+            .unwrap();
+
+        let mut encrypted_pkcs7 = Vec::new();
+        encrypted_pkcs7.extend_from_slice(&0u32.to_le_bytes()); // 4B header
+        encrypted_pkcs7.extend_from_slice(&[0u8; 64]); // 64B md5 header block
+        encrypted_pkcs7.extend_from_slice(&iv); // 16B IV at 68..84
+        encrypted_pkcs7.extend_from_slice(ct); // ciphertext at 84..
+
+        let recovered_db = decrypt_and_extract_v0(&encrypted_pkcs7, raw_key).expect("v0 pkcs7 decrypt");
+        assert_eq!(recovered_db, plain_db);
+
+        // Also test db-cross-v4-native.node exact 1-byte trailing remainder format (ct.len() % 16 == 1)
+        let mut raw_blocks = lzma_buf.clone();
+        while raw_blocks.len() % 16 != 0 {
+            raw_blocks.push(0);
+        }
+        let mut enc_raw = Aes128CbcEnc::new(GenericArray::from_slice(key16), GenericArray::from_slice(&iv));
+        for block in raw_blocks.chunks_exact_mut(16) {
+            use cbc::cipher::BlockEncryptMut;
+            enc_raw.encrypt_block_mut(GenericArray::from_mut_slice(block));
+        }
+        let mut encrypted_trailer = Vec::new();
+        encrypted_trailer.extend_from_slice(&0u32.to_le_bytes());
+        encrypted_trailer.extend_from_slice(&[0u8; 64]);
+        encrypted_trailer.extend_from_slice(&iv);
+        encrypted_trailer.extend_from_slice(&raw_blocks);
+        encrypted_trailer.push((lzma_buf.len() % 16) as u8);
+        let recovered_trailer =
+            decrypt_and_extract_v0(&encrypted_trailer, raw_key).expect("v0 trailer decrypt");
+        assert_eq!(recovered_trailer, plain_db);
+
+        let rows = extract_raw_rows_v0(&recovered_db, &tmp).expect("extract v0");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_group);
+        assert_eq!(rows[0].owner_plain_id, "555");
+        assert_eq!(rows[0].sender_name, "Minh");
+        assert_eq!(rows[0].text, "Hello V0 group");
+    }
+}
