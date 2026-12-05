@@ -10,9 +10,10 @@
 //! - WebSocket realtime + `qCmds` & `ctrl_qCmds` offline queue pull + OS notification events
 
 use crate::config::{
-    ws_cmd, ws_sub, API_TYPE, API_VERSION, AUTH_DOMAIN, DEFAULT_CHAT_DOMAIN,
-    DEFAULT_CONVERSATION_DOMAIN, DEFAULT_FILE_DOMAIN, DEFAULT_GROUP_CLOUD_DOMAIN,
-    DEFAULT_GROUP_DOMAIN, DEFAULT_PROFILE_DOMAIN, DEFAULT_REACTION_DOMAIN,
+    ws_cmd::{self, NONE_IDS_QUEUES},
+    ws_sub, API_TYPE, API_VERSION, AUTH_DOMAIN, DEFAULT_CHAT_DOMAIN, DEFAULT_CONVERSATION_DOMAIN,
+    DEFAULT_FILE_DOMAIN, DEFAULT_GROUP_CLOUD_DOMAIN, DEFAULT_GROUP_DOMAIN, DEFAULT_LABEL_DOMAIN,
+    DEFAULT_MEDIA_STORE_DOMAIN, DEFAULT_PROFILE_DOMAIN, DEFAULT_REACTION_DOMAIN,
     DEFAULT_STICKER_DOMAIN, USER_AGENT,
 };
 use crate::crypto::{
@@ -23,7 +24,7 @@ use crate::models::{
     AppEvent, AuthPhase, ChatMessage, Conversation, QrData, SessionInfo, StickerItem, UiCommand,
     WsStatus,
 };
-use crate::storage::Storage;
+use crate::storage::{compare_zalo_msg_id, Storage};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use image::{imageops::FilterType, DynamicImage, ImageBuffer, ImageFormat, Luma};
@@ -350,10 +351,15 @@ struct WorkerCtx {
     session: Option<SessionInfo>,
     qr_cancel: Option<oneshot::Sender<()>>,
     ws_cancel: Option<oneshot::Sender<()>>,
-    ws_repull_tx: Option<mpsc::UnboundedSender<()>>,
+    ws_repull_tx: Option<mpsc::UnboundedSender<WsControlCmd>>,
     img_sem: Arc<Semaphore>,
     img_inflight: Arc<Mutex<HashSet<String>>>,
     sticker_cache: HashMap<i64, StickerItem>,
+}
+
+enum WsControlCmd {
+    Repull,
+    FullResync,
 }
 
 impl WorkerCtx {
@@ -495,16 +501,57 @@ async fn worker_main(
                     }
                     UiCommand::RefreshConversations => {
                         if let Some(sess) = ctx.session.clone() {
-                            sync_all_data(&mut ctx, &sess, &internal_tx).await;
+                            sync_all_data(&mut ctx, &sess, &internal_tx, false).await;
                             if let Some(tx) = &ctx.ws_repull_tx {
-                                let _ = tx.send(());
+                                let _ = tx.send(WsControlCmd::Repull);
                             }
+                        }
+                    }
+                    UiCommand::FullResync => {
+                        if let Some(sess) = ctx.session.clone() {
+                            if let Ok(st) = ctx.storage.lock() {
+                                let _ = st.reset_all_queue_cursors();
+                            }
+                            ctx.log("[SYNC] Starting full deep sync (cursors reset, all queues + mediastore + read states)...");
+                            sync_all_data(&mut ctx, &sess, &internal_tx, true).await;
+                            if let Some(tx) = &ctx.ws_repull_tx {
+                                let _ = tx.send(WsControlCmd::FullResync);
+                            }
+                        }
+                    }
+                    UiCommand::LoadOlderHistory { conv_id, peer_id, is_group, oldest_msg_id } => {
+                        if let Some(sess) = ctx.session.clone() {
+                            let http = ctx.http.clone();
+                            let storage = ctx.storage.clone();
+                            let event_tx = ctx.event_tx.clone();
+                            let repaint = ctx.repaint.clone();
+                            let ws_repull = ctx.ws_repull_tx.clone();
+                            let is_send2me = !sess.send2me_id.is_empty() && peer_id == sess.send2me_id;
+                            tokio::spawn(async move {
+                                handle_load_older_history(
+                                    http,
+                                    sess,
+                                    storage,
+                                    event_tx,
+                                    repaint,
+                                    ws_repull,
+                                    conv_id,
+                                    peer_id,
+                                    is_group,
+                                    is_send2me,
+                                    oldest_msg_id,
+                                )
+                                .await;
+                            });
                         }
                     }
                     UiCommand::LoadConversationHistory { conv_id, peer_id, is_group } => {
                         if let Ok(st) = ctx.storage.lock() {
                             let _ = st.clear_unread(&conv_id);
-                            if let Ok(msgs) = st.load_messages(&conv_id, 200) {
+                            if let Some(updated_conv) = st.get_conversation(&conv_id) {
+                                ctx.emit(AppEvent::ConversationUpdated(updated_conv));
+                            }
+                            if let Ok(msgs) = st.load_messages(&conv_id, 500) {
                                 let mut to_resolve = Vec::new();
                                 for m in &msgs {
                                     if m.msg_type == "chat.sticker" && !m.thumb_url.contains("#frames=") {
@@ -520,43 +567,39 @@ async fn worker_main(
                             }
                         }
                         if let Some(sess) = ctx.session.clone() {
-                            let is_cloud = is_group || (!sess.send2me_id.is_empty() && peer_id == sess.send2me_id);
-                            if is_cloud {
-                                let is_oa = !is_group;
+                            let is_oa = !is_group && !sess.send2me_id.is_empty() && peer_id == sess.send2me_id;
+                            if is_group || is_oa {
                                 let http = ctx.http.clone();
                                 let storage = ctx.storage.clone();
                                 let event_tx = ctx.event_tx.clone();
                                 let repaint = ctx.repaint.clone();
                                 tokio::spawn(async move {
-                                    match fetch_cloud_recent(&http, &sess, &conv_id, &peer_id, is_group, is_oa).await {
-                                        Ok(msgs) if !msgs.is_empty() => {
-                                            if let Ok(st) = storage.lock() {
-                                                for m in &msgs {
-                                                    let _ = st.insert_message(m);
-                                                }
-                                                if let Some(last) = msgs.last() {
-                                                    let fallback_name = if last.sender_name.is_empty() { peer_id.clone() } else { last.sender_name.clone() };
-                                                    let _ = st.update_conversation_preview(
-                                                        &conv_id,
-                                                        &peer_id,
-                                                        &fallback_name,
-                                                        is_group,
-                                                        &last.content,
-                                                        last.timestamp_ms,
-                                                        0,
-                                                    );
-                                                }
-                                                if let Ok(merged) = st.load_messages(&conv_id, 200) {
-                                                    let _ = event_tx.send(AppEvent::MessagesLoaded { conv_id: conv_id.clone(), messages: merged });
-                                                    (repaint)();
-                                                }
+                                    let mut fetched = Vec::new();
+                                    if let Ok(cloud) = fetch_cloud_history(&http, &sess, &conv_id, &peer_id, is_group, is_oa, None).await {
+                                        fetched.extend(cloud);
+                                    }
+                                    if is_group {
+                                        if let Ok(ms) = fetch_group_mediastore_preview(&http, &sess, &conv_id, &peer_id).await {
+                                            fetched.extend(ms);
+                                        }
+                                    }
+                                    if !fetched.is_empty() {
+                                        if let Ok(st) = storage.lock() {
+                                            for m in &fetched {
+                                                let _ = st.insert_message(m);
                                             }
-                                            emit_log(&event_tx, &repaint, format!("[SYNC] Cloud loaded {} msgs for {}", msgs.len(), conv_id));
+                                            st.backfill_missing_sender_names();
+                                            st.reconcile_conversation_timestamps();
+                                            st.reconcile_unread_counts();
+                                            if let Ok(merged) = st.load_messages(&conv_id, 500) {
+                                                let _ = event_tx.send(AppEvent::MessagesLoaded { conv_id: conv_id.clone(), messages: merged });
+                                            }
+                                            if let Ok(convs) = st.load_conversations() {
+                                                let _ = event_tx.send(AppEvent::ConversationsLoaded(convs));
+                                            }
+                                            (repaint)();
                                         }
-                                        Ok(_) => {}
-                                        Err(e) => {
-                                            emit_log(&event_tx, &repaint, format!("[SYNC] Cloud recent ({conv_id}): {e}"));
-                                        }
+                                        emit_log(&event_tx, &repaint, format!("[SYNC] History loaded {} items for {}", fetched.len(), conv_id));
                                     }
                                 });
                             }
@@ -613,7 +656,11 @@ async fn worker_main(
                             });
                         }
                     }
-                    UiCommand::SendSeen { conv_id: _, peer_id, is_group, msg_id, cli_msg_id, sender_id, msg_type } => {
+                    UiCommand::SendSeen { conv_id, peer_id, is_group, msg_id, cli_msg_id, sender_id, msg_type } => {
+                        if let Ok(st) = ctx.storage.lock() {
+                            st.update_last_seen_msg_id(&conv_id, &msg_id);
+                            let _ = st.clear_unread(&conv_id);
+                        }
                         if let Some(sess) = ctx.session.clone() {
                             let http = ctx.http.clone();
                             tokio::spawn(async move {
@@ -624,7 +671,10 @@ async fn worker_main(
                     UiCommand::MarkRead { conv_id } => {
                         if let Ok(st) = ctx.storage.lock() {
                             let _ = st.clear_unread(&conv_id);
-                            if let Ok(msgs) = st.load_messages(&conv_id, 200) {
+                            if let Some(updated_conv) = st.get_conversation(&conv_id) {
+                                ctx.emit(AppEvent::ConversationUpdated(updated_conv));
+                            }
+                            if let Ok(msgs) = st.load_messages(&conv_id, 500) {
                                 ctx.emit(AppEvent::MessagesLoaded { conv_id, messages: msgs });
                             }
                         }
@@ -676,6 +726,11 @@ async fn worker_main(
                             resolve_stickers_detail(&mut ctx, &sess, stickers).await;
                         }
                     }
+                    InternalMsg::RefreshPinsAndUnreads => {
+                        if let Some(sess) = ctx.session.clone() {
+                            refresh_pins_and_unreads(&ctx, &sess).await;
+                        }
+                    }
                 }
             }
             else => break,
@@ -695,6 +750,7 @@ enum InternalMsg {
     UnknownUidsDiscovered(Vec<String>),
     UnknownGroupsDiscovered(Vec<String>),
     StickersDiscovered(Vec<(String, String, i64)>),
+    RefreshPinsAndUnreads,
 }
 
 fn spawn_image_fetch(ctx: &WorkerCtx, url: String, is_avatar: bool) {
@@ -1294,7 +1350,7 @@ async fn activate_session(
 
     ctx.session = Some(session.clone());
 
-    sync_all_data(ctx, &session, internal_tx).await;
+    sync_all_data(ctx, &session, internal_tx, false).await;
 
     let (ws_cancel_tx, ws_cancel_rx) = oneshot::channel();
     ctx.ws_cancel = Some(ws_cancel_tx);
@@ -1316,13 +1372,23 @@ async fn sync_all_data(
     ctx: &mut WorkerCtx,
     session: &SessionInfo,
     internal_tx: &mpsc::UnboundedSender<InternalMsg>,
+    full_mode: bool,
 ) {
-    ctx.emit(AppEvent::SyncStatusChanged("Đang đồng bộ hồ sơ & hội thoại...".to_string()));
+    ctx.emit(AppEvent::SyncStatusChanged(if full_mode {
+        "Đang đồng bộ sâu toàn bộ dữ liệu...".to_string()
+    } else {
+        "Đang đồng bộ hồ sơ & hội thoại...".to_string()
+    }));
+
+    let mut profile_batch: Vec<(String, String, String)> = Vec::new();
 
     // 1. Self profile (/api/social/profile/me-v2)
     match fetch_self_profile(&ctx.http, session).await {
         Ok((name, avatar_url)) => {
             ctx.log(format!("[SYNC] Self profile loaded: name='{name}', has_avt={}", !avatar_url.is_empty()));
+            if !name.is_empty() || !avatar_url.is_empty() {
+                profile_batch.push((session.uid.clone(), name.clone(), avatar_url.clone()));
+            }
             if let Ok(st) = ctx.storage.lock() {
                 if !name.is_empty() {
                     let _ = st.set_kv("display_name", &name);
@@ -1369,26 +1435,57 @@ async fn sync_all_data(
     match fetch_friends(&ctx.http, session).await {
         Ok(friends) => {
             ctx.log(format!("[SYNC] Loaded {} friends", friends.len()));
+            for f in &friends {
+                profile_batch.push((f.peer_id.clone(), f.name.clone(), f.avatar_url.clone()));
+            }
             all_convs.extend(friends);
         }
         Err(e) => ctx.log(format!("[SYNC] Friends fetch error: {e}")),
     }
 
+    let mut group_peer_ids: Vec<String> = Vec::new();
     match fetch_groups(&ctx.http, session).await {
         Ok(groups) => {
             ctx.log(format!("[SYNC] Loaded {} groups", groups.len()));
+            for g in &groups {
+                group_peer_ids.push(g.peer_id.clone());
+            }
             all_convs.extend(groups);
         }
         Err(e) => ctx.log(format!("[SYNC] Groups fetch error: {e}")),
     }
 
-    if !all_convs.is_empty() {
-        if let Ok(mut st) = ctx.storage.lock() {
+    if let Ok(mut st) = ctx.storage.lock() {
+        if !all_convs.is_empty() {
             let _ = st.upsert_conversations(&all_convs);
+        }
+        if !profile_batch.is_empty() {
+            let _ = st.upsert_user_profiles(&profile_batch);
         }
     }
 
-    // 3. Pinned conversations (/api/pinconvers/list)
+    // 3. Resolve group member profiles (/api/group/getgi/v2 -> currentMems)
+    if !group_peer_ids.is_empty() {
+        let mut member_profiles: Vec<(String, String, String)> = Vec::new();
+        for gid in group_peer_ids.iter().take(30) {
+            if let Ok((gname, gavatar, mems)) = fetch_group_detail_and_members(&ctx.http, session, gid).await {
+                if !gname.is_empty() || !gavatar.is_empty() {
+                    if let Ok(st) = ctx.storage.lock() {
+                        let _ = st.update_conversation_profile(&format!("g{gid}"), gid, true, &gname, &gavatar);
+                    }
+                }
+                member_profiles.extend(mems);
+            }
+        }
+        if !member_profiles.is_empty() {
+            ctx.log(format!("[SYNC] Cached {} group member profiles", member_profiles.len()));
+            if let Ok(mut st) = ctx.storage.lock() {
+                let _ = st.upsert_user_profiles(&member_profiles);
+            }
+        }
+    }
+
+    // 4. Pinned conversations (/api/pinconvers/list)
     match fetch_pinned_conversations(&ctx.http, session).await {
         Ok(pinned) => {
             ctx.log(format!("[SYNC] Pinned conversations: {}", pinned.len()));
@@ -1399,68 +1496,88 @@ async fn sync_all_data(
         Err(e) => ctx.log(format!("[SYNC] Pinned list error: {e}")),
     }
 
-    // 4. Unread marks (/api/conv/getUnreadMark)
+    // 5. Manual unread marks (/api/conv/getUnreadMark)
     match fetch_unread_marks(&ctx.http, session).await {
         Ok(unreads) => {
             ctx.log(format!("[SYNC] Unread marks: {}", unreads.len()));
-            if let Ok(st) = ctx.storage.lock() {
-                st.set_unread_marks(&unreads);
+            if let Ok(mut st) = ctx.storage.lock() {
+                st.set_manual_unread_marks(&unreads);
             }
         }
         Err(e) => ctx.log(format!("[SYNC] Unread marks error: {e}")),
     }
 
-    // 5. My Cloud cloud recent history (send2me_id)
-    if !session.send2me_id.is_empty() {
-        match fetch_cloud_recent(&ctx.http, session, &session.send2me_id, &session.send2me_id, false, true).await {
-            Ok(cloud_msgs) => {
-                ctx.log(format!("[SYNC] Cloud của tôi loaded {} msgs", cloud_msgs.len()));
-                if !cloud_msgs.is_empty() {
-                    if let Ok(st) = ctx.storage.lock() {
-                        for m in &cloud_msgs {
-                            let _ = st.insert_message(m);
-                        }
-                        if let Some(last) = cloud_msgs.last() {
-                            let _ = st.update_conversation_preview(
-                                &session.send2me_id,
-                                &session.send2me_id,
-                                "Cloud của tôi",
-                                false,
-                                &last.content,
-                                last.timestamp_ms,
-                                0,
-                            );
-                        }
-                        if let Ok(loaded) = st.load_messages(&session.send2me_id, 200) {
-                            ctx.emit(AppEvent::MessagesLoaded {
-                                conv_id: session.send2me_id.clone(),
-                                messages: loaded,
-                            });
-                        }
+    // 6. Archived chat list (/api/archivedchat/list)
+    match fetch_archived_chats(&ctx.http, session).await {
+        Ok(archived) => {
+            if !archived.is_empty() {
+                ctx.log(format!("[SYNC] Archived conversations: {}", archived.len()));
+                if let Ok(st) = ctx.storage.lock() {
+                    for (cid, pid, is_grp) in archived {
+                        st.ensure_conversation_stub(&cid, &pid, is_grp);
                     }
                 }
             }
+        }
+        Err(e) => ctx.log(format!("[SYNC] Archived list error: {e}")),
+    }
+
+    let mut touched_convs: HashSet<String> = HashSet::new();
+
+    // 7. My Cloud history (send2me_id)
+    if !session.send2me_id.is_empty() {
+        match fetch_cloud_history(&ctx.http, session, &session.send2me_id, &session.send2me_id, false, true, None).await {
+            Ok(cloud_msgs) if !cloud_msgs.is_empty() => {
+                ctx.log(format!("[SYNC] Cloud của tôi loaded {} msgs", cloud_msgs.len()));
+                touched_convs.insert(session.send2me_id.clone());
+                if let Ok(st) = ctx.storage.lock() {
+                    for m in &cloud_msgs {
+                        let _ = st.insert_message(m);
+                    }
+                }
+            }
+            Ok(_) => {}
             Err(e) => ctx.log(format!("[SYNC] Cloud của tôi error: {e}")),
         }
     }
 
-    let convs_for_preload = ctx
+    let (convs_for_preload, local_latest) = ctx
         .storage
         .lock()
         .ok()
-        .and_then(|st| st.load_conversations().ok())
-        .unwrap_or_else(|| all_convs.clone());
+        .map(|st| {
+            (
+                st.load_conversations().unwrap_or_else(|_| all_convs.clone()),
+                st.get_latest_msg_ids_by_conv(),
+            )
+        })
+        .unwrap_or_else(|| (all_convs.clone(), HashMap::new()));
 
-    // 6. Preload last messages across recent conversations (/api/preloadconvers/get-last-msgs)
-    match fetch_last_messages_preview(&ctx.http, session, &convs_for_preload, &ctx.event_tx, &ctx.repaint).await {
+    // 8. Preload last messages across conversations (/api/preloadconvers/get-last-msgs)
+    let use_empty_preload = full_mode || local_latest.is_empty();
+    let mut unknown_uids = Vec::new();
+    let mut unknown_gids = Vec::new();
+    match fetch_last_messages_preview(
+        &ctx.http,
+        session,
+        &convs_for_preload,
+        &local_latest,
+        use_empty_preload,
+        &ctx.event_tx,
+        &ctx.repaint,
+    )
+    .await
+    {
         Ok((preloaded, sticker_refs, clear_unreads)) => {
-            ctx.log(format!("[SYNC] Preloaded {} recent messages", preloaded.len()));
-            let mut touched_convs = HashSet::new();
-            let mut unknown_uids = Vec::new();
-            let mut unknown_gids = Vec::new();
+            ctx.log(format!(
+                "[SYNC] Preloaded {} recent messages + {} clearUnreads",
+                preloaded.len(),
+                clear_unreads.len()
+            ));
             if let Ok(st) = ctx.storage.lock() {
-                for (cid, pid, is_grp) in clear_unreads {
+                for (cid, pid, is_grp, last_mid) in clear_unreads {
                     st.ensure_conversation_stub(&cid, &pid, is_grp);
+                    st.update_last_seen_msg_id(&cid, &last_mid);
                     if let Some(existing) = st.get_conversation(&cid) {
                         if existing.name == existing.peer_id || existing.avatar_url.is_empty() {
                             if is_grp {
@@ -1473,35 +1590,20 @@ async fn sync_all_data(
                 }
                 for mut m in preloaded {
                     if !m.is_self && m.sender_name.is_empty() && !m.sender_id.is_empty() {
-                        if let Some(sender_conv) = st.get_conversation(&m.sender_id) {
-                            if !sender_conv.name.is_empty() && sender_conv.name != sender_conv.peer_id {
-                                m.sender_name = sender_conv.name;
-                            }
+                        if let Some(name) = st.get_user_name(&m.sender_id) {
+                            m.sender_name = name;
                         }
                     }
                     let _ = st.insert_message(&m);
                     let is_group = m.conv_id.starts_with('g');
                     let peer_id = m.conv_id.trim_start_matches('g').to_string();
-                    let fallback_name = if !is_group && !m.is_self && !m.sender_name.is_empty() {
-                        m.sender_name.clone()
-                    } else {
-                        peer_id.clone()
-                    };
-                    let _ = st.update_conversation_preview(
-                        &m.conv_id,
-                        &peer_id,
-                        &fallback_name,
-                        is_group,
-                        &m.content,
-                        m.timestamp_ms,
-                        0,
-                    );
                     if is_group {
                         if let Some(existing) = st.get_conversation(&m.conv_id) {
                             if existing.name == existing.peer_id || existing.avatar_url.is_empty() {
                                 unknown_gids.push(existing.peer_id);
                             }
                         } else {
+                            st.ensure_conversation_stub(&m.conv_id, &peer_id, true);
                             unknown_gids.push(peer_id);
                         }
                     } else if let Some(existing) = st.get_conversation(&m.conv_id) {
@@ -1509,26 +1611,11 @@ async fn sync_all_data(
                             unknown_uids.push(existing.peer_id);
                         }
                     } else {
+                        st.ensure_conversation_stub(&m.conv_id, &peer_id, false);
                         unknown_uids.push(peer_id);
                     }
                     touched_convs.insert(m.conv_id.clone());
                 }
-                st.reconcile_conversation_timestamps();
-                for cid in touched_convs {
-                    if let Ok(msgs) = st.load_messages(&cid, 200) {
-                        ctx.emit(AppEvent::MessagesLoaded { conv_id: cid, messages: msgs });
-                    }
-                }
-            }
-            if !unknown_uids.is_empty() {
-                unknown_uids.sort();
-                unknown_uids.dedup();
-                let _ = internal_tx.send(InternalMsg::UnknownUidsDiscovered(unknown_uids));
-            }
-            if !unknown_gids.is_empty() {
-                unknown_gids.sort();
-                unknown_gids.dedup();
-                let _ = internal_tx.send(InternalMsg::UnknownGroupsDiscovered(unknown_gids));
             }
             if !sticker_refs.is_empty() {
                 let _ = internal_tx.send(InternalMsg::StickersDiscovered(sticker_refs));
@@ -1537,8 +1624,91 @@ async fn sync_all_data(
         Err(e) => ctx.log(format!("[SYNC] Preload last-msgs error: {e}")),
     }
 
+    // 9. Cross-device seen state (/api/preloadconvers/get-last-seen)
+    let mut seen_groups = Vec::new();
+    let mut seen_oneone = Vec::new();
+    for c in convs_for_preload.iter().take(100) {
+        if c.is_group {
+            seen_groups.push(c.peer_id.clone());
+        } else if c.peer_id != session.send2me_id {
+            seen_oneone.push(c.peer_id.clone());
+        }
+    }
+    match fetch_last_seen(&ctx.http, session, &seen_groups, &seen_oneone).await {
+        Ok(seen_entries) => {
+            if !seen_entries.is_empty() {
+                ctx.log(format!("[SYNC] Cross-device last-seen entries: {}", seen_entries.len()));
+                if let Ok(st) = ctx.storage.lock() {
+                    for (cid, pid, is_grp, last_mid) in seen_entries {
+                        st.ensure_conversation_stub(&cid, &pid, is_grp);
+                        st.update_last_seen_msg_id(&cid, &last_mid);
+                        if let Some(existing) = st.get_conversation(&cid) {
+                            if existing.name == existing.peer_id || existing.avatar_url.is_empty() {
+                                if is_grp {
+                                    unknown_gids.push(pid);
+                                } else {
+                                    unknown_uids.push(pid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => ctx.log(format!("[SYNC] get-last-seen error: {e}")),
+    }
+
+    // 10. Group Cloud + Media Store history sync (/api/cm/getrecentv2 + /api/mediastore/preview & list)
+    for gid in group_peer_ids.iter().take(15) {
+        let conv_id = format!("g{gid}");
+        let mut group_msgs = Vec::new();
+        if let Ok(cloud) = fetch_cloud_history(&ctx.http, session, &conv_id, gid, true, false, None).await {
+            group_msgs.extend(cloud);
+        }
+        if let Ok(ms) = fetch_group_mediastore_preview(&ctx.http, session, &conv_id, gid).await {
+            group_msgs.extend(ms);
+        }
+        if full_mode {
+            if let Ok(all_ms) = fetch_group_mediastore_list_all(&ctx.http, session, &conv_id, gid, 2).await {
+                group_msgs.extend(all_ms);
+            }
+        }
+        if !group_msgs.is_empty() {
+            ctx.log(format!("[SYNC] Group {conv_id} synced {} historical/media items", group_msgs.len()));
+            touched_convs.insert(conv_id.clone());
+            if let Ok(st) = ctx.storage.lock() {
+                for m in &group_msgs {
+                    let _ = st.insert_message(m);
+                }
+            }
+        }
+    }
+
+    if !unknown_uids.is_empty() {
+        unknown_uids.sort();
+        unknown_uids.dedup();
+        let _ = internal_tx.send(InternalMsg::UnknownUidsDiscovered(unknown_uids));
+    }
+    if !unknown_gids.is_empty() {
+        unknown_gids.sort();
+        unknown_gids.dedup();
+        let _ = internal_tx.send(InternalMsg::UnknownGroupsDiscovered(unknown_gids));
+    }
+
+    // 11. Final reconciliation: backfill sender names, conversation timestamps, and unread badges
     if let Ok(st) = ctx.storage.lock() {
+        let backfilled = st.backfill_missing_sender_names();
+        if backfilled > 0 {
+            ctx.log(format!("[SYNC] Backfilled {backfilled} missing sender names"));
+        }
         st.reconcile_conversation_timestamps();
+        st.reconcile_unread_counts();
+
+        for cid in touched_convs {
+            if let Ok(msgs) = st.load_messages(&cid, 500) {
+                ctx.emit(AppEvent::MessagesLoaded { conv_id: cid, messages: msgs });
+            }
+        }
         if let Ok(merged) = st.load_conversations() {
             let mut missing_groups = Vec::new();
             for c in &merged {
@@ -1554,11 +1724,224 @@ async fn sync_all_data(
                     spawn_image_fetch(ctx, c.avatar_url.clone(), true);
                 }
             }
+            let total_msgs = st.total_message_count();
+            ctx.log(format!(
+                "[SYNC] Reconciliation complete: {} convs, {} total cached messages",
+                merged.len(),
+                total_msgs
+            ));
             ctx.emit(AppEvent::ConversationsLoaded(merged));
         }
     }
 
-    ctx.emit(AppEvent::SyncStatusChanged("Đã đồng bộ xong".to_string()));
+    ctx.emit(AppEvent::SyncStatusChanged("Đã đồng bộ đầy đủ".to_string()));
+}
+
+async fn refresh_pins_and_unreads(ctx: &WorkerCtx, session: &SessionInfo) {
+    if let Ok(pinned) = fetch_pinned_conversations(&ctx.http, session).await {
+        if let Ok(mut st) = ctx.storage.lock() {
+            let _ = st.set_pinned_conversations(&pinned);
+        }
+    }
+    if let Ok(unreads) = fetch_unread_marks(&ctx.http, session).await {
+        if let Ok(mut st) = ctx.storage.lock() {
+            st.set_manual_unread_marks(&unreads);
+        }
+    }
+    let (groups, oneone) = ctx
+        .storage
+        .lock()
+        .ok()
+        .and_then(|st| st.load_conversations().ok())
+        .map(|convs| {
+            let mut g = Vec::new();
+            let mut o = Vec::new();
+            for c in convs.iter().take(100) {
+                if c.is_group {
+                    g.push(c.peer_id.clone());
+                } else if c.peer_id != session.send2me_id {
+                    o.push(c.peer_id.clone());
+                }
+            }
+            (g, o)
+        })
+        .unwrap_or_default();
+    if let Ok(entries) = fetch_last_seen(&ctx.http, session, &groups, &oneone).await {
+        if let Ok(st) = ctx.storage.lock() {
+            for (cid, pid, is_grp, last_mid) in entries {
+                st.ensure_conversation_stub(&cid, &pid, is_grp);
+                st.update_last_seen_msg_id(&cid, &last_mid);
+            }
+            st.reconcile_unread_counts();
+            if let Ok(convs) = st.load_conversations() {
+                ctx.emit(AppEvent::ConversationsLoaded(convs));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_load_older_history(
+    http: reqwest::Client,
+    session: SessionInfo,
+    storage: Arc<Mutex<Storage>>,
+    event_tx: mpsc::UnboundedSender<AppEvent>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+    ws_repull: Option<mpsc::UnboundedSender<WsControlCmd>>,
+    conv_id: String,
+    peer_id: String,
+    is_group: bool,
+    is_send2me: bool,
+    oldest_msg_id: String,
+) {
+    let before = storage
+        .lock()
+        .ok()
+        .map(|st| st.count_messages_for_conv(&conv_id))
+        .unwrap_or(0);
+
+    let db_oldest = storage
+        .lock()
+        .ok()
+        .and_then(|st| st.get_oldest_msg_id(&conv_id))
+        .unwrap_or(oldest_msg_id);
+    let cursor = if db_oldest.trim().is_empty() {
+        None
+    } else {
+        Some(db_oldest.as_str())
+    };
+
+    if is_group {
+        let mut collected = Vec::new();
+        let (c_res, p_res, l_res) = tokio::join!(
+            fetch_cloud_history(&http, &session, &conv_id, &peer_id, true, false, cursor),
+            fetch_group_mediastore_preview(&http, &session, &conv_id, &peer_id),
+            fetch_group_mediastore_list_all(&http, &session, &conv_id, &peer_id, 3)
+        );
+        if let Ok(v) = c_res {
+            collected.extend(v);
+        }
+        if let Ok(v) = p_res {
+            collected.extend(v);
+        }
+        if let Ok(v) = l_res {
+            collected.extend(v);
+        }
+        if let Ok(st) = storage.lock() {
+            for m in &collected {
+                let _ = st.insert_message(m);
+            }
+            st.backfill_missing_sender_names();
+            st.reconcile_conversation_timestamps();
+            st.reconcile_unread_counts();
+            if let Ok(merged) = st.load_messages(&conv_id, 1000) {
+                let _ = event_tx.send(AppEvent::MessagesLoaded {
+                    conv_id: conv_id.clone(),
+                    messages: merged,
+                });
+            }
+            if let Ok(convs) = st.load_conversations() {
+                let _ = event_tx.send(AppEvent::ConversationsLoaded(convs));
+            }
+        }
+        let after = storage
+            .lock()
+            .ok()
+            .map(|st| st.count_messages_for_conv(&conv_id))
+            .unwrap_or(before);
+        let added = after.saturating_sub(before);
+        let note = if added > 0 {
+            format!("Đã tải thêm {added} tin nhắn / file / ảnh cũ của nhóm")
+        } else {
+            "Đã đồng bộ hết lịch sử máy chủ Zalo lưu cho nhóm này (tin nhắn chữ cũ hơn nằm trên điện thoại)".to_string()
+        };
+        emit_log(&event_tx, &repaint, format!("[SYNC] LoadOlderHistory {conv_id}: +{added}"));
+        let _ = event_tx.send(AppEvent::HistoryLoadDone { conv_id, added, note });
+        (repaint)();
+    } else if is_send2me {
+        if let Ok(cloud) = fetch_cloud_history(&http, &session, &conv_id, &peer_id, false, true, cursor).await {
+            if let Ok(st) = storage.lock() {
+                for m in &cloud {
+                    let _ = st.insert_message(m);
+                }
+                st.reconcile_conversation_timestamps();
+                if let Ok(merged) = st.load_messages(&conv_id, 1000) {
+                    let _ = event_tx.send(AppEvent::MessagesLoaded {
+                        conv_id: conv_id.clone(),
+                        messages: merged,
+                    });
+                }
+            }
+        }
+        let after = storage
+            .lock()
+            .ok()
+            .map(|st| st.count_messages_for_conv(&conv_id))
+            .unwrap_or(before);
+        let added = after.saturating_sub(before);
+        let note = if added > 0 {
+            format!("Đã tải thêm {added} mục từ Cloud của tôi")
+        } else {
+            "Cloud của tôi đã đồng bộ hết dữ liệu máy chủ".to_string()
+        };
+        let _ = event_tx.send(AppEvent::HistoryLoadDone { conv_id, added, note });
+        (repaint)();
+    } else {
+        if let Ok((preloaded, _, clear_unreads)) = fetch_last_messages_preview(
+            &http,
+            &session,
+            &[],
+            &HashMap::new(),
+            true,
+            &event_tx,
+            &repaint,
+        )
+        .await
+        {
+            if let Ok(st) = storage.lock() {
+                for (cid, pid, is_grp, last_mid) in clear_unreads {
+                    st.ensure_conversation_stub(&cid, &pid, is_grp);
+                    st.update_last_seen_msg_id(&cid, &last_mid);
+                }
+                for mut m in preloaded {
+                    if !m.is_self && m.sender_name.is_empty() {
+                        if let Some(name) = st.get_user_name(&m.sender_id) {
+                            m.sender_name = name;
+                        }
+                    }
+                    let _ = st.insert_message(&m);
+                }
+                st.backfill_missing_sender_names();
+                st.reconcile_conversation_timestamps();
+                st.reconcile_unread_counts();
+                if let Ok(merged) = st.load_messages(&conv_id, 1000) {
+                    let _ = event_tx.send(AppEvent::MessagesLoaded {
+                        conv_id: conv_id.clone(),
+                        messages: merged,
+                    });
+                }
+                if let Ok(convs) = st.load_conversations() {
+                    let _ = event_tx.send(AppEvent::ConversationsLoaded(convs));
+                }
+            }
+        }
+        if let Some(tx) = ws_repull {
+            let _ = tx.send(WsControlCmd::Repull);
+        }
+        let after = storage
+            .lock()
+            .ok()
+            .map(|st| st.count_messages_for_conv(&conv_id))
+            .unwrap_or(before);
+        let added = after.saturating_sub(before);
+        let note = if added > 0 {
+            format!("Đã đồng bộ thêm {added} tin nhắn 1-1 từ hàng đợi máy chủ")
+        } else {
+            "Đã đồng bộ hết tin nhắn 1-1 trên máy chủ Zalo (lịch sử cũ hơn chỉ lưu trên điện thoại / CrossDB)".to_string()
+        };
+        let _ = event_tx.send(AppEvent::HistoryLoadDone { conv_id, added, note });
+        (repaint)();
+    }
 }
 
 async fn fetch_self_profile(
@@ -1751,48 +2134,323 @@ async fn fetch_unread_marks(
     Ok(parse_unread_marks_value(&dec_val))
 }
 
+#[cfg(test)]
 pub fn parse_clear_unreads_threads(dec_val: &Value) -> Vec<(String, String, bool)> {
-    let root = dec_val.get("data").unwrap_or(dec_val);
+    parse_clear_unreads_entries(dec_val)
+        .into_iter()
+        .map(|(cid, pid, is_grp, _)| (cid, pid, is_grp))
+        .collect()
+}
+
+pub fn parse_clear_unreads_entries(dec_val: &Value) -> Vec<(String, String, bool, String)> {
+    let mut best_by_conv: HashMap<String, (String, bool, String)> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut cur = dec_val.clone();
+
+    for _ in 0..5 {
+        if let Value::String(s) = &cur {
+            let trimmed = s.trim();
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    cur = parsed;
+                    continue;
+                }
+            }
+            break;
+        }
+        if let Value::Object(map) = &cur {
+            for key in ["clearUnreads", "clearUnreadInfo"] {
+                if let Some(Value::Array(arr)) = map.get(key) {
+                    for item in arr {
+                        let id_to = item.get("idTo").map(val_to_str).unwrap_or_default();
+                        if id_to.is_empty() || id_to == "0" {
+                            continue;
+                        }
+                        let explicit_group =
+                            item.get("isGroup").and_then(val_to_i64).unwrap_or(0) != 0;
+                        let is_group = explicit_group || id_to.starts_with('g');
+                        let peer_id = id_to.trim_start_matches('g').to_string();
+                        let conv_id = if is_group {
+                            format!("g{peer_id}")
+                        } else {
+                            peer_id.clone()
+                        };
+                        let last_msg_id = item
+                            .get("lastMsgId")
+                            .map(val_to_str)
+                            .unwrap_or_default();
+                        if let Some(entry) = best_by_conv.get_mut(&conv_id) {
+                            if compare_zalo_msg_id(&last_msg_id, &entry.2)
+                                == std::cmp::Ordering::Greater
+                            {
+                                entry.2 = last_msg_id;
+                            }
+                        } else {
+                            order.push(conv_id.clone());
+                            best_by_conv.insert(conv_id, (peer_id, is_group, last_msg_id));
+                        }
+                    }
+                }
+            }
+            if let Some(next) = map.get("data") {
+                if !next.is_null() {
+                    cur = next.clone();
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+
+    order
+        .into_iter()
+        .filter_map(|cid| {
+            best_by_conv
+                .remove(&cid)
+                .map(|(pid, is_grp, lmid)| (cid, pid, is_grp, lmid))
+        })
+        .collect()
+}
+
+fn extract_status_seen_updates(root: &Value, is_group_cmd: bool, self_uid: &str) -> Vec<(String, String)> {
+    let mut updates = Vec::new();
+    for (cid, _, _, lmid) in parse_clear_unreads_entries(root) {
+        if !lmid.is_empty() && lmid != "0" {
+            updates.push((cid, lmid));
+        }
+    }
+    let inner = unwrap_zalo_json_layers(root.clone());
+    let obj = &inner;
+    for key in ["seens", "groupSeens"] {
+        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+            let is_grp = is_group_cmd || key == "groupSeens";
+            for item in arr {
+                let seen_flag = item.get("seen").and_then(val_to_i64).unwrap_or(1) != 0;
+                if !seen_flag {
+                    continue;
+                }
+                if let Some(suids) = item.get("seenUids").and_then(|v| v.as_array()) {
+                    let includes_self = suids.iter().any(|u| val_to_str(u) == self_uid);
+                    if !suids.is_empty() && !includes_self {
+                        continue;
+                    }
+                }
+                let raw_tid = item
+                    .get("groupId")
+                    .or_else(|| item.get("threadId"))
+                    .or_else(|| item.get("idTo"))
+                    .map(val_to_str)
+                    .unwrap_or_default();
+                let from_uid = item.get("fromUid").map(val_to_str).unwrap_or_default();
+                if !from_uid.is_empty() && from_uid != "0" && from_uid != self_uid && key == "seens" {
+                    // Other party saw our message, not us clearing theirs.
+                    continue;
+                }
+                let mid = item
+                    .get("lastMsgId")
+                    .or_else(|| item.get("msgId"))
+                    .map(val_to_str)
+                    .unwrap_or_default();
+                if !raw_tid.is_empty() && raw_tid != "0" && !mid.is_empty() && mid != "0" {
+                    let cid = if is_grp && !raw_tid.starts_with('g') {
+                        format!("g{raw_tid}")
+                    } else {
+                        raw_tid
+                    };
+                    updates.push((cid, mid));
+                }
+            }
+        }
+    }
+    if let Some(id_to) = obj.get("idTo").or_else(|| obj.get("threadId")).map(val_to_str) {
+        let mid = obj.get("lastMsgId").map(val_to_str).unwrap_or_default();
+        if !id_to.is_empty() && id_to != "0" && !mid.is_empty() && mid != "0" {
+            let cid = if is_group_cmd && !id_to.starts_with('g') {
+                format!("g{id_to}")
+            } else {
+                id_to
+            };
+            updates.push((cid, mid));
+        }
+    }
+    updates
+}
+
+fn unwrap_zalo_json_layers(mut val: Value) -> Value {
+    for _ in 0..5 {
+        match val {
+            Value::String(ref s) => {
+                let t = s.trim();
+                if t.starts_with('{') || t.starts_with('[') {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(t) {
+                        val = parsed;
+                        continue;
+                    }
+                }
+                break;
+            }
+            Value::Object(ref map) => {
+                if let Some(inner) = map.get("data") {
+                    if !inner.is_null() {
+                        val = inner.clone();
+                        continue;
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    val
+}
+
+async fn fetch_last_seen(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    group_peer_ids: &[String],
+    oneone_peer_ids: &[String],
+) -> Result<Vec<(String, String, bool, String)>, String> {
+    if group_peer_ids.is_empty() && oneone_peer_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let domain = session.domain_for("chat", DEFAULT_CHAT_DOMAIN);
+    let inner_param = json!({
+        "group": group_peer_ids,
+        "oneone": oneone_peer_ids
+    })
+    .to_string();
+    let payload = json!({ "param": inner_param });
+    let enc = session_encode_aes(&session.zpw_enk, &payload.to_string())?;
+    let url = format!("{domain}/api/preloadconvers/get-last-seen");
+
+    let resp = http
+        .get(&url)
+        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+        .query(&[
+            ("zpw_ver", API_VERSION.to_string()),
+            ("zpw_type", API_TYPE.to_string()),
+            ("params", enc),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("get-last-seen HTTP err: {e}"))?;
+
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("get-last-seen read err: {e}"))?;
+    let root: Value =
+        serde_json::from_str(&body).map_err(|e| format!("get-last-seen JSON err: {e}"))?;
+    let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
+    if ec != 0 {
+        return Err(format!("get-last-seen error_code={ec}"));
+    }
+
+    let dec_val = match root.get("data") {
+        Some(Value::String(s)) => {
+            let dec = session_decode_aes(&session.zpw_enk, s)?;
+            serde_json::from_str::<Value>(&dec)
+                .map_err(|e| format!("get-last-seen decrypt JSON err: {e}"))?
+        }
+        Some(other) => other.clone(),
+        None => return Ok(Vec::new()),
+    };
+
+    Ok(parse_clear_unreads_entries(&dec_val))
+}
+
+async fn fetch_archived_chats(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+) -> Result<Vec<(String, String, bool)>, String> {
+    let domain = session.domain_for("label", DEFAULT_LABEL_DOMAIN);
+    let payload = json!({ "version": 0, "imei": session.imei });
+    let enc = session_encode_aes(&session.zpw_enk, &payload.to_string())?;
+    let url = format!("{domain}/api/archivedchat/list");
+
+    let resp = http
+        .get(&url)
+        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+        .query(&[
+            ("zpw_ver", API_VERSION.to_string()),
+            ("zpw_type", API_TYPE.to_string()),
+            ("params", enc),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("archivedchat HTTP err: {e}"))?;
+
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("archivedchat read err: {e}"))?;
+    let root: Value =
+        serde_json::from_str(&body).map_err(|e| format!("archivedchat JSON err: {e}"))?;
+    if root.get("error_code").and_then(val_to_i64).unwrap_or(-1) != 0 {
+        return Ok(Vec::new());
+    }
+
+    let dec_val = match root.get("data") {
+        Some(Value::String(s)) => {
+            let dec = session_decode_aes(&session.zpw_enk, s)?;
+            serde_json::from_str::<Value>(&dec).unwrap_or(Value::Null)
+        }
+        Some(other) => other.clone(),
+        None => return Ok(Vec::new()),
+    };
+    let obj = unwrap_zalo_json_layers(dec_val);
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(arr) = root.get("clearUnreads").and_then(|v| v.as_array()) {
+    if let Some(arr) = obj.get("items").and_then(|v| v.as_array()) {
         for item in arr {
-            let id_to = item.get("idTo").map(val_to_str).unwrap_or_default();
-            if id_to.is_empty() || id_to == "0" {
+            let id = item
+                .get("id")
+                .or_else(|| item.get("convId"))
+                .map(val_to_str)
+                .unwrap_or_default();
+            if id.is_empty() || id == "0" {
                 continue;
             }
-            let explicit_group = item.get("isGroup").and_then(val_to_i64).unwrap_or(0) != 0;
-            let is_group = explicit_group || id_to.starts_with('g');
-            let peer_id = id_to.trim_start_matches('g').to_string();
+            let is_group = id.starts_with('g')
+                || item.get("isGroup").and_then(val_to_i64).unwrap_or(0) != 0;
+            let peer_id = id.trim_start_matches('g').to_string();
             let conv_id = if is_group {
                 format!("g{peer_id}")
             } else {
                 peer_id.clone()
             };
-            if seen.insert(conv_id.clone()) {
-                out.push((conv_id, peer_id, is_group));
-            }
+            out.push((conv_id, peer_id, is_group));
         }
     }
-    out
+    Ok(out)
 }
 
 async fn fetch_last_messages_preview(
     http: &reqwest::Client,
     session: &SessionInfo,
     convs: &[Conversation],
+    local_latest: &HashMap<String, String>,
+    use_empty_map: bool,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     repaint: &Arc<dyn Fn() + Send + Sync>,
-) -> Result<(Vec<ChatMessage>, Vec<(String, String, i64)>, Vec<(String, String, bool)>), String> {
+) -> Result<(Vec<ChatMessage>, Vec<(String, String, i64)>, Vec<(String, String, bool, String)>), String> {
     let domain = session.domain_for("conversation", DEFAULT_CONVERSATION_DOMAIN);
     let mut thread_map = serde_json::Map::new();
-    for c in convs.iter().take(100) {
-        let key = if c.is_group {
-            format!("{}_1", c.peer_id)
-        } else {
-            format!("{}_0", c.peer_id)
-        };
-        thread_map.insert(key, json!("0"));
+    if !use_empty_map {
+        for c in convs {
+            if thread_map.len() >= 100 {
+                break;
+            }
+            if let Some(mid) = local_latest.get(&c.id) {
+                if !mid.is_empty() && mid != "0" {
+                    let key = if c.is_group {
+                        format!("{}_1", c.peer_id)
+                    } else {
+                        format!("{}_0", c.peer_id)
+                    };
+                    thread_map.insert(key, json!(mid));
+                }
+            }
+        }
     }
     let payload = json!({
         "threadIdLocalMsgId": Value::Object(thread_map).to_string(),
@@ -1832,9 +2490,9 @@ async fn fetch_last_messages_preview(
         None => return Ok((Vec::new(), Vec::new(), Vec::new())),
     };
 
-    let clear_unreads = parse_clear_unreads_threads(&dec_val);
+    let clear_unreads = parse_clear_unreads_entries(&dec_val);
     let (msgs, sticker_refs) = extract_messages_from_envelope_with_meta(&dec_val, &session.uid, false);
-    if msgs.is_empty() {
+    if msgs.is_empty() && clear_unreads.is_empty() {
         let data_obj = dec_val.get("data").unwrap_or(&dec_val);
         let keys: Vec<String> = data_obj
             .as_object()
@@ -1849,19 +2507,22 @@ async fn fetch_last_messages_preview(
     Ok((msgs, sticker_refs, clear_unreads))
 }
 
-async fn fetch_cloud_recent(
+async fn fetch_cloud_history(
     http: &reqwest::Client,
     session: &SessionInfo,
     conv_id: &str,
     peer_id: &str,
     is_group: bool,
     is_oa: bool,
+    oldest_msg_id: Option<&str>,
 ) -> Result<Vec<ChatMessage>, String> {
     let domain = session.domain_for("group_cloud_message", DEFAULT_GROUP_CLOUD_DOMAIN);
     let clean_id = peer_id.trim_start_matches('g');
+    let is_old = oldest_msg_id.is_some();
+    let global_mid = oldest_msg_id.unwrap_or("0");
     let mut payload = json!({
         "groupId": clean_id,
-        "globalMsgId": "0",
+        "globalMsgId": global_mid,
         "count": 50,
         "msgIds": [],
         "imei": session.imei,
@@ -1871,7 +2532,8 @@ async fn fetch_cloud_recent(
         payload["isOA"] = json!(1);
     }
     let enc = session_encode_aes(&session.zpw_enk, &payload.to_string())?;
-    let url = format!("{domain}/api/cm/getrecentv2");
+    let ep = if is_old { "/api/cm/getoldv2" } else { "/api/cm/getrecentv2" };
+    let url = format!("{domain}{ep}");
 
     let resp = http
         .get(&url)
@@ -1883,24 +2545,24 @@ async fn fetch_cloud_recent(
         ])
         .send()
         .await
-        .map_err(|e| format!("getrecentv2 HTTP err: {e}"))?;
+        .map_err(|e| format!("{ep} HTTP err: {e}"))?;
 
-    let body = resp.text().await.map_err(|e| format!("getrecentv2 read err: {e}"))?;
+    let body = resp.text().await.map_err(|e| format!("{ep} read err: {e}"))?;
     let root: Value =
-        serde_json::from_str(&body).map_err(|e| format!("getrecentv2 JSON err: {e}"))?;
+        serde_json::from_str(&body).map_err(|e| format!("{ep} JSON err: {e}"))?;
     let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
     if ec == 604 {
         return Ok(Vec::new());
     }
     if ec != 0 {
-        return Err(format!("getrecentv2 error_code={ec}"));
+        return Err(format!("{ep} error_code={ec}"));
     }
 
     let dec_val = match root.get("data") {
         Some(Value::String(s)) => {
             let dec = session_decode_aes(&session.zpw_enk, s)?;
             serde_json::from_str::<Value>(&dec)
-                .map_err(|e| format!("getrecentv2 decrypt JSON err: {e}"))?
+                .map_err(|e| format!("{ep} decrypt JSON err: {e}"))?
         }
         Some(other) => other.clone(),
         None => return Ok(Vec::new()),
@@ -1912,6 +2574,279 @@ async fn fetch_cloud_recent(
     }
     msgs.sort_by(|a, b| a.timestamp_ms.cmp(&b.timestamp_ms).then_with(|| a.msg_id.cmp(&b.msg_id)));
     Ok(msgs)
+}
+
+pub fn parse_mediastore_page(
+    val: &Value,
+    conv_id: &str,
+    self_uid: &str,
+) -> (Vec<ChatMessage>, Option<String>, bool) {
+    let unwrapped = unwrap_zalo_json_layers(val.clone());
+    let mut last_id = unwrapped
+        .get("last_id")
+        .or_else(|| unwrapped.get("lastId"))
+        .map(val_to_str)
+        .filter(|s| !s.is_empty() && s != "0");
+    let has_more = unwrapped
+        .get("has_more")
+        .or_else(|| unwrapped.get("hasMore"))
+        .map(|v| match v {
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+            _ => false,
+        })
+        .unwrap_or(false);
+
+    let arr_opt = unwrapped
+        .get("items")
+        .and_then(|v| v.as_array())
+        .or_else(|| unwrapped.as_array());
+    let Some(arr) = arr_opt else {
+        return (Vec::new(), last_id, false);
+    };
+
+    let mut msgs = Vec::with_capacity(arr.len());
+    for item in arr {
+        if last_id.is_none() || arr.last().is_some_and(|last| std::ptr::eq(item, last)) {
+            if let Some(id_s) = item.get("id").map(val_to_str).filter(|s| !s.is_empty()) {
+                if arr.last().is_some_and(|last| std::ptr::eq(item, last)) {
+                    last_id.get_or_insert(id_s);
+                }
+            }
+        }
+        let msg_id = item
+            .get("global_msg_id")
+            .or_else(|| item.get("globalMsgId"))
+            .or_else(|| item.get("client_msg_id"))
+            .or_else(|| item.get("id"))
+            .map(val_to_str)
+            .filter(|s| !s.is_empty() && s != "0")
+            .unwrap_or_default();
+        if msg_id.is_empty() {
+            continue;
+        }
+        let cli_msg_id = item
+            .get("client_msg_id")
+            .or_else(|| item.get("clientMsgId"))
+            .map(val_to_str)
+            .unwrap_or_default();
+        let owner_id = item
+            .get("owner_id")
+            .or_else(|| item.get("ownerId"))
+            .map(val_to_str)
+            .unwrap_or_default();
+        let sender_name = item
+            .get("owner_name")
+            .or_else(|| item.get("ownerName"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let is_self = !self_uid.is_empty() && owner_id == self_uid;
+        let raw_ts = item
+            .get("created_time")
+            .or_else(|| item.get("createdTime"))
+            .and_then(val_to_i64)
+            .unwrap_or(0);
+        if raw_ts <= 0 {
+            continue;
+        }
+        let timestamp_ms = normalize_ts_ms(raw_ts);
+
+        let item_type = item
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let sub_type = item.get("subType").and_then(val_to_i64).unwrap_or(0);
+        let src_url = first_valid_url(item, &["hd_url", "src_url", "url", "href"]);
+        let thumb_raw = first_valid_url(item, &["thumb_url", "thumb", "normal_url"]);
+        let thumb_url = if !thumb_raw.is_empty() {
+            thumb_raw
+        } else if item_type == "photo" || item_type == "image" || (item_type == "media" && sub_type != 2) {
+            src_url.clone()
+        } else {
+            String::new()
+        };
+        let file_url = if !src_url.is_empty() {
+            src_url
+        } else {
+            thumb_url.clone()
+        };
+
+        let (msg_type, content) = match item_type.as_str() {
+            "file" => {
+                let fname = item
+                    .get("file_name")
+                    .or_else(|| item.get("fileName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Tệp đính kèm");
+                let fsize = item
+                    .get("file_size")
+                    .or_else(|| item.get("fileSize"))
+                    .and_then(val_to_i64)
+                    .filter(|&v| v > 0)
+                    .map(|v| format_file_size(v as u64))
+                    .unwrap_or_default();
+                let txt = if fsize.is_empty() {
+                    format!("[File] {fname}")
+                } else {
+                    format!("[File] {fname} ({fsize})")
+                };
+                ("share.file".to_string(), txt)
+            }
+            "link" => {
+                let title = item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| file_url.as_str());
+                ("chat.recommended".to_string(), format!("[Liên kết] {title}"))
+            }
+            "video" => ("chat.video.msg".to_string(), "[Video]".to_string()),
+            "photo" | "image" => ("chat.photo".to_string(), "[Hình ảnh]".to_string()),
+            "media" if sub_type == 2 => ("chat.video.msg".to_string(), "[Video]".to_string()),
+            _ if !thumb_url.is_empty() => ("chat.photo".to_string(), "[Hình ảnh]".to_string()),
+            _ => continue,
+        };
+
+        msgs.push(ChatMessage {
+            msg_id,
+            cli_msg_id,
+            conv_id: conv_id.to_string(),
+            sender_id: owner_id,
+            sender_name,
+            content,
+            thumb_url,
+            file_url,
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms,
+            is_self,
+            msg_type,
+        });
+    }
+
+    (msgs, last_id, has_more)
+}
+
+async fn fetch_group_mediastore_preview(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    conv_id: &str,
+    peer_id: &str,
+) -> Result<Vec<ChatMessage>, String> {
+    let domain = session.domain_for("media_store", DEFAULT_MEDIA_STORE_DOMAIN);
+    let clean_id = peer_id.trim_start_matches('g');
+    let payload = json!({
+        "limit": 50,
+        "group_id": clean_id,
+        "imei": session.imei
+    });
+    let enc = session_encode_aes(&session.zpw_enk, &payload.to_string())?;
+    let url = format!("{domain}/api/mediastore/preview");
+
+    let resp = http
+        .get(&url)
+        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+        .query(&[
+            ("zpw_ver", API_VERSION.to_string()),
+            ("zpw_type", API_TYPE.to_string()),
+            ("params", enc),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("mediastore preview HTTP err: {e}"))?;
+
+    let body = resp.text().await.map_err(|e| format!("mediastore preview read err: {e}"))?;
+    let root: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("mediastore preview JSON err: {e}"))?;
+    if root.get("error_code").and_then(val_to_i64).unwrap_or(-1) != 0 {
+        return Ok(Vec::new());
+    }
+    let dec_val = match root.get("data") {
+        Some(Value::String(s)) => {
+            let dec = session_decode_aes(&session.zpw_enk, s)?;
+            serde_json::from_str::<Value>(&dec).unwrap_or(Value::Null)
+        }
+        Some(other) => other.clone(),
+        None => return Ok(Vec::new()),
+    };
+    let (msgs, _, _) = parse_mediastore_page(&dec_val, conv_id, &session.uid);
+    Ok(msgs)
+}
+
+async fn fetch_group_mediastore_list_all(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    conv_id: &str,
+    peer_id: &str,
+    max_pages: usize,
+) -> Result<Vec<ChatMessage>, String> {
+    let domain = session.domain_for("media_store", DEFAULT_MEDIA_STORE_DOMAIN);
+    let clean_id = peer_id.trim_start_matches('g');
+    let url = format!("{domain}/api/mediastore/list");
+    let mut all = Vec::new();
+
+    for media_type in ["media", "file", "link"] {
+        let mut cursor_id: Option<String> = None;
+        for _ in 0..max_pages {
+            let mut payload = json!({
+                "media_type": media_type,
+                "group_id": clean_id,
+                "imei": session.imei,
+                "limit": 50
+            });
+            if let Some(lid) = &cursor_id {
+                payload["last_id"] = json!(lid);
+            }
+            let Ok(enc) = session_encode_aes(&session.zpw_enk, &payload.to_string()) else {
+                break;
+            };
+            let Ok(resp) = http
+                .get(&url)
+                .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+                .query(&[
+                    ("zpw_ver", API_VERSION.to_string()),
+                    ("zpw_type", API_TYPE.to_string()),
+                    ("params", enc),
+                ])
+                .send()
+                .await
+            else {
+                break;
+            };
+            let body = resp.text().await.unwrap_or_default();
+            let Ok(root) = serde_json::from_str::<Value>(&body) else { break };
+            if root.get("error_code").and_then(val_to_i64).unwrap_or(-1) != 0 {
+                break;
+            }
+            let dec_val = match root.get("data") {
+                Some(Value::String(s)) => match session_decode_aes(&session.zpw_enk, s) {
+                    Ok(dec) => serde_json::from_str::<Value>(&dec).unwrap_or(Value::Null),
+                    Err(_) => Value::Null,
+                },
+                Some(other) => other.clone(),
+                None => Value::Null,
+            };
+            if let Some(inner_ec) = dec_val.get("error_code").and_then(val_to_i64) {
+                if inner_ec != 0 {
+                    break;
+                }
+            }
+            let (msgs, next_last, has_more) = parse_mediastore_page(&dec_val, conv_id, &session.uid);
+            let page_empty = msgs.is_empty();
+            all.extend(msgs);
+            if !has_more || page_empty {
+                break;
+            }
+            if next_last.is_none() || next_last == cursor_id {
+                break;
+            }
+            cursor_id = next_last;
+        }
+    }
+    Ok(all)
 }
 
 async fn resolve_unknown_profiles(ctx: &WorkerCtx, session: &SessionInfo, uids: Vec<String>) {
@@ -1963,6 +2898,7 @@ async fn resolve_unknown_profiles(ctx: &WorkerCtx, session: &SessionInfo, uids: 
             None => Value::Null,
         };
         let payload_obj = dec_val.get("data").unwrap_or(&dec_val);
+        let mut profs = Vec::new();
         for map_key in ["changed_profiles", "unchanged_profiles"] {
             if let Some(obj) = payload_obj.get(map_key).and_then(|v| v.as_object()) {
                 for (uid, pval) in obj {
@@ -1975,11 +2911,12 @@ async fn resolve_unknown_profiles(ctx: &WorkerCtx, session: &SessionInfo, uids: 
                     let avatar = pval
                         .get("avatar")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                        .and_then(normalize_media_url)
+                        .unwrap_or_default();
                     if name.is_empty() && avatar.is_empty() {
                         continue;
                     }
+                    profs.push((uid.clone(), name.clone(), avatar.clone()));
                     if let Ok(st) = ctx.storage.lock() {
                         let _ = st.update_conversation_profile(uid, uid, false, &name, &avatar);
                         if let Some(updated) = st.get_conversation(uid) {
@@ -1992,81 +2929,134 @@ async fn resolve_unknown_profiles(ctx: &WorkerCtx, session: &SessionInfo, uids: 
                 }
             }
         }
+        if !profs.is_empty() {
+            if let Ok(mut st) = ctx.storage.lock() {
+                let _ = st.upsert_user_profiles(&profs);
+                st.backfill_missing_sender_names();
+            }
+        }
     }
 }
 
-async fn resolve_unknown_groups(ctx: &WorkerCtx, session: &SessionInfo, gids: Vec<String>) {
+async fn fetch_group_detail_and_members(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    raw_gid: &str,
+) -> Result<(String, String, Vec<(String, String, String)>), String> {
     let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
     let url = format!("{domain}/api/group/getgi/v2");
+    let gid = raw_gid.trim_start_matches('g');
+    if gid.is_empty() {
+        return Err("Empty group id".to_string());
+    }
+    let payload = json!({
+        "grid": gid,
+        "avatar_size": 120,
+        "member_avatar_size": 120,
+        "mpage": 1,
+        "mcount": 100,
+        "imei": session.imei
+    });
+    let enc = session_encode_aes(&session.zpw_enk, &payload.to_string())?;
+    let resp = http
+        .get(&url)
+        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+        .query(&[
+            ("zpw_ver", API_VERSION.to_string()),
+            ("zpw_type", API_TYPE.to_string()),
+            ("params", enc),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("getgi/v2 HTTP err: {e}"))?;
+    let body = resp.text().await.unwrap_or_default();
+    let root: Value = serde_json::from_str(&body).map_err(|e| format!("getgi/v2 JSON err: {e}"))?;
+    let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
+    if ec != 0 {
+        return Err(format!("getgi/v2 error_code={ec}"));
+    }
+    let dec_val = match root.get("data") {
+        Some(Value::String(s)) => {
+            let dec = session_decode_aes(&session.zpw_enk, s)?;
+            serde_json::from_str::<Value>(&dec).unwrap_or(Value::Null)
+        }
+        Some(other) => other.clone(),
+        None => Value::Null,
+    };
+    let g = dec_val.get("data").unwrap_or(&dec_val);
+    let name = g
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let avatar = g
+        .get("avt")
+        .or_else(|| g.get("fullAvt"))
+        .and_then(|v| v.as_str())
+        .and_then(normalize_media_url)
+        .unwrap_or_default();
 
+    let mut members = Vec::new();
+    if let Some(arr) = g.get("currentMems").and_then(|v| v.as_array()) {
+        for m in arr {
+            let mid = m.get("id").map(val_to_str).unwrap_or_default();
+            if mid.is_empty() {
+                continue;
+            }
+            let mname = m
+                .get("dName")
+                .or_else(|| m.get("zaloName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mavatar = m
+                .get("avatar")
+                .or_else(|| m.get("avatar_25"))
+                .and_then(|v| v.as_str())
+                .and_then(normalize_media_url)
+                .unwrap_or_default();
+            if !mname.is_empty() || !mavatar.is_empty() {
+                members.push((mid, mname, mavatar));
+            }
+        }
+    }
+    Ok((name, avatar, members))
+}
+
+async fn resolve_unknown_groups(ctx: &WorkerCtx, session: &SessionInfo, gids: Vec<String>) {
     for raw_gid in gids.into_iter().take(25) {
         let gid = raw_gid.trim_start_matches('g').to_string();
         if gid.is_empty() {
             continue;
         }
-        let payload = json!({
-            "grid": gid,
-            "avatar_size": 120,
-            "member_avatar_size": 120,
-            "mpage": 1,
-            "mcount": 100,
-            "imei": session.imei
-        });
-        let Ok(enc) = session_encode_aes(&session.zpw_enk, &payload.to_string()) else {
+        let Ok((name, avatar, members)) = fetch_group_detail_and_members(&ctx.http, session, &gid).await else {
             continue;
         };
-        let Ok(resp) = ctx
-            .http
-            .get(&url)
-            .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
-            .query(&[
-                ("zpw_ver", API_VERSION.to_string()),
-                ("zpw_type", API_TYPE.to_string()),
-                ("params", enc),
-            ])
-            .send()
-            .await
-        else {
-            continue;
-        };
-        let body = resp.text().await.unwrap_or_default();
-        let Ok(root) = serde_json::from_str::<Value>(&body) else { continue };
-        if root.get("error_code").and_then(val_to_i64).unwrap_or(-1) != 0 {
-            continue;
-        }
-        let dec_val = match root.get("data") {
-            Some(Value::String(s)) => match session_decode_aes(&session.zpw_enk, s) {
-                Ok(dec) => serde_json::from_str::<Value>(&dec).unwrap_or(Value::Null),
-                Err(_) => Value::Null,
-            },
-            Some(other) => other.clone(),
-            None => Value::Null,
-        };
-        let g = dec_val.get("data").unwrap_or(&dec_val);
-        let name = g
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let avatar = g
-            .get("avt")
-            .or_else(|| g.get("fullAvt"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if name.is_empty() && avatar.is_empty() {
-            continue;
-        }
         let conv_id = format!("g{gid}");
-        ctx.log(format!("[SYNC] Resolved group {conv_id} -> '{name}'"));
-        if let Ok(st) = ctx.storage.lock() {
-            let _ = st.update_conversation_profile(&conv_id, &gid, true, &name, &avatar);
-            if let Some(updated) = st.get_conversation(&conv_id) {
-                ctx.emit(AppEvent::ConversationUpdated(updated));
+        if !name.is_empty() || !avatar.is_empty() {
+            ctx.log(format!("[SYNC] Resolved group {conv_id} -> '{name}' ({} mems)", members.len()));
+            if let Ok(st) = ctx.storage.lock() {
+                let _ = st.update_conversation_profile(&conv_id, &gid, true, &name, &avatar);
+                if let Some(updated) = st.get_conversation(&conv_id) {
+                    ctx.emit(AppEvent::ConversationUpdated(updated));
+                }
+            }
+            if !avatar.is_empty() {
+                spawn_image_fetch(ctx, avatar, true);
             }
         }
-        if !avatar.is_empty() {
-            spawn_image_fetch(ctx, avatar, true);
+        if !members.is_empty() {
+            if let Ok(mut st) = ctx.storage.lock() {
+                let _ = st.upsert_user_profiles(&members);
+                if st.backfill_missing_sender_names() > 0 {
+                    if let Ok(msgs) = st.load_messages(&conv_id, 500) {
+                        ctx.emit(AppEvent::MessagesLoaded {
+                            conv_id,
+                            messages: msgs,
+                        });
+                    }
+                }
+            }
         }
     }
 }
@@ -3363,28 +4353,86 @@ fn reaction_icon_to_emoji(r_icon: &str, r_type: i32) -> &'static str {
     }
 }
 
-fn build_queue_pull_frames(storage: &Arc<Mutex<Storage>>, queues: &[(u16, u8)]) -> Vec<Vec<u8>> {
+fn build_queue_pull_frames(
+    storage: &Arc<Mutex<Storage>>,
+    queues: &[(u16, u8)],
+    bk_cmds: &HashMap<String, String>,
+) -> Vec<Vec<u8>> {
     let mut frames = Vec::with_capacity(queues.len());
     for &(qc, qs) in queues {
-        let saved_last = storage
-            .lock()
-            .ok()
-            .and_then(|st| st.get_queue_last_id(&format!("{qc}_{qs}")));
-        let last_val = saved_last
-            .as_deref()
-            .and_then(|s| s.parse::<i64>().ok())
-            .map(|n| json!(n))
-            .unwrap_or_else(|| json!(1));
+        if NONE_IDS_QUEUES.contains(&qc) {
+            let req_body = json!({
+                "first": true,
+                "reqId": gen_req_id(),
+                "lastId": 1,
+                "preIds": []
+            })
+            .to_string();
+            frames.push(ws_build_frame(1, qc, qs, Some(&req_body)));
+            continue;
+        }
+
+        let qkey = format!("{qc}_{qs}");
+        let (last_id, pre_ids) = if let Ok(st) = storage.lock() {
+            let primary_last = st.get_queue_last_id(&qkey);
+            let use_backup = primary_last
+                .as_deref()
+                .map(|s| s == "1" || s == "0")
+                .unwrap_or(true);
+            let effective_key = if use_backup {
+                bk_cmds
+                    .get(&qkey)
+                    .filter(|bk| {
+                        st.get_queue_last_id(bk)
+                            .as_deref()
+                            .is_some_and(|v| v != "1" && v != "0")
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| qkey.clone())
+            } else {
+                qkey.clone()
+            };
+            let lid = st
+                .get_queue_last_id(&effective_key)
+                .unwrap_or_else(|| "1".to_string());
+            let pids = st.get_queue_pre_ids(&effective_key);
+            (lid, pids)
+        } else {
+            ("1".to_string(), Vec::new())
+        };
+
         let req_body = json!({
             "first": true,
             "reqId": gen_req_id(),
-            "lastId": last_val,
-            "preIds": []
+            "lastId": last_id,
+            "preIds": pre_ids
         })
         .to_string();
         frames.push(ws_build_frame(1, qc, qs, Some(&req_body)));
     }
     frames
+}
+
+fn build_queue_continuation_frame(
+    storage: &Arc<Mutex<Storage>>,
+    cmd: u16,
+    sub_cmd: u8,
+    last_id: &str,
+) -> Vec<u8> {
+    let qkey = format!("{cmd}_{sub_cmd}");
+    let pre_ids = storage
+        .lock()
+        .ok()
+        .map(|st| st.get_queue_pre_ids(&qkey))
+        .unwrap_or_default();
+    let req_body = json!({
+        "first": false,
+        "reqId": gen_req_id(),
+        "lastId": last_id,
+        "preIds": pre_ids
+    })
+    .to_string();
+    ws_build_frame(1, cmd, sub_cmd, Some(&req_body))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3395,7 +4443,7 @@ async fn run_ws_loop(
     repaint: Arc<dyn Fn() + Send + Sync>,
     internal_tx: mpsc::UnboundedSender<InternalMsg>,
     mut cancel_rx: oneshot::Receiver<()>,
-    mut repull_rx: mpsc::UnboundedReceiver<()>,
+    mut repull_rx: mpsc::UnboundedReceiver<WsControlCmd>,
 ) {
     let emit = |ev: AppEvent| {
         let _ = event_tx.send(ev);
@@ -3454,6 +4502,7 @@ async fn run_ws_loop(
                 let mut offline_chat_cmds: HashSet<u16> = HashSet::new();
                 let mut offline_ctrl_cmds: HashSet<u16> = HashSet::new();
                 let mut cached_queues: Vec<(u16, u8)> = Vec::new();
+                let mut bk_cmds: HashMap<String, String> = HashMap::new();
                 let mut offline_pages_fetched: HashMap<(u16, u8), usize> = HashMap::new();
                 let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
                 ping_interval.tick().await;
@@ -3464,14 +4513,26 @@ async fn run_ws_loop(
                             let _ = ws_stream.close(None).await;
                             return;
                         }
-                        Some(()) = repull_rx.recv() => {
+                        Some(wcmd) = repull_rx.recv() => {
                             if authenticated && !cached_queues.is_empty() {
                                 offline_pages_fetched.clear();
-                                let frames = build_queue_pull_frames(&storage, &cached_queues);
+                                if matches!(wcmd, WsControlCmd::FullResync) {
+                                    if let Ok(st) = storage.lock() {
+                                        let _ = st.reset_all_queue_cursors();
+                                    }
+                                }
+                                let frames = build_queue_pull_frames(&storage, &cached_queues, &bk_cmds);
                                 for f in frames {
                                     let _ = ws_stream.send(Message::Binary(f.into())).await;
                                 }
-                                emit_log(&event_tx, &repaint, "[WS] Re-pulling offline/ctrl queues...");
+                                emit_log(
+                                    &event_tx,
+                                    &repaint,
+                                    match wcmd {
+                                        WsControlCmd::FullResync => "[WS] Full resync: re-pulling all queues from lastId=1...",
+                                        WsControlCmd::Repull => "[WS] Re-pulling offline/ctrl queues...",
+                                    },
+                                );
                             }
                         }
                         _ = ping_interval.tick() => {
@@ -3563,6 +4624,14 @@ async fn run_ws_loop(
                                         emit_log(&event_tx, &repaint, "[WS] AUTHEN OK — Realtime active!");
 
                                         let auth_root = data_field.get("data").unwrap_or(&data_field);
+                                        bk_cmds.clear();
+                                        if let Some(bk_obj) = auth_root.get("bk_cmds").and_then(|v| v.as_object()) {
+                                            for (k, v) in bk_obj {
+                                                if let Some(vs) = v.as_str() {
+                                                    bk_cmds.insert(k.clone(), vs.to_string());
+                                                }
+                                            }
+                                        }
                                         let mut qlist = Vec::new();
                                         let mut cqlist = Vec::new();
                                         if let Some(arr) = auth_root.get("qCmds").and_then(|v| v.as_array()) {
@@ -3591,7 +4660,7 @@ async fn run_ws_loop(
                                             format!("[WS] Pulling {} chat queues {:?} + {} ctrl queues {:?}", qlist.len(), qlist, cqlist.len(), cqlist),
                                         );
                                         cached_queues = qlist.into_iter().chain(cqlist.into_iter()).collect();
-                                        let frames = build_queue_pull_frames(&storage, &cached_queues);
+                                        let frames = build_queue_pull_frames(&storage, &cached_queues, &bk_cmds);
                                         for f in frames {
                                             let _ = ws_stream.send(Message::Binary(f.into())).await;
                                         }
@@ -3605,17 +4674,44 @@ async fn run_ws_loop(
                                         let inner = decode_inner_envelope(&session, &data_field);
                                         let root = inner.get("data").unwrap_or(&inner);
                                         let mut clear_ids = Vec::new();
+                                        let mut seen_updates = Vec::new();
                                         if let Some(id_to) = root.get("idTo").map(val_to_str).filter(|s| !s.is_empty() && s != "0") {
-                                            clear_ids.push(if is_grp && !id_to.starts_with('g') { format!("g{id_to}") } else { id_to });
+                                            let cid = if is_grp && !id_to.starts_with('g') { format!("g{id_to}") } else { id_to };
+                                            let lmid = root.get("lastMsgId").map(val_to_str).unwrap_or_default();
+                                            seen_updates.push((cid.clone(), lmid));
+                                            clear_ids.push(cid);
                                         }
-                                        for (cid, _, _) in parse_clear_unreads_threads(&inner) {
+                                        for (cid, _, _, lmid) in parse_clear_unreads_entries(&inner) {
+                                            seen_updates.push((cid.clone(), lmid));
                                             clear_ids.push(cid);
                                         }
                                         if !clear_ids.is_empty() {
                                             if let Ok(st) = storage.lock() {
+                                                for (cid, lmid) in seen_updates {
+                                                    st.update_last_seen_msg_id(&cid, &lmid);
+                                                }
                                                 for cid in clear_ids {
                                                     let _ = st.clear_unread(&cid);
                                                 }
+                                                st.reconcile_unread_counts();
+                                                if let Ok(convs) = st.load_conversations() {
+                                                    emit(AppEvent::ConversationsLoaded(convs));
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+
+                                    if cmd == ws_cmd::PUSH_STATUS_1_1 || cmd == ws_cmd::PUSH_STATUS_GROUP {
+                                        let is_grp = cmd == ws_cmd::PUSH_STATUS_GROUP;
+                                        let inner = decode_inner_envelope(&session, &data_field);
+                                        let updates = extract_status_seen_updates(&inner, is_grp, &session.uid);
+                                        if !updates.is_empty() {
+                                            if let Ok(st) = storage.lock() {
+                                                for (cid, lmid) in updates {
+                                                    st.update_last_seen_msg_id(&cid, &lmid);
+                                                }
+                                                st.reconcile_unread_counts();
                                                 if let Ok(convs) = st.load_conversations() {
                                                     emit(AppEvent::ConversationsLoaded(convs));
                                                 }
@@ -3633,29 +4729,29 @@ async fn run_ws_loop(
                                         || cmd == ws_cmd::CTRL_PULL_CTRL;
 
                                     if is_ctrl {
-                                        let meta = process_control_frame(&session, &data_field, &storage, &event_tx, &repaint);
-                                        if let Some(last_id) = &meta.last_action_id {
-                                            if let Ok(st) = storage.lock() {
-                                                let _ = st.set_queue_last_id(&format!("{cmd}_{sub_cmd}"), last_id);
+                                        let meta = process_control_frame(
+                                            &session,
+                                            &data_field,
+                                            &storage,
+                                            &event_tx,
+                                            &repaint,
+                                            &internal_tx,
+                                        );
+                                        if !NONE_IDS_QUEUES.contains(&cmd) {
+                                            if let Some(last_id) = &meta.last_action_id {
+                                                if let Ok(st) = storage.lock() {
+                                                    let _ = st.record_queue_cursor(&format!("{cmd}_{sub_cmd}"), last_id);
+                                                }
                                             }
                                         }
                                         if meta.more {
                                             let pages = offline_pages_fetched.entry((cmd, sub_cmd)).or_insert(0);
-                                            if *pages < 20 {
+                                            if *pages < 100 {
                                                 *pages += 1;
                                                 if let Some(last_id) = &meta.last_action_id {
-                                                    let next_last = last_id
-                                                        .parse::<i64>()
-                                                        .map(|n| json!(n))
-                                                        .unwrap_or_else(|_| json!(last_id));
-                                                    let req_body = json!({
-                                                        "first": false,
-                                                        "reqId": gen_req_id(),
-                                                        "lastId": next_last,
-                                                        "preIds": []
-                                                    })
-                                                    .to_string();
-                                                    let f = ws_build_frame(1, cmd, sub_cmd, Some(&req_body));
+                                                    let f = build_queue_continuation_frame(
+                                                        &storage, cmd, sub_cmd, last_id,
+                                                    );
                                                     let _ = ws_stream.send(Message::Binary(f.into())).await;
                                                 }
                                             }
@@ -3684,33 +4780,28 @@ async fn run_ws_loop(
                                         );
 
                                         if is_offline_chat {
+                                            if !NONE_IDS_QUEUES.contains(&cmd) {
+                                                if let Some(last_id) = &meta.last_action_id {
+                                                    if let Ok(st) = storage.lock() {
+                                                        let _ = st.record_queue_cursor(&format!("{cmd}_{sub_cmd}"), last_id);
+                                                    }
+                                                }
+                                            }
                                             if let Ok(st) = storage.lock() {
+                                                st.reconcile_conversation_timestamps();
+                                                st.reconcile_unread_counts();
                                                 if let Ok(convs) = st.load_conversations() {
                                                     emit(AppEvent::ConversationsLoaded(convs));
                                                 }
                                             }
-                                            if let Some(last_id) = &meta.last_action_id {
-                                                if let Ok(st) = storage.lock() {
-                                                    let _ = st.set_queue_last_id(&format!("{cmd}_{sub_cmd}"), last_id);
-                                                }
-                                            }
                                             if meta.more {
                                                 let pages = offline_pages_fetched.entry((cmd, sub_cmd)).or_insert(0);
-                                                if *pages < 20 {
+                                                if *pages < 100 {
                                                     *pages += 1;
                                                     if let Some(last_id) = &meta.last_action_id {
-                                                        let next_last = last_id
-                                                            .parse::<i64>()
-                                                            .map(|n| json!(n))
-                                                            .unwrap_or_else(|_| json!(last_id));
-                                                        let req_body = json!({
-                                                            "first": false,
-                                                            "reqId": gen_req_id(),
-                                                            "lastId": next_last,
-                                                            "preIds": []
-                                                        })
-                                                        .to_string();
-                                                        let f = ws_build_frame(1, cmd, sub_cmd, Some(&req_body));
+                                                        let f = build_queue_continuation_frame(
+                                                            &storage, cmd, sub_cmd, last_id,
+                                                        );
                                                         let _ = ws_stream.send(Message::Binary(f.into())).await;
                                                     }
                                                 }
@@ -3763,10 +4854,16 @@ fn decode_inner_envelope(session: &SessionInfo, outer: &Value) -> Value {
 }
 
 fn extract_last_action_and_more(payload_root: &Value) -> PushMeta {
-    let last_action_id = payload_root
-        .get("lastActionId")
+    let reset_id = payload_root
+        .get("resetLastActionId")
         .map(val_to_str)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && s != "0");
+    let last_action_id = reset_id.or_else(|| {
+        payload_root
+            .get("lastActionId")
+            .map(val_to_str)
+            .filter(|s| !s.is_empty())
+    });
     let more = payload_root
         .get("more")
         .map(|v| match v {
@@ -3787,9 +4884,25 @@ fn process_control_frame(
     storage: &Arc<Mutex<Storage>>,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     repaint: &Arc<dyn Fn() + Send + Sync>,
+    internal_tx: &mpsc::UnboundedSender<InternalMsg>,
 ) -> PushMeta {
     let inner = decode_inner_envelope(session, outer);
     let root = inner.get("data").unwrap_or(&inner);
+
+    let clear_entries = parse_clear_unreads_entries(root);
+    if !clear_entries.is_empty() {
+        if let Ok(st) = storage.lock() {
+            for (cid, pid, is_grp, lmid) in clear_entries {
+                st.ensure_conversation_stub(&cid, &pid, is_grp);
+                st.update_last_seen_msg_id(&cid, &lmid);
+            }
+            st.reconcile_unread_counts();
+            if let Ok(convs) = st.load_conversations() {
+                let _ = event_tx.send(AppEvent::ConversationsLoaded(convs));
+                (repaint)();
+            }
+        }
+    }
 
     for list_key in ["reacts", "reactGroups"] {
         if let Some(arr) = root.get(list_key).and_then(|v| v.as_array()) {
@@ -3834,6 +4947,10 @@ fn process_control_frame(
         }
     }
 
+    let mut need_refresh_pins_unreads = false;
+    let mut group_refresh_ids = Vec::new();
+    let mut transfer_signal_seen = false;
+
     if let Some(ctrls) = root.get("controls").and_then(|v| v.as_array()) {
         for c in ctrls {
             let content_val = match c.get("content") {
@@ -3851,11 +4968,43 @@ fn process_control_frame(
                 .or_else(|| c.get("msgType"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let is_undo = act.contains("undo") || msg_type == "chat.undo";
-            if !is_undo {
+
+            if act == "transfer_after_login" {
+                transfer_signal_seen = true;
                 continue;
             }
-            let data_obj = content_val.get("data").unwrap_or(&content_val);
+            if act.contains("pin") || act.contains("unread") {
+                need_refresh_pins_unreads = true;
+                continue;
+            }
+
+            let data_obj = match content_val.get("data") {
+                Some(Value::String(s)) => {
+                    serde_json::from_str::<Value>(s.trim()).unwrap_or(Value::Null)
+                }
+                Some(other) => other.clone(),
+                None => content_val.clone(),
+            };
+
+            if act == "join" || act == "leave" || act.contains("group") {
+                let gid = data_obj
+                    .get("groupId")
+                    .or_else(|| data_obj.get("grid"))
+                    .or_else(|| c.get("toUid"))
+                    .map(val_to_str)
+                    .unwrap_or_default();
+                if !gid.is_empty() && gid != "0" {
+                    group_refresh_ids.push(gid);
+                }
+            }
+
+            let is_undo = act.contains("undo") || msg_type == "chat.undo";
+            let is_delete = act.contains("delete")
+                || msg_type == "chat.delete"
+                || msg_type == "chat.delete.everyone";
+            if !is_undo && !is_delete {
+                continue;
+            }
             let is_group = c.get("isGroup").and_then(val_to_i64).unwrap_or(0) != 0
                 || data_obj.get("isGroup").and_then(val_to_i64).unwrap_or(0) != 0;
             let to_uid = c
@@ -3886,13 +5035,38 @@ fn process_control_frame(
                 .unwrap_or_default();
             if !conv_id.is_empty() && !mid.is_empty() {
                 if let Ok(st) = storage.lock() {
-                    if let Some(updated) = st.mark_message_undone(&conv_id, &mid) {
+                    let updated_opt = if is_undo {
+                        st.mark_message_undone(&conv_id, &mid)
+                    } else {
+                        st.mark_message_deleted(&conv_id, &mid)
+                    };
+                    if let Some(updated) = updated_opt {
+                        st.reconcile_conversation_timestamps();
                         let _ = event_tx.send(AppEvent::MessageUpdated(updated));
+                        if let Some(conv) = st.get_conversation(&conv_id) {
+                            let _ = event_tx.send(AppEvent::ConversationUpdated(conv));
+                        }
                         (repaint)();
                     }
                 }
             }
         }
+    }
+
+    if transfer_signal_seen {
+        emit_log(
+            event_tx,
+            repaint,
+            "[SYNC] Mobile transfer_after_login signal detected (mobile CrossDB sync requires phone confirmation)",
+        );
+    }
+    if need_refresh_pins_unreads {
+        let _ = internal_tx.send(InternalMsg::RefreshPinsAndUnreads);
+    }
+    if !group_refresh_ids.is_empty() {
+        group_refresh_ids.sort();
+        group_refresh_ids.dedup();
+        let _ = internal_tx.send(InternalMsg::UnknownGroupsDiscovered(group_refresh_ids));
     }
 
     extract_last_action_and_more(root)
@@ -3951,6 +5125,18 @@ fn process_incoming_push(
     let payload_root = inner_data.get("data").unwrap_or(&inner_data);
     let PushMeta { last_action_id, more } = extract_last_action_and_more(payload_root);
 
+    let seen_updates = extract_status_seen_updates(payload_root, false, &session.uid);
+    if !seen_updates.is_empty() {
+        if let Ok(st) = storage.lock() {
+            for (cid, lmid) in &seen_updates {
+                let is_grp = cid.starts_with('g');
+                let pid = cid.trim_start_matches('g');
+                st.ensure_conversation_stub(cid, pid, is_grp);
+                st.update_last_seen_msg_id(cid, lmid);
+            }
+        }
+    }
+
     let (extracted, sticker_refs) =
         extract_messages_from_envelope_with_meta(&inner_data, &session.uid, cmd == ws_cmd::PUSH_MSG_GROUP);
     if !extracted.is_empty() {
@@ -3964,16 +5150,15 @@ fn process_incoming_push(
     let mut unknown_uids = Vec::new();
     let mut unknown_gids = Vec::new();
     let now = now_ms();
+    let had_extracted = !extracted.is_empty();
     for mut msg in extracted {
         let is_group = msg.conv_id.starts_with('g');
         let peer_id = msg.conv_id.trim_start_matches('g').to_string();
 
         if let Ok(st) = storage.lock() {
             if !msg.is_self && msg.sender_name.is_empty() && !msg.sender_id.is_empty() {
-                if let Some(sender_conv) = st.get_conversation(&msg.sender_id) {
-                    if !sender_conv.name.is_empty() && sender_conv.name != sender_conv.peer_id {
-                        msg.sender_name = sender_conv.name;
-                    }
+                if let Some(name) = st.get_user_name(&msg.sender_id) {
+                    msg.sender_name = name;
                 }
             }
         }
@@ -3992,6 +5177,7 @@ fn process_incoming_push(
 
         if let Ok(st) = storage.lock() {
             let _ = st.insert_message(&msg);
+            let unread_delta = if msg.is_self || is_offline_batch { 0 } else { 1 };
             let _ = st.update_conversation_preview(
                 &msg.conv_id,
                 &peer_id,
@@ -3999,7 +5185,7 @@ fn process_incoming_push(
                 is_group,
                 &msg.content,
                 msg.timestamp_ms,
-                if msg.is_self { 0 } else { 1 },
+                unread_delta,
             );
             if let Some(conv) = st.get_conversation(&msg.conv_id) {
                 if !conv.name.is_empty() && conv.name != conv.peer_id {
@@ -4031,6 +5217,16 @@ fn process_incoming_push(
 
         let _ = event_tx.send(AppEvent::IncomingMessage(msg));
         (repaint)();
+    }
+
+    if (had_extracted || !seen_updates.is_empty()) && !is_offline_batch {
+        if let Ok(st) = storage.lock() {
+            st.reconcile_unread_counts();
+            if let Ok(convs) = st.load_conversations() {
+                let _ = event_tx.send(AppEvent::ConversationsLoaded(convs));
+                (repaint)();
+            }
+        }
     }
 
     if !unknown_uids.is_empty() {
@@ -4542,9 +5738,9 @@ mod tests {
         let preload = json!({
             "data": {
                 "clearUnreads": [
-                    {"idTo": "1000000000000000003", "isGroup": 0},
-                    {"idTo": "2000000000000000001", "isGroup": 1},
-                    {"idTo": "1000000000000000003", "isGroup": 0}
+                    {"idTo": "1000000000000000003", "isGroup": 0, "lastMsgId": "5001"},
+                    {"idTo": "2000000000000000001", "isGroup": 1, "lastMsgId": "6002"},
+                    {"idTo": "1000000000000000003", "isGroup": 0, "lastMsgId": "5005"}
                 ]
             }
         });
@@ -4556,5 +5752,90 @@ mod tests {
                 ("g2000000000000000001".to_string(), "2000000000000000001".to_string(), true),
             ]
         );
+
+        let double_encoded_seen = json!({
+            "error_code": 0,
+            "data": r#"{"error_code":0,"data":{"clearUnreadInfo":[{"idTo":"1000000000000000004","isGroup":0,"lastMsgId":"9001"}]}}"#
+        });
+        let entries = parse_clear_unreads_entries(&double_encoded_seen);
+        assert_eq!(
+            entries,
+            vec![(
+                "1000000000000000004".to_string(),
+                "1000000000000000004".to_string(),
+                false,
+                "9001".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn parse_mediastore_handles_file_link_photo_and_pagination() {
+        let resp = json!({
+            "error_code": 0,
+            "data": {
+                "items": [
+                    {
+                        "id": 271078272601i64,
+                        "type": "file",
+                        "file_name": "build.zip",
+                        "file_size": 2048,
+                        "src_url": "https://file.example/build.zip",
+                        "owner_id": 222,
+                        "owner_name": "Alice",
+                        "created_time": 1700000000000i64,
+                        "global_msg_id": 850001
+                    },
+                    {
+                        "id": 271095301848i64,
+                        "type": "link",
+                        "title": "Rust Lang",
+                        "src_url": "https://www.rust-lang.org",
+                        "thumb_url": "//cdn.example/rust.jpg",
+                        "owner_id": 111,
+                        "owner_name": "Me",
+                        "created_time": 1700000005000i64,
+                        "global_msg_id": 850002
+                    }
+                ],
+                "has_more": true,
+                "last_id": "271095301848"
+            }
+        });
+        let (msgs, last_id, has_more) = parse_mediastore_page(&resp, "g10", "111");
+        assert!(has_more);
+        assert_eq!(last_id.as_deref(), Some("271095301848"));
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].msg_type, "share.file");
+        assert_eq!(msgs[0].content, "[File] build.zip (2.0 KB)");
+        assert!(!msgs[0].is_self);
+        assert_eq!(msgs[1].msg_type, "chat.recommended");
+        assert_eq!(msgs[1].thumb_url, "https://cdn.example/rust.jpg");
+        assert!(msgs[1].is_self);
+    }
+
+    #[test]
+    fn build_queue_pull_uses_string_last_id_pre_ids_and_skips_none_ids() {
+        let st = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+        {
+            let guard = st.lock().unwrap();
+            guard.record_queue_cursor("510_1", "777").unwrap();
+            guard.record_queue_cursor("510_1", "888").unwrap();
+            guard.record_queue_cursor("518_0", "999").unwrap();
+        }
+        let bk = HashMap::new();
+        let frames = build_queue_pull_frames(&st, &[(510, 1), (518, 0)], &bk);
+        assert_eq!(frames.len(), 2);
+        let (_, cmd0, _, body0) = ws_parse_header(&frames[0]).unwrap();
+        assert_eq!(cmd0, 510);
+        let v0: Value = serde_json::from_slice(body0).unwrap();
+        assert_eq!(v0["lastId"], json!("888"));
+        assert_eq!(v0["preIds"], json!(["888", "777"]));
+
+        let (_, cmd1, _, body1) = ws_parse_header(&frames[1]).unwrap();
+        assert_eq!(cmd1, 518);
+        let v1: Value = serde_json::from_slice(body1).unwrap();
+        assert_eq!(v1["lastId"], json!(1));
+        assert_eq!(v1["preIds"], json!([]));
     }
 }

@@ -19,6 +19,8 @@ pub const DEFAULT_FRIEND_DOMAIN: &str = "https://tt-friend-wpa.chat.zalo.me";
 pub const DEFAULT_CONVERSATION_DOMAIN: &str = "https://tt-convers-wpa.chat.zalo.me";
 pub const DEFAULT_GROUP_CLOUD_DOMAIN: &str = "https://tt-group-cm-wpa.chat.zalo.me";
 pub const DEFAULT_FILE_DOMAIN: &str = "https://files-wpa.chat.zalo.me";
+pub const DEFAULT_MEDIA_STORE_DOMAIN: &str = "https://tt-files-wpa.chat.zalo.me";
+pub const DEFAULT_LABEL_DOMAIN: &str = "https://tt-convers-wpa.chat.zalo.me";
 pub const DEFAULT_REACTION_DOMAIN: &str = "https://tt-reaction-wpa.chat.zalo.me";
 pub const DEFAULT_STICKER_DOMAIN: &str = "https://tt-sticker-wpa.chat.zalo.me";
 
@@ -51,6 +53,10 @@ pub mod ws_cmd {
     pub const PUSH_MISS_MSG: u16 = 534;
     pub const GET_MSG: u16 = 570;
     pub const PRELOAD: u16 = 571;
+    pub const GET_LAST_DELIVER_SEEN: u16 = 577;
+
+    /// Queues whose offline pull does not use persistent sequential cursor IDs (`none_ids_queue`).
+    pub const NONE_IDS_QUEUES: &[u16] = &[518, 519];
 
     pub const CTRL_TESTING: u16 = 600;
     pub const CTRL_PUSH_CTRL: u16 = 601;

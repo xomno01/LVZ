@@ -97,6 +97,8 @@ pub struct ZaloNativeApp {
     conversations: Vec<Conversation>,
     selected_conv_id: Option<String>,
     messages_by_conv: HashMap<String, Vec<ChatMessage>>,
+    history_loading_conv: Option<String>,
+    history_notes: HashMap<String, String>,
 
     avatar_textures: HashMap<String, TextureHandle>,
     avatar_order: VecDeque<String>,
@@ -166,6 +168,8 @@ impl ZaloNativeApp {
             conversations: Vec::new(),
             selected_conv_id: None,
             messages_by_conv: HashMap::new(),
+            history_loading_conv: None,
+            history_notes: HashMap::new(),
             avatar_textures: HashMap::new(),
             avatar_order: VecDeque::new(),
             media_textures: HashMap::new(),
@@ -355,6 +359,12 @@ impl ZaloNativeApp {
                 AppEvent::MessagesLoaded { conv_id, messages } => {
                     self.messages_by_conv.insert(conv_id, messages);
                 }
+                AppEvent::HistoryLoadDone { conv_id, added: _, note } => {
+                    if self.history_loading_conv.as_deref() == Some(conv_id.as_str()) {
+                        self.history_loading_conv = None;
+                    }
+                    self.history_notes.insert(conv_id, note);
+                }
                 AppEvent::IncomingMessage(msg) => {
                     let conv_id = msg.conv_id.clone();
                     let is_selected = self.selected_conv_id.as_deref() == Some(conv_id.as_str());
@@ -484,6 +494,8 @@ impl ZaloNativeApp {
                     self.sticker_packs.clear();
                     self.sticker_packs_loading.clear();
                     self.failed_images.clear();
+                    self.history_loading_conv = None;
+                    self.history_notes.clear();
                 }
             }
         }
@@ -1363,6 +1375,15 @@ impl ZaloNativeApp {
 
                                 ui.add_space(6.0);
                                 if ui
+                                    .small_button("Đồng bộ sâu")
+                                    .on_hover_text("Đồng bộ sâu toàn bộ tin nhắn offline, trạng thái đã đọc, thành viên nhóm & file/ảnh nhóm từ máy chủ Zalo")
+                                    .clicked()
+                                {
+                                    let _ = self.worker.tx.send(UiCommand::FullResync);
+                                }
+
+                                ui.add_space(6.0);
+                                if ui
                                     .small_button("Test TB")
                                     .on_hover_text("Kiểm tra thông báo Windows + âm báo")
                                     .clicked()
@@ -1433,21 +1454,60 @@ impl ZaloNativeApp {
                     .cloned()
                     .unwrap_or_default();
 
+                let is_hist_loading = self.history_loading_conv.as_deref() == Some(conv.id.as_str());
+                let hist_note = self.history_notes.get(&conv.id).cloned();
+                let mut trigger_older_history = false;
+                let mut trigger_full_resync = false;
+
                 ScrollArea::vertical()
                     .id_salt(("msg-scroll", &conv.id))
                     .max_height(avail_h)
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.add_space(12.0);
+                        ui.add_space(8.0);
+                        ui.vertical_centered(|ui| {
+                            if is_hist_loading {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("Đang tải lịch sử & media từ máy chủ Zalo...")
+                                            .size(11.5)
+                                            .color(text_muted),
+                                    );
+                                });
+                            } else if ui
+                                .small_button("⬆ Tải lịch sử / ảnh & file cũ hơn")
+                                .on_hover_text("Đồng bộ thêm tin nhắn cloud, file và ảnh/link cũ hơn từ máy chủ Zalo")
+                                .clicked()
+                            {
+                                trigger_older_history = true;
+                            }
+                            if let Some(note) = &hist_note {
+                                ui.add_space(2.0);
+                                ui.label(RichText::new(note).size(11.0).color(text_muted));
+                            }
+                        });
+                        ui.add_space(6.0);
+
                         if msgs.is_empty() {
                             ui.vertical_centered(|ui| {
-                                ui.add_space(40.0);
+                                ui.add_space(32.0);
                                 ui.label(
-                                    RichText::new("Chưa có tin nhắn cục bộ trong phiên này.\nGửi chữ/ảnh/file hoặc nhận tin mới để hiển thị realtime.")
+                                    RichText::new("Chưa có tin nhắn cục bộ trong phiên này.\nGửi chữ/ảnh/file hoặc bấm đồng bộ sâu để kéo lại toàn bộ dữ liệu máy chủ Zalo.")
                                         .size(13.0)
                                         .color(text_muted),
                                 );
+                                ui.add_space(10.0);
+                                let sync_btn = egui::Button::new(
+                                    RichText::new("Đồng bộ sâu ngay")
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(ZALO_BLUE);
+                                if ui.add(sync_btn).clicked() {
+                                    trigger_full_resync = true;
+                                }
                             });
                         }
                         for m in &msgs {
@@ -1470,6 +1530,24 @@ impl ZaloNativeApp {
                         }
                         ui.add_space(10.0);
                     });
+
+                if trigger_older_history {
+                    let oldest_msg_id = msgs
+                        .iter()
+                        .find(|m| !m.msg_id.is_empty() && m.msg_id.chars().all(|c| c.is_ascii_digit()) && m.msg_id != "0")
+                        .map(|m| m.msg_id.clone())
+                        .unwrap_or_default();
+                    self.history_loading_conv = Some(conv.id.clone());
+                    let _ = self.worker.tx.send(UiCommand::LoadOlderHistory {
+                        conv_id: conv.id.clone(),
+                        peer_id: conv.peer_id.clone(),
+                        is_group: conv.is_group,
+                        oldest_msg_id,
+                    });
+                }
+                if trigger_full_resync {
+                    let _ = self.worker.tx.send(UiCommand::FullResync);
+                }
 
                 // Rich bottom composer bar (Media toolbar + reply/photo preview + input)
                 Frame::new()

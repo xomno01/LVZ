@@ -2,8 +2,27 @@
 
 use crate::models::{ChatMessage, Conversation};
 use rusqlite::{params, Connection};
-use std::collections::BTreeSet;
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+
+/// Compares two Zalo server message IDs numerically when possible, treating empty/`"0"` as smallest.
+pub fn compare_zalo_msg_id(a: &str, b: &str) -> Ordering {
+    let ta = a.trim();
+    let tb = b.trim();
+    let a_empty = ta.is_empty() || ta == "0";
+    let b_empty = tb.is_empty() || tb == "0";
+    match (a_empty, b_empty) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Less,
+        (false, true) => return Ordering::Greater,
+        (false, false) => {}
+    }
+    match (ta.parse::<u64>(), tb.parse::<u64>()) {
+        (Ok(na), Ok(nb)) => na.cmp(&nb),
+        _ => ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)),
+    }
+}
 
 pub fn sanitize_profile_name(raw: &str) -> Option<String> {
     let clean: String = raw
@@ -106,6 +125,7 @@ impl Storage {
         let conn = Connection::open(&db_path).map_err(|e| format!("open sqlite: {e}"))?;
         let s = Self { conn };
         s.init_schema()?;
+        s.backfill_missing_sender_names();
         s.reconcile_conversation_timestamps();
         Ok(s)
     }
@@ -128,6 +148,11 @@ impl Storage {
                     k TEXT PRIMARY KEY,
                     v TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS user_profiles (
+                    uid TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    avatar_url TEXT NOT NULL DEFAULT ''
+                );
                 CREATE TABLE IF NOT EXISTS conversations (
                     id TEXT PRIMARY KEY,
                     peer_id TEXT NOT NULL,
@@ -137,7 +162,9 @@ impl Storage {
                     last_message TEXT NOT NULL,
                     last_ts INTEGER NOT NULL,
                     unread_count INTEGER NOT NULL DEFAULT 0,
-                    avatar_url TEXT NOT NULL DEFAULT ''
+                    avatar_url TEXT NOT NULL DEFAULT '',
+                    last_seen_msg_id TEXT NOT NULL DEFAULT '',
+                    manual_unread INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS messages (
                     msg_id TEXT NOT NULL,
@@ -156,12 +183,15 @@ impl Storage {
                     PRIMARY KEY (conv_id, msg_id)
                 );
                 CREATE INDEX IF NOT EXISTS idx_msg_conv_ts ON messages(conv_id, timestamp_ms);
+                CREATE INDEX IF NOT EXISTS idx_msg_conv_sender ON messages(conv_id, sender_id);
                 ",
             )
             .map_err(|e| format!("init schema: {e}"))?;
 
         for stmt in [
             "ALTER TABLE conversations ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE conversations ADD COLUMN last_seen_msg_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE conversations ADD COLUMN manual_unread INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE messages ADD COLUMN thumb_url TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE messages ADD COLUMN cli_msg_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE messages ADD COLUMN file_url TEXT NOT NULL DEFAULT ''",
@@ -203,6 +233,110 @@ impl Storage {
 
     pub fn set_queue_last_id(&self, queue_key: &str, last_id: &str) -> Result<(), String> {
         self.set_kv(&format!("ws_last_{queue_key}"), last_id)
+    }
+
+    pub fn get_queue_pre_ids(&self, queue_key: &str) -> Vec<String> {
+        self.get_kv(&format!("ws_pre_{queue_key}"))
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn record_queue_cursor(&self, queue_key: &str, last_id: &str) -> Result<(), String> {
+        let trimmed = last_id.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        self.set_queue_last_id(queue_key, trimmed)?;
+        if trimmed != "0" && trimmed != "1" {
+            let mut pre = self.get_queue_pre_ids(queue_key);
+            pre.retain(|x| x != trimmed);
+            pre.insert(0, trimmed.to_string());
+            pre.truncate(10);
+            if let Ok(json_str) = serde_json::to_string(&pre) {
+                let _ = self.set_kv(&format!("ws_pre_{queue_key}"), &json_str);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reset_all_queue_cursors(&self) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM kv WHERE k LIKE 'ws_last_%' OR k LIKE 'ws_pre_%'", [])
+            .map_err(|e| format!("reset cursors: {e}"))?;
+        Ok(())
+    }
+
+    pub fn upsert_user_profiles(&mut self, profiles: &[(String, String, String)]) -> Result<(), String> {
+        if profiles.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction().map_err(|e| format!("tx prof: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO user_profiles(uid, name, avatar_url)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(uid) DO UPDATE SET
+                        name = CASE
+                            WHEN excluded.name != '' AND excluded.name != excluded.uid THEN excluded.name
+                            ELSE user_profiles.name
+                        END,
+                        avatar_url = CASE
+                            WHEN excluded.avatar_url != '' THEN excluded.avatar_url
+                            ELSE user_profiles.avatar_url
+                        END",
+                )
+                .map_err(|e| format!("prep prof: {e}"))?;
+            for (uid, name, avt) in profiles {
+                let u = uid.trim();
+                if u.is_empty() || (name.trim().is_empty() && avt.trim().is_empty()) {
+                    continue;
+                }
+                stmt.execute(params![u, name.trim(), avt.trim()])
+                    .map_err(|e| format!("exec prof: {e}"))?;
+            }
+        }
+        tx.commit().map_err(|e| format!("commit prof: {e}"))
+    }
+
+    pub fn get_user_name(&self, uid: &str) -> Option<String> {
+        let u = uid.trim();
+        if u.is_empty() {
+            return None;
+        }
+        if let Ok(name) = self.conn.query_row::<String, _, _>(
+            "SELECT name FROM user_profiles WHERE uid = ?1 AND name != '' AND name != uid LIMIT 1",
+            params![u],
+            |r| r.get(0),
+        ) {
+            return Some(name);
+        }
+        self.conn
+            .query_row::<String, _, _>(
+                "SELECT name FROM conversations WHERE id = ?1 AND name != '' AND name != peer_id LIMIT 1",
+                params![u],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    pub fn backfill_missing_sender_names(&self) -> usize {
+        self.conn
+            .execute(
+                "UPDATE messages
+                 SET sender_name = COALESCE(
+                     (SELECT up.name FROM user_profiles up WHERE up.uid = messages.sender_id AND up.name != '' AND up.name != up.uid LIMIT 1),
+                     (SELECT c.name FROM conversations c WHERE c.id = messages.sender_id AND c.name != '' AND c.name != c.peer_id LIMIT 1),
+                     ''
+                 )
+                 WHERE is_self = 0 AND sender_name = '' AND sender_id != ''
+                   AND (
+                       EXISTS (SELECT 1 FROM user_profiles up WHERE up.uid = messages.sender_id AND up.name != '' AND up.name != up.uid)
+                       OR EXISTS (SELECT 1 FROM conversations c WHERE c.id = messages.sender_id AND c.name != '' AND c.name != c.peer_id)
+                   )",
+                [],
+            )
+            .unwrap_or(0)
     }
 
     pub fn upsert_conversations(&mut self, convs: &[Conversation]) -> Result<(), String> {
@@ -281,7 +415,12 @@ impl Storage {
                 0
             ),
             last_message = COALESCE(
-                (SELECT m.content FROM messages m WHERE m.conv_id = conversations.id ORDER BY m.timestamp_ms DESC, m.msg_id DESC LIMIT 1),
+                (SELECT m.content FROM messages m
+                 WHERE m.conv_id = conversations.id
+                 ORDER BY m.timestamp_ms DESC,
+                          CASE WHEN m.msg_id GLOB '[0-9]*' THEN CAST(m.msg_id AS INTEGER) ELSE 0 END DESC,
+                          m.msg_id DESC
+                 LIMIT 1),
                 CASE
                     WHEN conversations.last_message = 'Lưu trữ đám mây cá nhân' THEN conversations.last_message
                     ELSE ''
@@ -291,12 +430,93 @@ impl Storage {
         );
     }
 
-    pub fn set_unread_marks(&self, unread_ids: &[String]) {
-        for id in unread_ids {
+    pub fn update_last_seen_msg_id(&self, conv_id: &str, last_msg_id: &str) {
+        let trimmed = last_msg_id.trim();
+        if trimmed.is_empty() || trimmed == "0" {
+            return;
+        }
+        let current: String = self
+            .conn
+            .query_row(
+                "SELECT last_seen_msg_id FROM conversations WHERE id = ?1",
+                params![conv_id],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        if compare_zalo_msg_id(trimmed, &current) == Ordering::Greater {
             let _ = self.conn.execute(
-                "UPDATE conversations SET unread_count = MAX(unread_count, 1) WHERE id = ?1",
-                params![id],
+                "UPDATE conversations SET last_seen_msg_id = ?2 WHERE id = ?1",
+                params![conv_id, trimmed],
             );
+        }
+    }
+
+    pub fn set_manual_unread_marks(&mut self, unread_ids: &[String]) {
+        if let Ok(tx) = self.conn.transaction() {
+            let _ = tx.execute("UPDATE conversations SET manual_unread = 0", []);
+            if let Ok(mut stmt) =
+                tx.prepare("UPDATE conversations SET manual_unread = 1 WHERE id = ?1")
+            {
+                for id in unread_ids {
+                    let _ = stmt.execute(params![id]);
+                }
+            }
+            let _ = tx.commit();
+        }
+        self.reconcile_unread_counts();
+    }
+
+    pub fn reconcile_unread_counts(&self) {
+        let rows: Vec<(String, String, i32, i32)> = {
+            let Ok(mut stmt) = self.conn.prepare(
+                "SELECT id, last_seen_msg_id, manual_unread, unread_count FROM conversations",
+            ) else {
+                return;
+            };
+            let Ok(mapped) = stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            }) else {
+                return;
+            };
+            mapped.filter_map(Result::ok).collect()
+        };
+
+        for (conv_id, last_seen, manual_unread, cur_unread) in rows {
+            if !last_seen.is_empty() && last_seen != "0" {
+                let incoming_ids: Vec<String> = {
+                    let Ok(mut stmt) = self.conn.prepare(
+                        "SELECT msg_id FROM messages WHERE conv_id = ?1 AND is_self = 0",
+                    ) else {
+                        continue;
+                    };
+                    let Ok(mapped) = stmt.query_map(params![&conv_id], |r| r.get(0)) else {
+                        continue;
+                    };
+                    mapped.filter_map(Result::ok).collect()
+                };
+                let newer_count = incoming_ids
+                    .iter()
+                    .filter(|mid| {
+                        !mid.is_empty()
+                            && mid.chars().all(|c| c.is_ascii_digit())
+                            && compare_zalo_msg_id(mid, &last_seen) == Ordering::Greater
+                    })
+                    .count() as i32;
+                let final_unread = if manual_unread != 0 {
+                    newer_count.max(1)
+                } else {
+                    newer_count
+                };
+                let _ = self.conn.execute(
+                    "UPDATE conversations SET unread_count = ?2 WHERE id = ?1",
+                    params![conv_id, final_unread],
+                );
+            } else if manual_unread != 0 && cur_unread < 1 {
+                let _ = self.conn.execute(
+                    "UPDATE conversations SET unread_count = 1 WHERE id = ?1",
+                    params![conv_id],
+                );
+            }
         }
     }
 
@@ -395,10 +615,20 @@ impl Storage {
     pub fn clear_unread(&self, conv_id: &str) -> Result<(), String> {
         self.conn
             .execute(
-                "UPDATE conversations SET unread_count = 0 WHERE id = ?1",
+                "UPDATE conversations SET unread_count = 0, manual_unread = 0 WHERE id = ?1",
                 params![conv_id],
             )
             .map_err(|e| format!("clear_unread: {e}"))?;
+        if let Ok(latest) = self.conn.query_row::<String, _, _>(
+            "SELECT msg_id FROM messages
+             WHERE conv_id = ?1 AND msg_id GLOB '[0-9]*' AND msg_id != '0'
+             ORDER BY timestamp_ms DESC, CAST(msg_id AS INTEGER) DESC
+             LIMIT 1",
+            params![conv_id],
+            |r| r.get(0),
+        ) {
+            self.update_last_seen_msg_id(conv_id, &latest);
+        }
         Ok(())
     }
 
@@ -450,7 +680,18 @@ impl Storage {
                     END,
                     file_url = CASE WHEN excluded.file_url != '' THEN excluded.file_url ELSE messages.file_url END,
                     quote_preview = CASE WHEN excluded.quote_preview != '' THEN excluded.quote_preview ELSE messages.quote_preview END,
-                    content = CASE WHEN excluded.content != '' THEN excluded.content ELSE messages.content END",
+                    content = CASE
+                        WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN excluded.content
+                        WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN messages.content
+                        WHEN messages.content = '' THEN excluded.content
+                        WHEN LENGTH(excluded.content) > LENGTH(messages.content) THEN excluded.content
+                        ELSE messages.content
+                    END,
+                    msg_type = CASE
+                        WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN excluded.msg_type
+                        WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN messages.msg_type
+                        ELSE messages.msg_type
+                    END",
                 params![
                     m.msg_id,
                     m.cli_msg_id,
@@ -505,6 +746,70 @@ impl Storage {
             params![conv_id, msg_id],
         );
         self.get_message(conv_id, msg_id)
+    }
+
+    pub fn mark_message_deleted(&self, conv_id: &str, msg_id: &str) -> Option<ChatMessage> {
+        let _ = self.conn.execute(
+            "UPDATE messages SET content = '[Tin nhắn đã xóa]', thumb_url = '', file_url = '', msg_type = 'chat.delete'
+             WHERE conv_id = ?1 AND (msg_id = ?2 OR cli_msg_id = ?2)",
+            params![conv_id, msg_id],
+        );
+        self.get_message(conv_id, msg_id)
+    }
+
+    pub fn get_latest_msg_ids_by_conv(&self) -> HashMap<String, String> {
+        let mut out: HashMap<String, String> = HashMap::new();
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT conv_id, msg_id FROM messages WHERE msg_id GLOB '[0-9]*' AND msg_id != '0'",
+        ) else {
+            return out;
+        };
+        let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) else {
+            return out;
+        };
+        for (cid, mid) in rows.flatten() {
+            out.entry(cid)
+                .and_modify(|cur| {
+                    if compare_zalo_msg_id(&mid, cur) == Ordering::Greater {
+                        *cur = mid.clone();
+                    }
+                })
+                .or_insert(mid);
+        }
+        out
+    }
+
+    pub fn get_oldest_msg_id(&self, conv_id: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT msg_id FROM messages
+                 WHERE conv_id = ?1 AND msg_id GLOB '[0-9]*' AND msg_id != '0'
+                 ORDER BY timestamp_ms ASC, CAST(msg_id AS INTEGER) ASC
+                 LIMIT 1",
+                params![conv_id],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
+    pub fn count_messages_for_conv(&self, conv_id: &str) -> usize {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE conv_id = ?1",
+                params![conv_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize
+    }
+
+    pub fn total_message_count(&self) -> usize {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as usize
     }
 
     pub fn append_message_reaction(&self, conv_id: &str, msg_id: &str, emoji: &str) -> Option<ChatMessage> {
@@ -702,5 +1007,106 @@ mod tests {
         let g2 = convs.iter().find(|c| c.id == "g2").unwrap();
         assert_eq!(g2.last_ts, 5000);
         assert_eq!(g2.last_message, "Latest msg");
+    }
+
+    #[test]
+    fn compare_zalo_msg_ids_numerically() {
+        use super::compare_zalo_msg_id;
+        use std::cmp::Ordering;
+
+        assert_eq!(compare_zalo_msg_id("", "0"), Ordering::Equal);
+        assert_eq!(compare_zalo_msg_id("0", "1"), Ordering::Less);
+        assert_eq!(compare_zalo_msg_id("8563924954941", "8447214645412"), Ordering::Greater);
+        assert_eq!(compare_zalo_msg_id("100", "20"), Ordering::Greater);
+    }
+
+    #[test]
+    fn last_seen_reconciles_cross_device_unread_counts() {
+        let mut st = Storage::open_in_memory().expect("in-memory sqlite");
+        st.upsert_conversations(&[Conversation {
+            id: "u1".to_string(),
+            peer_id: "u1".to_string(),
+            name: "Peer".to_string(),
+            is_group: false,
+            is_pinned: false,
+            last_message: String::new(),
+            last_ts: 0,
+            unread_count: 0,
+            avatar_url: String::new(),
+        }])
+        .unwrap();
+
+        for (mid, is_self, ts) in [("100", false, 1000), ("200", false, 2000), ("300", true, 3000)] {
+            st.insert_message(&ChatMessage {
+                msg_id: mid.to_string(),
+                cli_msg_id: mid.to_string(),
+                conv_id: "u1".to_string(),
+                sender_id: if is_self { "self".to_string() } else { "u1".to_string() },
+                sender_name: "Peer".to_string(),
+                content: "msg".to_string(),
+                thumb_url: String::new(),
+                file_url: String::new(),
+                quote_preview: String::new(),
+                reactions: String::new(),
+                timestamp_ms: ts,
+                is_self,
+                msg_type: "webchat".to_string(),
+            })
+            .unwrap();
+        }
+
+        st.update_last_seen_msg_id("u1", "100");
+        st.reconcile_unread_counts();
+        assert_eq!(st.get_conversation("u1").unwrap().unread_count, 1);
+
+        st.update_last_seen_msg_id("u1", "200");
+        st.reconcile_unread_counts();
+        assert_eq!(st.get_conversation("u1").unwrap().unread_count, 0);
+
+        st.set_manual_unread_marks(&["u1".to_string()]);
+        assert_eq!(st.get_conversation("u1").unwrap().unread_count, 1);
+
+        st.clear_unread("u1").unwrap();
+        assert_eq!(st.get_conversation("u1").unwrap().unread_count, 0);
+    }
+
+    #[test]
+    fn user_profiles_backfill_empty_sender_names_and_queues_cap_pre_ids() {
+        let mut st = Storage::open_in_memory().expect("in-memory sqlite");
+        st.insert_message(&ChatMessage {
+            msg_id: "501".to_string(),
+            cli_msg_id: "501".to_string(),
+            conv_id: "g1".to_string(),
+            sender_id: "u99".to_string(),
+            sender_name: String::new(),
+            content: "hello".to_string(),
+            thumb_url: String::new(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1000,
+            is_self: false,
+            msg_type: "webchat".to_string(),
+        })
+        .unwrap();
+
+        st.upsert_user_profiles(&[("u99".to_string(), "Member 99".to_string(), "".to_string())])
+            .unwrap();
+        let fixed = st.backfill_missing_sender_names();
+        assert_eq!(fixed, 1);
+        assert_eq!(st.get_message("g1", "501").unwrap().sender_name, "Member 99");
+
+        let deleted = st.mark_message_deleted("g1", "501").unwrap();
+        assert_eq!(deleted.msg_type, "chat.delete");
+        assert_eq!(deleted.content, "[Tin nhắn đã xóa]");
+
+        for i in 1..=12 {
+            st.record_queue_cursor("510_1", &format!("{}", 100 + i)).unwrap();
+        }
+        assert_eq!(st.get_queue_last_id("510_1").as_deref(), Some("112"));
+        assert_eq!(st.get_queue_pre_ids("510_1").len(), 10);
+        st.reset_all_queue_cursors().unwrap();
+        assert_eq!(st.get_queue_last_id("510_1"), None);
+        assert!(st.get_queue_pre_ids("510_1").is_empty());
     }
 }

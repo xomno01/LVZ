@@ -13,20 +13,20 @@
 
 ## Highlights
 
-- **Single tiny binary & installer:** Standalone `LVZ.exe` (~**6.1 MB**) and Windows x64 Inno Setup installer `LVZ-Setup-0.2.1-x64.exe` (~**4.7 MB**).
+- **Single tiny binary & installer:** Standalone `LVZ.exe` (~**6.2 MB**) and Windows x64 Inno Setup installer `LVZ-Setup-0.3.0-x64.exe` (~**4.7 MB**).
 - **Ultra-low memory footprint:** Measured **~36–48 MB** Task Manager `Working Set - Private` per account window (`eframe` / `egui` GPU UI + Tokio + `rustls` + `rusqlite`).
 - **Native Windows OS integration:** Embedded multi-size `.ico`, system tray balloon notifications (`Shell_NotifyIconW`), sound alerts (`MessageBeep`), taskbar flashing (`FlashWindowEx`), native file dialogs, and `Ctrl+V` clipboard image paste.
 - **Native Multi-Account:** Run unlimited independent Zalo accounts side-by-side in separate isolated profiles (`data/profiles/<name>`).
 
 ## Features Implemented
 
-- **Auth & Realtime Sync:** QR login, persisted SQLite session (`zpw_sek`), Zalo WebSocket (`HTTP 101`, AES-GCM + GZIP decompression, auto-reconnect, `qCmds` & `ctrl_qCmds` queue pull).
-- **Conversations & Media:** Friends, groups (with unknown group resolution), `Cloud của tôi`, pinned & unread markers, disk-cached circular avatars, static & animated stickers (`/api/message/sticker/sticker_detail`, sprite sheet animation, built-in Sticker Picker), photo/GIF/video/voice/file/location/link rich message formatting, clipboard screenshot paste (`Ctrl+V`), quote/reply, reactions, recall/undo, typing & seen indicators.
+- **Auth & Realtime Sync (v0.3.0):** QR login, persisted SQLite session (`zpw_sek`), Zalo WebSocket (`HTTP 101`, AES-GCM + GZIP decompression, auto-reconnect, `qCmds` & `ctrl_qCmds` offline/control queues with string `lastId`, `preIds` window, `bk_cmds` fallback & `none_ids_queue` safety), cross-device read/unread state (`/api/preloadconvers/get-last-seen` & `PUSH_STATUS`), archived chats, group member profile cache & backfill, group cloud + media store history (`/api/mediastore/preview` & `/api/mediastore/list`), **Đồng bộ sâu (Full Resync)**, and **Tải lịch sử / ảnh & file cũ hơn**.
+- **Conversations & Media:** Friends, groups (with unknown group & member resolution), `Cloud của tôi`, pinned & unread markers, disk-cached circular avatars, static & animated stickers (`/api/message/sticker/sticker_detail`, sprite sheet animation, built-in Sticker Picker), photo/GIF/video/voice/file/location/link rich message formatting, clipboard screenshot paste (`Ctrl+V`), quote/reply, reactions, recall/undo & remote delete sync, typing & seen indicators.
 
 ## Current Limitations (Roadmap)
 
 - End-to-end encryption (E2EE Signal) message decryption
-- Phone-to-PC 1-1 old history transfer (`pull_mobile_msg`)
+- Phone-to-PC 1-1 old plain-text history transfer (`pull_mobile_msg` / `get_crossdb`, which requires phone-side confirmation + RSA-2048 OAEP key exchange — older 1-1 messages not kept in Zalo's server queue remain on mobile)
 - Voice/video calls (`ZaloCall.exe` bridge)
 - Voice note recording, chunked `>100 MB` video upload, friend/group management modals
 
@@ -34,7 +34,7 @@
 
 ## Download & Install (Windows x64)
 
-1. Download **`LVZ-Setup-0.2.1-x64.exe`** from the [Releases](https://github.com/xomno01/LVZ/releases) page.
+1. Download **`LVZ-Setup-0.3.0-x64.exe`** from the [Releases](https://github.com/xomno01/LVZ/releases) page.
 2. Run the installer (installs to `%LocalAppData%\Programs\LVZ`, no administrator privileges required) and launch **LVZ** from Desktop or Start Menu.
 
 ---
@@ -65,6 +65,6 @@ cargo test
 # Build release executable (target\release\LVZ.exe)
 cargo build --release --bin LVZ
 
-# Optional: build single-file Windows installer (dist\LVZ-Setup-0.2.1-x64.exe)
+# Optional: build single-file Windows installer (dist\LVZ-Setup-0.3.0-x64.exe)
 ISCC.exe installer\LVZ.iss
 ```

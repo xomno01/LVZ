@@ -106,6 +106,13 @@ pub enum AuthPhase {
 pub enum UiCommand {
     RefreshQr,
     RefreshConversations,
+    FullResync,
+    LoadOlderHistory {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        oldest_msg_id: String,
+    },
     LoadConversationHistory {
         conv_id: String,
         peer_id: String,
@@ -216,6 +223,12 @@ pub enum AppEvent {
     MessagesLoaded {
         conv_id: String,
         messages: Vec<ChatMessage>,
+    },
+    HistoryLoadDone {
+        conv_id: String,
+        #[allow(dead_code)]
+        added: usize,
+        note: String,
     },
     IncomingMessage(ChatMessage),
     MessageSent(ChatMessage),
