@@ -20,6 +20,7 @@ pub const DEFAULT_CONVERSATION_DOMAIN: &str = "https://tt-convers-wpa.chat.zalo.
 pub const DEFAULT_GROUP_CLOUD_DOMAIN: &str = "https://tt-group-cm-wpa.chat.zalo.me";
 pub const DEFAULT_FILE_DOMAIN: &str = "https://files-wpa.chat.zalo.me";
 pub const DEFAULT_REACTION_DOMAIN: &str = "https://tt-reaction-wpa.chat.zalo.me";
+pub const DEFAULT_STICKER_DOMAIN: &str = "https://tt-sticker-wpa.chat.zalo.me";
 
 /// Verified 32-byte ASCII AES-256-CBC key (`ZPC_SECRET_VALUES.paramCipherKey`)
 /// used to derive `zcid` for login/QR requests (`ParamsEncryptor`).

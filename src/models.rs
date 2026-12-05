@@ -71,6 +71,17 @@ pub struct ChatMessage {
     pub msg_type: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct StickerItem {
+    pub id: i64,
+    pub cate_id: i64,
+    pub stype: i32,
+    pub preview_url: String,
+    pub sprite_url: String,
+    pub total_frames: u32,
+    pub duration_ms: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WsStatus {
     Disconnected,
@@ -125,6 +136,18 @@ pub enum UiCommand {
         peer_id: String,
         is_group: bool,
         path: PathBuf,
+    },
+    LoadStickerPack {
+        cate_id: i64,
+    },
+    SendSticker {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        sticker_id: i64,
+        cate_id: i64,
+        stype: i32,
+        preview_url: String,
     },
     SendQuote {
         conv_id: String,
@@ -212,6 +235,13 @@ pub enum AppEvent {
         height: usize,
         rgba: Vec<u8>,
         is_avatar: bool,
+    },
+    ImageFailed {
+        url: String,
+    },
+    StickerPackLoaded {
+        cate_id: i64,
+        items: Vec<StickerItem>,
     },
     WsStatusChanged(WsStatus),
     LoggedOut,

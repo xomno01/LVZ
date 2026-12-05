@@ -2,9 +2,9 @@
 
 use crate::config::ZALO_BUILD_PROVENANCE;
 use crate::models::{
-    AppEvent, AuthPhase, ChatMessage, Conversation, UiCommand, WsStatus,
+    AppEvent, AuthPhase, ChatMessage, Conversation, StickerItem, UiCommand, WsStatus,
 };
-use crate::protocol::{resize_media_rgba, spawn_worker, WorkerHandle};
+use crate::protocol::{parse_sprite_meta, resize_media_rgba, spawn_worker, WorkerHandle};
 use crate::ram_monitor::{sample_current_process_ram, RamStats};
 use crate::storage::{sanitize_profile_name, Storage};
 use crate::win_native::{pick_any_file, pick_photo_file, read_clipboard_image_png, WinNotifier};
@@ -23,7 +23,7 @@ const ZALO_BLUE: Color32 = Color32::from_rgb(0, 104, 255);
 const ZALO_BLUE_DARK: Color32 = Color32::from_rgb(0, 82, 204);
 const ZALO_RAIL_ACTIVE: Color32 = Color32::from_rgb(0, 91, 224);
 const MAX_AVATAR_CACHE: usize = 150;
-const MAX_MEDIA_CACHE: usize = 40;
+const MAX_MEDIA_CACHE: usize = 160;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConvFilter {
@@ -103,8 +103,14 @@ pub struct ZaloNativeApp {
     media_textures: HashMap<String, (TextureHandle, Vec2)>,
     media_order: VecDeque<String>,
     requested_images: HashSet<String>,
+    failed_images: HashSet<String>,
     lvz_logo_frames: Vec<TextureHandle>,
     anim_start: Instant,
+
+    show_sticker_picker: bool,
+    active_sticker_cate: i64,
+    sticker_packs: HashMap<i64, Vec<StickerItem>>,
+    sticker_packs_loading: HashSet<i64>,
 
     search_query: String,
     conv_filter: ConvFilter,
@@ -165,8 +171,13 @@ impl ZaloNativeApp {
             media_textures: HashMap::new(),
             media_order: VecDeque::new(),
             requested_images: HashSet::new(),
+            failed_images: HashSet::new(),
             lvz_logo_frames,
             anim_start: Instant::now(),
+            show_sticker_picker: false,
+            active_sticker_cate: 10130,
+            sticker_packs: HashMap::new(),
+            sticker_packs_loading: HashSet::new(),
             search_query: String::new(),
             conv_filter: ConvFilter::All,
             draft_text: String::new(),
@@ -207,7 +218,7 @@ impl ZaloNativeApp {
         let already = if is_avatar {
             self.avatar_textures.contains_key(clean)
         } else {
-            self.media_textures.contains_key(clean)
+            self.media_textures.contains_key(clean) || self.failed_images.contains(clean)
         };
         if already {
             return;
@@ -414,6 +425,7 @@ impl ZaloNativeApp {
                     is_avatar,
                 } => {
                     let color_img = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+                    self.failed_images.remove(&url);
                     if is_avatar {
                         let tex = ctx.load_texture(
                             format!("avt:{url}"),
@@ -445,6 +457,16 @@ impl ZaloNativeApp {
                         }
                     }
                 }
+                AppEvent::ImageFailed { url } => {
+                    self.failed_images.insert(url);
+                }
+                AppEvent::StickerPackLoaded { cate_id, items } => {
+                    self.sticker_packs_loading.remove(&cate_id);
+                    for item in items.iter().take(36) {
+                        self.request_image_once(&item.preview_url, false);
+                    }
+                    self.sticker_packs.insert(cate_id, items);
+                }
                 AppEvent::WsStatusChanged(st) => {
                     self.ws_status = st;
                 }
@@ -458,6 +480,10 @@ impl ZaloNativeApp {
                     self.sync_status.clear();
                     self.reply_target = None;
                     self.staged_photo = None;
+                    self.show_sticker_picker = false;
+                    self.sticker_packs.clear();
+                    self.sticker_packs_loading.clear();
+                    self.failed_images.clear();
                 }
             }
         }
@@ -1396,7 +1422,8 @@ impl ZaloNativeApp {
                 };
 
                 let extra_composer_h = if self.reply_target.is_some() { 36.0 } else { 0.0 }
-                    + if self.staged_photo.is_some() { 84.0 } else { 0.0 };
+                    + if self.staged_photo.is_some() { 84.0 } else { 0.0 }
+                    + if self.show_sticker_picker { 215.0 } else { 0.0 };
                 let composer_height = 104.0 + extra_composer_h;
                 let avail_h = (ui.available_height() - composer_height).max(120.0);
 
@@ -1426,6 +1453,7 @@ impl ZaloNativeApp {
                         for m in &msgs {
                             if !m.thumb_url.is_empty()
                                 && !self.media_textures.contains_key(&m.thumb_url)
+                                && !self.failed_images.contains(&m.thumb_url)
                             {
                                 to_fetch_media.push(m.thumb_url.clone());
                             }
@@ -1482,10 +1510,129 @@ impl ZaloNativeApp {
                                     self.send_error = Some("Clipboard hiện chưa có ảnh".to_string());
                                 }
                             }
+                            if ui
+                                .button(if self.show_sticker_picker { "Đóng Sticker" } else { "Sticker" })
+                                .on_hover_text("Chọn và gửi sticker Zalo")
+                                .clicked()
+                            {
+                                self.show_sticker_picker = !self.show_sticker_picker;
+                                if self.show_sticker_picker
+                                    && !self.sticker_packs.contains_key(&self.active_sticker_cate)
+                                    && !self.sticker_packs_loading.contains(&self.active_sticker_cate)
+                                {
+                                    self.sticker_packs_loading.insert(self.active_sticker_cate);
+                                    let _ = self.worker.tx.send(UiCommand::LoadStickerPack {
+                                        cate_id: self.active_sticker_cate,
+                                    });
+                                }
+                            }
                             if ui.button("Đồng bộ lại").clicked() {
                                 let _ = self.worker.tx.send(UiCommand::RefreshConversations);
                             }
                         });
+
+                        if self.show_sticker_picker {
+                            ui.add_space(4.0);
+                            let active_cate = self.active_sticker_cate;
+                            let packs = [(10130i64, "Bộ 1"), (10302, "Bộ 2"), (10047, "Bộ 3"), (14, "Động")];
+                            let mut switch_cate: Option<i64> = None;
+                            let mut clicked_sticker: Option<StickerItem> = None;
+
+                            Frame::new()
+                                .fill(if self.dark_mode {
+                                    Color32::from_rgb(30, 36, 46)
+                                } else {
+                                    Color32::from_rgb(245, 248, 253)
+                                })
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        for (cid, label) in packs {
+                                            if ui.selectable_label(active_cate == cid, label).clicked() {
+                                                switch_cate = Some(cid);
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(4.0);
+                                    let is_loading = self.sticker_packs_loading.contains(&active_cate);
+                                    let items = self.sticker_packs.get(&active_cate).cloned();
+                                    ScrollArea::vertical()
+                                        .id_salt(("sticker-picker-scroll", active_cate))
+                                        .max_height(155.0)
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            if is_loading && items.is_none() {
+                                                ui.horizontal(|ui| {
+                                                    ui.spinner();
+                                                    ui.label(RichText::new("Đang tải bộ sticker...").size(12.0));
+                                                });
+                                            } else if let Some(list) = items {
+                                                if list.is_empty() {
+                                                    ui.label(RichText::new("Không có sticker trong bộ này").size(12.0).color(text_muted));
+                                                } else {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        for item in list.iter().take(36) {
+                                                            if !self.media_textures.contains_key(&item.preview_url)
+                                                                && !self.failed_images.contains(&item.preview_url)
+                                                            {
+                                                                to_fetch_media.push(item.preview_url.clone());
+                                                            }
+                                                            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::click());
+                                                            if resp.hovered() {
+                                                                ui.painter().rect_filled(
+                                                                    rect,
+                                                                    CornerRadius::same(6),
+                                                                    Color32::from_rgba_unmultiplied(0, 104, 255, 28),
+                                                                );
+                                                            }
+                                                            if let Some((tex, _)) = self.media_textures.get(&item.preview_url) {
+                                                                ui.painter().image(
+                                                                    tex.id(),
+                                                                    rect.shrink(3.0),
+                                                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                                    Color32::WHITE,
+                                                                );
+                                                            } else {
+                                                                ui.painter().rect_stroke(
+                                                                    rect.shrink(4.0),
+                                                                    CornerRadius::same(6),
+                                                                    Stroke::new(1.0_f32, text_muted),
+                                                                    egui::StrokeKind::Middle,
+                                                                );
+                                                            }
+                                                            if resp.clicked() {
+                                                                clicked_sticker = Some(item.clone());
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        });
+                                });
+
+                            if let Some(cid) = switch_cate {
+                                self.active_sticker_cate = cid;
+                                if !self.sticker_packs.contains_key(&cid)
+                                    && !self.sticker_packs_loading.contains(&cid)
+                                {
+                                    self.sticker_packs_loading.insert(cid);
+                                    let _ = self.worker.tx.send(UiCommand::LoadStickerPack { cate_id: cid });
+                                }
+                            }
+                            if let Some(st_item) = clicked_sticker {
+                                let _ = self.worker.tx.send(UiCommand::SendSticker {
+                                    conv_id: conv.id.clone(),
+                                    peer_id: conv.peer_id.clone(),
+                                    is_group: conv.is_group,
+                                    sticker_id: st_item.id,
+                                    cate_id: if st_item.cate_id > 0 { st_item.cate_id } else { active_cate },
+                                    stype: st_item.stype,
+                                    preview_url: st_item.preview_url,
+                                });
+                                self.show_sticker_picker = false;
+                            }
+                        }
 
                         if let Some(target) = self.reply_target.clone() {
                             ui.add_space(4.0);
@@ -1713,19 +1860,94 @@ impl ZaloNativeApp {
                                 });
                             ui.add_space(3.0);
                         }
-                        if !m.thumb_url.is_empty() {
+                        if m.msg_type == "chat.sticker" {
                             if let Some((tex, sz)) = self.media_textures.get(&m.thumb_url) {
-                                let max_w = 240.0_f32;
-                                let scale = (max_w / sz.x.max(1.0)).min(1.0);
-                                ui.image((tex.id(), *sz * scale));
+                                let (_, frames, dur_ms) = parse_sprite_meta(&m.thumb_url);
+                                let frames_f = frames.max(1) as f32;
+                                let frame_w = sz.x / frames_f;
+                                let scale = (130.0_f32 / sz.y.max(1.0)).min(1.0);
+                                let disp = Vec2::new(frame_w * scale, sz.y * scale);
+                                let (rect, _) = ui.allocate_exact_size(disp, Sense::hover());
+                                if frames > 1 {
+                                    let frame_ms = (dur_ms as u128).clamp(80, 1000);
+                                    let idx = ((self.anim_start.elapsed().as_millis() / frame_ms) as usize)
+                                        % (frames as usize);
+                                    let u0 = idx as f32 / frames_f;
+                                    let u1 = (idx + 1) as f32 / frames_f;
+                                    ui.painter().image(
+                                        tex.id(),
+                                        rect,
+                                        Rect::from_min_max(Pos2::new(u0, 0.0), Pos2::new(u1, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                    ui.ctx()
+                                        .request_repaint_after(std::time::Duration::from_millis(frame_ms as u64));
+                                } else {
+                                    ui.painter().image(
+                                        tex.id(),
+                                        rect,
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                }
                                 ui.add_space(4.0);
+                            } else if !m.thumb_url.is_empty() && self.failed_images.contains(&m.thumb_url) {
+                                ui.label(
+                                    RichText::new("[Sticker — không tải được ảnh]")
+                                        .size(12.5)
+                                        .color(text_muted),
+                                );
+                            } else if !m.thumb_url.is_empty() {
+                                ui.label(
+                                    RichText::new("Đang tải sticker...")
+                                        .size(12.0)
+                                        .color(text_muted),
+                                );
+                            } else {
+                                ui.label(RichText::new(&m.content).size(13.5).color(content_color));
+                            }
+                        } else {
+                            let mut hide_default_photo_label = false;
+                            if !m.thumb_url.is_empty() {
+                                if let Some((tex, sz)) = self.media_textures.get(&m.thumb_url) {
+                                    let max_w = 240.0_f32;
+                                    let scale = (max_w / sz.x.max(1.0)).min(1.0);
+                                    ui.image((tex.id(), *sz * scale));
+                                    ui.add_space(4.0);
+                                    if m.msg_type == "chat.photo" && m.content == "[Hình ảnh]" {
+                                        hide_default_photo_label = true;
+                                    }
+                                } else if self.failed_images.contains(&m.thumb_url) {
+                                    ui.label(
+                                        RichText::new("[Không tải được ảnh xem trước]")
+                                            .size(11.5)
+                                            .color(text_muted),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new("Đang tải ảnh...")
+                                            .size(11.5)
+                                            .color(text_muted),
+                                    );
+                                }
+                            }
+                            if !hide_default_photo_label {
+                                ui.label(RichText::new(&m.content).size(13.5).color(content_color));
                             }
                         }
-                        ui.label(RichText::new(&m.content).size(13.5).color(content_color));
 
-                        if !m.file_url.is_empty() {
+                        if !m.file_url.is_empty() && m.msg_type != "chat.sticker" {
+                            let btn_label = match m.msg_type.as_str() {
+                                "chat.photo" | "chat.doodle" => "Mở ảnh gốc",
+                                "chat.video.msg" | "chat.video.live.msg" => "Mở video",
+                                "chat.voice" => "Nghe tin nhắn thoại",
+                                "chat.gif" => "Mở GIF gốc",
+                                "chat.location.new" => "Mở bản đồ",
+                                "chat.recommended" => "Mở liên kết",
+                                _ => "Mở / Tải tệp",
+                            };
                             if ui
-                                .small_button("Mở tệp / ảnh gốc")
+                                .small_button(btn_label)
                                 .on_hover_text(&m.file_url)
                                 .clicked()
                             {

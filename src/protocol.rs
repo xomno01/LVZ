@@ -12,14 +12,16 @@
 use crate::config::{
     ws_cmd, ws_sub, API_TYPE, API_VERSION, AUTH_DOMAIN, DEFAULT_CHAT_DOMAIN,
     DEFAULT_CONVERSATION_DOMAIN, DEFAULT_FILE_DOMAIN, DEFAULT_GROUP_CLOUD_DOMAIN,
-    DEFAULT_GROUP_DOMAIN, DEFAULT_PROFILE_DOMAIN, DEFAULT_REACTION_DOMAIN, USER_AGENT,
+    DEFAULT_GROUP_DOMAIN, DEFAULT_PROFILE_DOMAIN, DEFAULT_REACTION_DOMAIN,
+    DEFAULT_STICKER_DOMAIN, USER_AGENT,
 };
 use crate::crypto::{
     random_hex, session_decode_aes, session_encode_aes, ws_build_frame,
     ws_decrypt_and_decompress, ws_parse_header, ParamsEncryptor,
 };
 use crate::models::{
-    AppEvent, AuthPhase, ChatMessage, Conversation, QrData, SessionInfo, UiCommand, WsStatus,
+    AppEvent, AuthPhase, ChatMessage, Conversation, QrData, SessionInfo, StickerItem, UiCommand,
+    WsStatus,
 };
 use crate::storage::Storage;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -250,6 +252,75 @@ pub fn resize_media_rgba(img: DynamicImage, max_dim: u32) -> (usize, usize, Vec<
     (rgba.width() as usize, rgba.height() as usize, rgba.into_raw())
 }
 
+pub fn parse_sprite_meta(url: &str) -> (&str, u32, u32) {
+    let Some((base, frag)) = url.split_once('#') else {
+        return (url, 1, 0);
+    };
+    let mut frames = 1u32;
+    let mut dur = 0u32;
+    for part in frag.split('&') {
+        if let Some(v) = part.strip_prefix("frames=") {
+            if let Ok(n) = v.parse::<u32>() {
+                frames = n.clamp(1, 64);
+            }
+        } else if let Some(v) = part.strip_prefix("dur=") {
+            if let Ok(d) = v.parse::<u32>() {
+                dur = d;
+            }
+        }
+    }
+    (base, frames, dur)
+}
+
+pub fn resize_sprite_rgba(img: DynamicImage, frames: u32) -> (usize, usize, Vec<u8>) {
+    let frames = frames.max(1);
+    let (w, h) = (img.width(), img.height());
+    let scaled = if h > 130 || w > 4096 {
+        let scale = (130.0 / h.max(1) as f32).min(4096.0 / w.max(1) as f32).min(1.0);
+        let new_w = ((w as f32 * scale).round() as u32).max(frames);
+        let new_h = ((h as f32 * scale).round() as u32).max(1);
+        img.resize_exact(new_w, new_h, FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = scaled.to_rgba8();
+    (rgba.width() as usize, rgba.height() as usize, rgba.into_raw())
+}
+
+fn normalize_media_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.starts_with("https://") || s.starts_with("http://") {
+        Some(s.to_string())
+    } else if s.starts_with("//") {
+        Some(format!("https:{s}"))
+    } else {
+        None
+    }
+}
+
+fn format_duration_ms(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    let total_secs = if ms > 1000 { ms / 1000 } else { ms };
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins}:{secs:02}")
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 pub struct WorkerHandle {
     pub tx: mpsc::UnboundedSender<UiCommand>,
 }
@@ -281,6 +352,7 @@ struct WorkerCtx {
     ws_cancel: Option<oneshot::Sender<()>>,
     img_sem: Arc<Semaphore>,
     img_inflight: Arc<Mutex<HashSet<String>>>,
+    sticker_cache: HashMap<i64, StickerItem>,
 }
 
 impl WorkerCtx {
@@ -370,6 +442,7 @@ async fn worker_main(
         ws_cancel: None,
         img_sem: Arc::new(Semaphore::new(6)),
         img_inflight: Arc::new(Mutex::new(HashSet::new())),
+        sticker_cache: HashMap::new(),
     };
 
     ctx.log(format!("[BOOT] LVZ initialized (imei={})", ctx.imei));
@@ -426,6 +499,17 @@ async fn worker_main(
                         if let Ok(st) = ctx.storage.lock() {
                             let _ = st.clear_unread(&conv_id);
                             if let Ok(msgs) = st.load_messages(&conv_id, 200) {
+                                let mut to_resolve = Vec::new();
+                                for m in &msgs {
+                                    if m.msg_type == "chat.sticker" && !m.thumb_url.contains("#frames=") {
+                                        if let Some(sid) = extract_sticker_id_from_url(&m.thumb_url) {
+                                            to_resolve.push((m.conv_id.clone(), m.msg_id.clone(), sid));
+                                        }
+                                    }
+                                }
+                                if !to_resolve.is_empty() {
+                                    let _ = internal_tx.send(InternalMsg::StickersDiscovered(to_resolve));
+                                }
                                 ctx.emit(AppEvent::MessagesLoaded { conv_id: conv_id.clone(), messages: msgs });
                             }
                         }
@@ -488,6 +572,16 @@ async fn worker_main(
                     UiCommand::SendFilePath { conv_id, peer_id, is_group, path } => {
                         if let Some(sess) = ctx.session.clone() {
                             handle_send_file(&ctx, &sess, conv_id, peer_id, is_group, path).await;
+                        }
+                    }
+                    UiCommand::LoadStickerPack { cate_id } => {
+                        if let Some(sess) = ctx.session.clone() {
+                            handle_load_sticker_pack(&mut ctx, &sess, cate_id).await;
+                        }
+                    }
+                    UiCommand::SendSticker { conv_id, peer_id, is_group, sticker_id, cate_id, stype, preview_url } => {
+                        if let Some(sess) = ctx.session.clone() {
+                            handle_send_sticker(&ctx, &sess, conv_id, peer_id, is_group, sticker_id, cate_id, stype, preview_url).await;
                         }
                     }
                     UiCommand::SendQuote { conv_id, peer_id, is_group, text, target } => {
@@ -571,6 +665,11 @@ async fn worker_main(
                             resolve_unknown_groups(&ctx, &sess, gids).await;
                         }
                     }
+                    InternalMsg::StickersDiscovered(stickers) => {
+                        if let Some(sess) = ctx.session.clone() {
+                            resolve_stickers_detail(&mut ctx, &sess, stickers).await;
+                        }
+                    }
                 }
             }
             else => break,
@@ -589,11 +688,13 @@ enum InternalMsg {
     QrFailed(String),
     UnknownUidsDiscovered(Vec<String>),
     UnknownGroupsDiscovered(Vec<String>),
+    StickersDiscovered(Vec<(String, String, i64)>),
 }
 
 fn spawn_image_fetch(ctx: &WorkerCtx, url: String, is_avatar: bool) {
     let clean = url.trim().to_string();
-    if clean.is_empty() || (!clean.starts_with("http://") && !clean.starts_with("https://")) {
+    let (http_url, _, _) = parse_sprite_meta(&clean);
+    if http_url.is_empty() || (!http_url.starts_with("http://") && !http_url.starts_with("https://")) {
         return;
     }
     let key = format!("{}:{}", if is_avatar { "avt" } else { "med" }, clean);
@@ -612,15 +713,22 @@ fn spawn_image_fetch(ctx: &WorkerCtx, url: String, is_avatar: bool) {
 
     tokio::spawn(async move {
         let _permit = sem.acquire_owned().await;
-        if let Ok((w, h, rgba)) = load_or_fetch_image(&http, &clean, is_avatar).await {
-            let _ = event_tx.send(AppEvent::ImageReady {
-                url: clean.clone(),
-                width: w,
-                height: h,
-                rgba,
-                is_avatar,
-            });
-            (repaint)();
+        match load_or_fetch_image(&http, &clean, is_avatar).await {
+            Ok((w, h, rgba)) => {
+                let _ = event_tx.send(AppEvent::ImageReady {
+                    url: clean.clone(),
+                    width: w,
+                    height: h,
+                    rgba,
+                    is_avatar,
+                });
+                (repaint)();
+            }
+            Err(err) => {
+                emit_log(&event_tx, &repaint, format!("[IMG] Failed {clean}: {err}"));
+                let _ = event_tx.send(AppEvent::ImageFailed { url: clean.clone() });
+                (repaint)();
+            }
         }
         if let Ok(mut set) = inflight.lock() {
             set.remove(&key);
@@ -633,9 +741,17 @@ async fn load_or_fetch_image(
     url: &str,
     is_avatar: bool,
 ) -> Result<(usize, usize, Vec<u8>), String> {
+    let (http_url, frames, _) = parse_sprite_meta(url);
     let cache_dir = Storage::data_dir().join("avatars");
     let hash = format!("{:x}", Md5::digest(url.as_bytes()));
-    let cache_path = cache_dir.join(format!("{hash}_{}.bin", if is_avatar { "a64" } else { "m260" }));
+    let suffix = if is_avatar {
+        "a64"
+    } else if frames > 1 {
+        "sp"
+    } else {
+        "m260"
+    };
+    let cache_path = cache_dir.join(format!("{hash}_{suffix}.bin"));
 
     if let Ok(raw_bin) = {
         let p = cache_path.clone();
@@ -653,7 +769,7 @@ async fn load_or_fetch_image(
     }
 
     let resp = http
-        .get(url)
+        .get(http_url)
         .timeout(Duration::from_secs(15))
         .send()
         .await
@@ -666,6 +782,8 @@ async fn load_or_fetch_image(
 
     let (w, h, rgba) = if is_avatar {
         make_circular_avatar_rgba(dyn_img, 64)
+    } else if frames > 1 {
+        resize_sprite_rgba(dyn_img, frames)
     } else {
         resize_media_rgba(dyn_img, 260)
     };
@@ -1327,7 +1445,7 @@ async fn sync_all_data(
 
     // 6. Preload last messages across recent conversations (/api/preloadconvers/get-last-msgs)
     match fetch_last_messages_preview(&ctx.http, session, &convs_for_preload, &ctx.event_tx, &ctx.repaint).await {
-        Ok(preloaded) => {
+        Ok((preloaded, sticker_refs)) => {
             ctx.log(format!("[SYNC] Preloaded {} recent messages", preloaded.len()));
             let mut touched_convs = HashSet::new();
             let mut unknown_uids = Vec::new();
@@ -1383,6 +1501,9 @@ async fn sync_all_data(
                 unknown_gids.sort();
                 unknown_gids.dedup();
                 let _ = internal_tx.send(InternalMsg::UnknownGroupsDiscovered(unknown_gids));
+            }
+            if !sticker_refs.is_empty() {
+                let _ = internal_tx.send(InternalMsg::StickersDiscovered(sticker_refs));
             }
         }
         Err(e) => ctx.log(format!("[SYNC] Preload last-msgs error: {e}")),
@@ -1586,7 +1707,7 @@ async fn fetch_last_messages_preview(
     convs: &[Conversation],
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     repaint: &Arc<dyn Fn() + Send + Sync>,
-) -> Result<Vec<ChatMessage>, String> {
+) -> Result<(Vec<ChatMessage>, Vec<(String, String, i64)>), String> {
     let domain = session.domain_for("conversation", DEFAULT_CONVERSATION_DOMAIN);
     let mut thread_map = serde_json::Map::new();
     for c in convs.iter().take(100) {
@@ -1632,10 +1753,10 @@ async fn fetch_last_messages_preview(
                 .map_err(|e| format!("get-last-msgs decrypt JSON err: {e}"))?
         }
         Some(other) => other.clone(),
-        None => return Ok(Vec::new()),
+        None => return Ok((Vec::new(), Vec::new())),
     };
 
-    let msgs = extract_messages_from_envelope(&dec_val, &session.uid, false);
+    let (msgs, sticker_refs) = extract_messages_from_envelope_with_meta(&dec_val, &session.uid, false);
     if msgs.is_empty() {
         let data_obj = dec_val.get("data").unwrap_or(&dec_val);
         let keys: Vec<String> = data_obj
@@ -1648,7 +1769,7 @@ async fn fetch_last_messages_preview(
             format!("[SYNC] get-last-msgs returned 0 msgs (keys={keys:?})"),
         );
     }
-    Ok(msgs)
+    Ok((msgs, sticker_refs))
 }
 
 async fn fetch_cloud_recent(
@@ -1708,7 +1829,7 @@ async fn fetch_cloud_recent(
         None => return Ok(Vec::new()),
     };
 
-    let mut msgs = extract_messages_from_envelope(&dec_val, &session.uid, is_group);
+    let (mut msgs, _) = extract_messages_from_envelope_with_meta(&dec_val, &session.uid, is_group);
     for m in &mut msgs {
         m.conv_id = conv_id.to_string();
     }
@@ -1871,6 +1992,200 @@ async fn resolve_unknown_groups(ctx: &WorkerCtx, session: &SessionInfo, gids: Ve
             spawn_image_fetch(ctx, avatar, true);
         }
     }
+}
+
+fn parse_sticker_item_json(obj: &Value) -> Option<StickerItem> {
+    let id = obj.get("id").and_then(val_to_i64).filter(|&v| v > 0)?;
+    let cate_id = obj
+        .get("cateId")
+        .or_else(|| obj.get("catId"))
+        .and_then(val_to_i64)
+        .unwrap_or(0);
+    let stype = obj.get("type").and_then(val_to_i64).unwrap_or(7) as i32;
+    let total_frames = obj
+        .get("totalFrames")
+        .and_then(val_to_i64)
+        .unwrap_or(1)
+        .clamp(1, 64) as u32;
+    let duration_ms = obj
+        .get("duration")
+        .and_then(val_to_i64)
+        .unwrap_or(300)
+        .clamp(50, 5000) as u32;
+    let preview_url = obj
+        .get("stickerUrl")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_media_url)
+        .unwrap_or_else(|| format!("https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid={id}&size=130"));
+    let sprite_url = obj
+        .get("stickerSpriteUrl")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_media_url)
+        .unwrap_or_default();
+    Some(StickerItem {
+        id,
+        cate_id,
+        stype,
+        preview_url,
+        sprite_url,
+        total_frames,
+        duration_ms,
+    })
+}
+
+fn sticker_display_url(item: &StickerItem) -> String {
+    if item.total_frames > 1 && !item.sprite_url.is_empty() {
+        format!(
+            "{}#frames={}&dur={}",
+            item.sprite_url, item.total_frames, item.duration_ms
+        )
+    } else {
+        item.preview_url.clone()
+    }
+}
+
+fn extract_sticker_id_from_url(url: &str) -> Option<i64> {
+    let idx = url.find("eid=")?;
+    let rest = &url[idx + 4..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<i64>().ok().filter(|&v| v > 0)
+}
+
+async fn resolve_stickers_detail(
+    ctx: &mut WorkerCtx,
+    session: &SessionInfo,
+    stickers: Vec<(String, String, i64)>,
+) {
+    let domain = session.domain_for("sticker", DEFAULT_STICKER_DOMAIN);
+    let url = format!("{domain}/api/message/sticker/sticker_detail");
+
+    let mut seen = HashSet::new();
+    for (conv_id, msg_id, sid) in stickers {
+        if sid <= 0 || !seen.insert((conv_id.clone(), msg_id.clone(), sid)) {
+            continue;
+        }
+        let item = if let Some(cached) = ctx.sticker_cache.get(&sid) {
+            cached.clone()
+        } else {
+            let Ok(enc) = session_encode_aes(&session.zpw_enk, &json!({ "sid": sid }).to_string()) else {
+                continue;
+            };
+            let Ok(resp) = ctx
+                .http
+                .get(&url)
+                .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+                .query(&[
+                    ("zpw_ver", API_VERSION.to_string()),
+                    ("zpw_type", API_TYPE.to_string()),
+                    ("params", enc),
+                ])
+                .send()
+                .await
+            else {
+                continue;
+            };
+            let body = resp.text().await.unwrap_or_default();
+            let Ok(root) = serde_json::from_str::<Value>(&body) else { continue };
+            if root.get("error_code").and_then(val_to_i64).unwrap_or(-1) != 0 {
+                continue;
+            }
+            let dec_val = match root.get("data") {
+                Some(Value::String(s)) => match session_decode_aes(&session.zpw_enk, s) {
+                    Ok(dec) => serde_json::from_str::<Value>(&dec).unwrap_or(Value::Null),
+                    Err(_) => Value::Null,
+                },
+                Some(other) => other.clone(),
+                None => Value::Null,
+            };
+            let d = dec_val.get("data").unwrap_or(&dec_val);
+            let Some(parsed) = parse_sticker_item_json(d) else { continue };
+            ctx.sticker_cache.insert(sid, parsed.clone());
+            parsed
+        };
+
+        let resolved_url = sticker_display_url(&item);
+        if let Ok(st) = ctx.storage.lock() {
+            if let Some(updated) = st.update_message_thumb(&conv_id, &msg_id, &resolved_url) {
+                ctx.emit(AppEvent::MessageUpdated(updated));
+            }
+        }
+        spawn_image_fetch(ctx, resolved_url, false);
+    }
+}
+
+async fn handle_load_sticker_pack(ctx: &mut WorkerCtx, session: &SessionInfo, cate_id: i64) {
+    let domain = session.domain_for("sticker", DEFAULT_STICKER_DOMAIN);
+    let url = format!("{domain}/api/message/sticker/category/sticker_detail");
+    let payload = json!({ "cid": cate_id.to_string() });
+    let Ok(enc) = session_encode_aes(&session.zpw_enk, &payload.to_string()) else {
+        return;
+    };
+    let resp = match ctx
+        .http
+        .get(&url)
+        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+        .query(&[
+            ("zpw_ver", API_VERSION.to_string()),
+            ("zpw_type", API_TYPE.to_string()),
+            ("params", enc),
+        ])
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            ctx.log(format!("[STICKER] Pack {cate_id} HTTP err: {e}"));
+            ctx.emit(AppEvent::StickerPackLoaded {
+                cate_id,
+                items: Vec::new(),
+            });
+            return;
+        }
+    };
+    let body = resp.text().await.unwrap_or_default();
+    let root: Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            ctx.log(format!("[STICKER] Pack {cate_id} JSON err: {e}"));
+            ctx.emit(AppEvent::StickerPackLoaded {
+                cate_id,
+                items: Vec::new(),
+            });
+            return;
+        }
+    };
+    let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
+    if ec != 0 {
+        ctx.log(format!("[STICKER] Pack {cate_id} error_code={ec}"));
+        ctx.emit(AppEvent::StickerPackLoaded {
+            cate_id,
+            items: Vec::new(),
+        });
+        return;
+    }
+    let dec_val = match root.get("data") {
+        Some(Value::String(s)) => match session_decode_aes(&session.zpw_enk, s) {
+            Ok(dec) => serde_json::from_str::<Value>(&dec).unwrap_or(Value::Null),
+            Err(_) => Value::Null,
+        },
+        Some(other) => other.clone(),
+        None => Value::Null,
+    };
+    let arr_opt = dec_val
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| dec_val.as_array());
+    let mut items = Vec::new();
+    if let Some(arr) = arr_opt {
+        for entry in arr {
+            if let Some(item) = parse_sticker_item_json(entry) {
+                ctx.sticker_cache.insert(item.id, item.clone());
+                items.push(item);
+            }
+        }
+    }
+    ctx.log(format!("[STICKER] Loaded {} stickers for pack {cate_id}", items.len()));
+    ctx.emit(AppEvent::StickerPackLoaded { cate_id, items });
 }
 
 async fn fetch_friends(
@@ -2851,6 +3166,106 @@ fn map_msg_type_code(msg_type: &str) -> i32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn handle_send_sticker(
+    ctx: &WorkerCtx,
+    session: &SessionInfo,
+    conv_id: String,
+    peer_id: String,
+    is_group: bool,
+    sticker_id: i64,
+    cate_id: i64,
+    stype: i32,
+    preview_url: String,
+) {
+    let client_id = now_ms();
+    let (url, payload) = if is_group {
+        let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
+        (
+            format!("{domain}/api/group/sticker?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            json!({
+                "grid": peer_id,
+                "stickerId": sticker_id,
+                "cateId": cate_id,
+                "type": stype,
+                "clientId": client_id,
+                "imei": session.imei,
+                "zsource": 704
+            }),
+        )
+    } else {
+        let domain = session.domain_for("chat", DEFAULT_CHAT_DOMAIN);
+        (
+            format!("{domain}/api/message/sticker?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            json!({
+                "toid": peer_id,
+                "stickerId": sticker_id,
+                "cateId": cate_id,
+                "type": stype,
+                "clientId": client_id,
+                "imei": session.imei,
+                "zsource": 704
+            }),
+        )
+    };
+
+    match post_form_encrypted(&ctx.http, session, &url, &payload).await {
+        Ok(dec) => {
+            let msg_id = dec
+                .get("msgId")
+                .or_else(|| dec.get("data").and_then(|d| d.get("msgId")))
+                .map(val_to_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("local-stk-{client_id}"));
+            let thumb_url = ctx
+                .sticker_cache
+                .get(&sticker_id)
+                .map(sticker_display_url)
+                .unwrap_or_else(|| {
+                    if !preview_url.is_empty() {
+                        preview_url
+                    } else {
+                        format!("https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid={sticker_id}&size=130")
+                    }
+                });
+            let msg = ChatMessage {
+                msg_id,
+                cli_msg_id: client_id.to_string(),
+                conv_id: conv_id.clone(),
+                sender_id: session.uid.clone(),
+                sender_name: session.display_name.clone(),
+                content: "[Sticker]".to_string(),
+                thumb_url: thumb_url.clone(),
+                file_url: String::new(),
+                quote_preview: String::new(),
+                reactions: String::new(),
+                timestamp_ms: client_id,
+                is_self: true,
+                msg_type: "chat.sticker".to_string(),
+            };
+            if let Ok(st) = ctx.storage.lock() {
+                let _ = st.insert_message(&msg);
+                let _ = st.update_conversation_preview(
+                    &conv_id,
+                    &peer_id,
+                    &peer_id,
+                    is_group,
+                    "[Sticker]",
+                    client_id,
+                    0,
+                );
+            }
+            spawn_image_fetch(ctx, thumb_url, false);
+            ctx.log(format!("[STICKER] Sent id={sticker_id} to {conv_id}"));
+            ctx.emit(AppEvent::MessageSent(msg));
+        }
+        Err(error) => {
+            ctx.log(format!("[STICKER] Send failed: {error}"));
+            ctx.emit(AppEvent::SendFailed { conv_id, error });
+        }
+    }
+}
+
 fn reaction_icon_to_emoji(r_icon: &str, r_type: i32) -> &'static str {
     match r_type {
         5 | 10 => "❤️",
@@ -3250,41 +3665,36 @@ fn process_control_frame(
     }
 }
 
-fn extract_messages_from_envelope(
+fn extract_messages_from_envelope_with_meta(
     envelope: &Value,
     self_uid: &str,
     default_is_group: bool,
-) -> Vec<ChatMessage> {
+) -> (Vec<ChatMessage>, Vec<(String, String, i64)>) {
     let payload_root = envelope.get("data").unwrap_or(envelope);
     let mut extracted = Vec::new();
+    let mut sticker_refs = Vec::new();
 
-    if let Some(arr) = payload_root.get("msgs").and_then(|v| v.as_array()) {
-        for item in arr {
-            if let Some(m) = parse_ws_msg(item, false, self_uid) {
-                extracted.push(m);
-            }
-        }
-    }
-    if let Some(arr) = payload_root.get("groupMsgs").and_then(|v| v.as_array()) {
-        for item in arr {
-            if let Some(m) = parse_ws_msg(item, true, self_uid) {
-                extracted.push(m);
-            }
-        }
-    }
-    if let Some(arr) = payload_root.get("pageMsgs").and_then(|v| v.as_array()) {
-        for item in arr {
-            if let Some(m) = parse_ws_msg(item, false, self_uid) {
-                extracted.push(m);
+    for (key, is_grp) in [("msgs", false), ("groupMsgs", true), ("pageMsgs", false)] {
+        if let Some(arr) = payload_root.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some((m, sid_opt)) = parse_ws_msg_with_meta(item, is_grp, self_uid) {
+                    if let Some(sid) = sid_opt.filter(|&v| v > 0) {
+                        sticker_refs.push((m.conv_id.clone(), m.msg_id.clone(), sid));
+                    }
+                    extracted.push(m);
+                }
             }
         }
     }
     if extracted.is_empty() && payload_root.get("content").is_some() {
-        if let Some(m) = parse_ws_msg(payload_root, default_is_group, self_uid) {
+        if let Some((m, sid_opt)) = parse_ws_msg_with_meta(payload_root, default_is_group, self_uid) {
+            if let Some(sid) = sid_opt.filter(|&v| v > 0) {
+                sticker_refs.push((m.conv_id.clone(), m.msg_id.clone(), sid));
+            }
             extracted.push(m);
         }
     }
-    extracted
+    (extracted, sticker_refs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3314,7 +3724,8 @@ fn process_incoming_push(
         })
         .unwrap_or(false);
 
-    let extracted = extract_messages_from_envelope(&inner_data, &session.uid, cmd == ws_cmd::PUSH_MSG_GROUP);
+    let (extracted, sticker_refs) =
+        extract_messages_from_envelope_with_meta(&inner_data, &session.uid, cmd == ws_cmd::PUSH_MSG_GROUP);
     if !extracted.is_empty() {
         emit_log(
             event_tx,
@@ -3391,6 +3802,9 @@ fn process_incoming_push(
         unknown_gids.dedup();
         let _ = internal_tx.send(InternalMsg::UnknownGroupsDiscovered(unknown_gids));
     }
+    if !sticker_refs.is_empty() {
+        let _ = internal_tx.send(InternalMsg::StickersDiscovered(sticker_refs));
+    }
 
     PushMeta {
         last_action_id,
@@ -3398,7 +3812,16 @@ fn process_incoming_push(
     }
 }
 
+#[allow(dead_code)]
 pub fn parse_ws_msg(item: &Value, is_group: bool, self_uid: &str) -> Option<ChatMessage> {
+    parse_ws_msg_with_meta(item, is_group, self_uid).map(|(m, _)| m)
+}
+
+pub fn parse_ws_msg_with_meta(
+    item: &Value,
+    is_group: bool,
+    self_uid: &str,
+) -> Option<(ChatMessage, Option<i64>)> {
     let uid_from = item.get("uidFrom").map(val_to_str).unwrap_or_default();
     let id_to = item.get("idTo").map(val_to_str).unwrap_or_default();
     let is_self = uid_from == "0" || uid_from == self_uid;
@@ -3434,7 +3857,8 @@ pub fn parse_ws_msg(item: &Value, is_group: bool, self_uid: &str) -> Option<Chat
         .unwrap_or("webchat")
         .to_string();
 
-    let (content, thumb_url, file_url) = parse_rich_content(item.get("content"), &msg_type);
+    let (content, thumb_url, file_url, sticker_id) =
+        parse_rich_content(item.get("content"), &msg_type);
 
     let quote_preview = item
         .get("quote")
@@ -3458,7 +3882,7 @@ pub fn parse_ws_msg(item: &Value, is_group: bool, self_uid: &str) -> Option<Chat
         .unwrap_or("")
         .to_string();
 
-    Some(ChatMessage {
+    let msg = ChatMessage {
         msg_id,
         cli_msg_id,
         conv_id,
@@ -3476,10 +3900,33 @@ pub fn parse_ws_msg(item: &Value, is_group: bool, self_uid: &str) -> Option<Chat
         timestamp_ms,
         is_self,
         msg_type,
-    })
+    };
+    Some((msg, sticker_id))
 }
 
-fn parse_rich_content(raw_content: Option<&Value>, msg_type: &str) -> (String, String, String) {
+fn first_valid_url(obj: &Value, keys: &[&str]) -> String {
+    for &k in keys {
+        if let Some(raw) = obj.get(k).and_then(|v| v.as_str()) {
+            if let Some(clean) = normalize_media_url(raw) {
+                return clean;
+            }
+        }
+    }
+    String::new()
+}
+
+fn parse_nested_params(obj: &Value) -> Option<Value> {
+    match obj.get("params") {
+        Some(Value::Object(_)) => obj.get("params").cloned(),
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s.trim()).ok(),
+        _ => None,
+    }
+}
+
+fn parse_rich_content(
+    raw_content: Option<&Value>,
+    msg_type: &str,
+) -> (String, String, String, Option<i64>) {
     let parsed_obj: Option<Value> = match raw_content {
         Some(Value::Object(_)) => raw_content.cloned(),
         Some(Value::String(s)) => {
@@ -3487,35 +3934,17 @@ fn parse_rich_content(raw_content: Option<&Value>, msg_type: &str) -> (String, S
             if trimmed.starts_with('{') {
                 serde_json::from_str::<Value>(trimmed).ok()
             } else {
-                return (s.clone(), String::new(), String::new());
+                return (s.clone(), String::new(), String::new(), None);
             }
         }
         _ => None,
     };
 
     let Some(obj) = parsed_obj else {
-        return (format!("[{msg_type}]"), String::new(), String::new());
+        return (format!("[{msg_type}]"), String::new(), String::new(), None);
     };
 
-    let thumb_url = obj
-        .get("thumb")
-        .or_else(|| obj.get("hdThumb"))
-        .or_else(|| obj.get("href"))
-        .and_then(|v| v.as_str())
-        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-        .unwrap_or("")
-        .to_string();
-
-    let file_url = obj
-        .get("href")
-        .or_else(|| obj.get("hdUrl"))
-        .or_else(|| obj.get("normalUrl"))
-        .or_else(|| obj.get("thumb"))
-        .and_then(|v| v.as_str())
-        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-        .unwrap_or(&thumb_url)
-        .to_string();
-
+    let params_val = parse_nested_params(&obj);
     let title = obj
         .get("title")
         .or_else(|| obj.get("description"))
@@ -3523,29 +3952,168 @@ fn parse_rich_content(raw_content: Option<&Value>, msg_type: &str) -> (String, S
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    if msg_type == "chat.sticker" {
+        let sid = obj
+            .get("id")
+            .or_else(|| obj.get("stickerId"))
+            .and_then(val_to_i64)
+            .filter(|&v| v > 0);
+        let inline_sprite = first_valid_url(&obj, &["stickerSpriteUrl"]);
+        let inline_thumb = if !inline_sprite.is_empty() {
+            let frames = obj.get("totalFrames").and_then(val_to_i64).unwrap_or(1);
+            let dur = obj.get("duration").and_then(val_to_i64).unwrap_or(300);
+            if frames > 1 {
+                format!("{inline_sprite}#frames={frames}&dur={dur}")
+            } else {
+                inline_sprite
+            }
+        } else {
+            first_valid_url(&obj, &["stickerUrl", "stickerWebpUrl", "thumb", "thumbUrl", "href"])
+        };
+        let thumb_url = if !inline_thumb.is_empty() {
+            inline_thumb
+        } else if let Some(id) = sid {
+            format!("https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid={id}&size=130")
+        } else {
+            String::new()
+        };
+        return ("[Sticker]".to_string(), thumb_url, String::new(), sid);
+    }
+
+    if matches!(msg_type, "chat.undo" | "chat.delete" | "chat.delete.everyone") {
+        let label = if msg_type == "chat.undo" {
+            "[Tin nhắn đã thu hồi]"
+        } else {
+            "[Tin nhắn đã xóa]"
+        };
+        return (label.to_string(), String::new(), String::new(), None);
+    }
+
+    let thumb_url = first_valid_url(
+        &obj,
+        &["thumb", "thumbUrl", "hdThumb", "normalUrl", "oriUrl", "href"],
+    );
+    let mut file_url = first_valid_url(
+        &obj,
+        &["hdUrl", "oriUrl", "href", "normalUrl", "thumb", "thumbUrl"],
+    );
+    if file_url.is_empty() {
+        file_url = thumb_url.clone();
+    }
+
+    let duration_str = params_val
+        .as_ref()
+        .and_then(|p| p.get("duration"))
+        .and_then(val_to_i64)
+        .map(format_duration_ms)
+        .unwrap_or_default();
+
     let text = match msg_type {
-        "chat.photo" => match title {
+        "chat.photo" | "chat.doodle" => match title {
             Some(t) => format!("[Hình ảnh] {t}"),
             None => "[Hình ảnh]".to_string(),
         },
-        "chat.video.msg" => match title {
-            Some(t) => format!("[Video] {t}"),
-            None => "[Video]".to_string(),
+        "chat.gif" => match title {
+            Some(t) => format!("[GIF] {t}"),
+            None => "[GIF]".to_string(),
         },
-        "chat.sticker" | "chat.gif" => "[Sticker]".to_string(),
-        "chat.voice" => "[Tin nhắn thoại]".to_string(),
-        "share.file" => match title {
-            Some(t) => format!("[File] {t}"),
-            None => "[File đính kèm]".to_string(),
+        "chat.video.msg" | "chat.video.live.msg" => {
+            let head = if duration_str.is_empty() {
+                "[Video]".to_string()
+            } else {
+                format!("[Video • {duration_str}]")
+            };
+            match title {
+                Some(t) => format!("{head} {t}"),
+                None => head,
+            }
+        }
+        "chat.voice" => {
+            if duration_str.is_empty() {
+                "[Tin nhắn thoại]".to_string()
+            } else {
+                format!("[Tin nhắn thoại • {duration_str}]")
+            }
+        }
+        "share.file" => {
+            let fsize = params_val
+                .as_ref()
+                .and_then(|p| p.get("fileSize").or_else(|| p.get("size")))
+                .and_then(val_to_i64)
+                .filter(|&v| v > 0)
+                .map(|v| format_file_size(v as u64))
+                .unwrap_or_default();
+            match (title, fsize.is_empty()) {
+                (Some(t), false) => format!("[File] {t} ({fsize})"),
+                (Some(t), true) => format!("[File] {t}"),
+                (None, false) => format!("[File đính kèm] ({fsize})"),
+                (None, true) => "[File đính kèm]".to_string(),
+            }
+        }
+        "chat.location.new" => {
+            let lat = obj
+                .get("lat")
+                .or_else(|| obj.get("latitude"))
+                .or_else(|| params_val.as_ref().and_then(|p| p.get("latitude").or_else(|| p.get("lat"))))
+                .and_then(|v| v.as_f64());
+            let lon = obj
+                .get("lo")
+                .or_else(|| obj.get("longitude"))
+                .or_else(|| params_val.as_ref().and_then(|p| p.get("longitude").or_else(|| p.get("lo"))))
+                .and_then(|v| v.as_f64());
+            if let (Some(la), Some(lo)) = (lat, lon) {
+                file_url = format!("https://maps.google.com/?q={la},{lo}");
+            }
+            match title {
+                Some(t) => format!("[Vị trí] {t}"),
+                None => "[Vị trí]".to_string(),
+            }
+        }
+        "chat.recommended" => {
+            let action = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            if action.contains("call") {
+                if action.contains("miss") {
+                    "[Cuộc gọi nhỡ]".to_string()
+                } else {
+                    "[Cuộc gọi]".to_string()
+                }
+            } else if action.contains("user") || action.contains("phone") {
+                match title {
+                    Some(t) => format!("[Danh thiếp] {t}"),
+                    None => "[Danh thiếp]".to_string(),
+                }
+            } else {
+                let desc = obj
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match (title, desc) {
+                    (Some(t), Some(d)) if t != d => format!("[Liên kết] {t}\n{d}"),
+                    (Some(t), _) => format!("[Liên kết] {t}"),
+                    _ => "[Thẻ chia sẻ]".to_string(),
+                }
+            }
+        }
+        "chat.ecard" => match title {
+            Some(t) => format!("[Thiệp chúc] {t}"),
+            None => "[Thiệp chúc]".to_string(),
         },
-        "chat.undo" => "[Tin nhắn đã thu hồi]".to_string(),
+        "group.poll" => match title {
+            Some(t) => format!("[Bình chọn] {t}"),
+            None => "[Bình chọn nhóm]".to_string(),
+        },
+        "chat.todo" => match title {
+            Some(t) => format!("[Nhắc việc] {t}"),
+            None => "[Nhắc việc]".to_string(),
+        },
         _ => match title {
             Some(t) => format!("[{msg_type}] {t}"),
             None => format!("[{msg_type}]"),
         },
     };
 
-    (text, thumb_url, file_url)
+    (text, thumb_url, file_url, None)
 }
 
 #[cfg(test)]
@@ -3631,5 +4199,87 @@ mod tests {
         assert_eq!(rgba[3], 0);
         let center_alpha = rgba[(32 * 64 + 32) * 4 + 3];
         assert_eq!(center_alpha, 255);
+    }
+
+    #[test]
+    fn parse_ws_msg_sticker_gif_video_voice_file_link_location() {
+        let stk = json!({
+            "uidFrom": "1000000000000000002",
+            "idTo": "1000000000000000001",
+            "msgId": "901",
+            "msgType": "chat.sticker",
+            "content": {"id": 394, "catId": 14, "type": 7}
+        });
+        let (sm, sid) = parse_ws_msg_with_meta(&stk, false, "1000000000000000001").unwrap();
+        assert_eq!(sid, Some(394));
+        assert_eq!(sm.content, "[Sticker]");
+        assert_eq!(
+            sm.thumb_url,
+            "https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid=394&size=130"
+        );
+        assert!(sm.file_url.is_empty());
+
+        let gif = json!({
+            "uidFrom": "1000000000000000002",
+            "idTo": "1000000000000000001",
+            "msgId": "902",
+            "msgType": "chat.gif",
+            "content": {"thumb": "https://cdn.example/gif_thumb.jpg", "href": "https://cdn.example/anim.gif"}
+        });
+        let gm = parse_ws_msg(&gif, false, "1000000000000000001").unwrap();
+        assert_eq!(gm.content, "[GIF]");
+        assert_eq!(gm.thumb_url, "https://cdn.example/gif_thumb.jpg");
+        assert_eq!(gm.file_url, "https://cdn.example/anim.gif");
+
+        let vid = json!({
+            "uidFrom": "1000000000000000002",
+            "idTo": "1000000000000000001",
+            "msgId": "903",
+            "msgType": "chat.video.msg",
+            "content": {"thumbUrl": "//cdn.example/vthumb.jpg", "oriUrl": "https://cdn.example/v.mp4", "params": "{\"duration\": 125000}"}
+        });
+        let vm = parse_ws_msg(&vid, false, "1000000000000000001").unwrap();
+        assert_eq!(vm.content, "[Video • 2:05]");
+        assert_eq!(vm.thumb_url, "https://cdn.example/vthumb.jpg");
+        assert_eq!(vm.file_url, "https://cdn.example/v.mp4");
+
+        let file_msg = json!({
+            "uidFrom": "1000000000000000002",
+            "idTo": "1000000000000000001",
+            "msgId": "904",
+            "msgType": "share.file",
+            "content": {"title": "report.pdf", "href": "https://files.example/report.pdf", "params": "{\"fileSize\": 2048}"}
+        });
+        let fm = parse_ws_msg(&file_msg, false, "1000000000000000001").unwrap();
+        assert_eq!(fm.content, "[File] report.pdf (2.0 KB)");
+        assert_eq!(fm.file_url, "https://files.example/report.pdf");
+
+        let loc = json!({
+            "uidFrom": "1000000000000000002",
+            "idTo": "1000000000000000001",
+            "msgId": "905",
+            "msgType": "chat.location.new",
+            "content": {"title": "Saigon", "lat": 10.7769, "lo": 106.7009}
+        });
+        let lm = parse_ws_msg(&loc, false, "1000000000000000001").unwrap();
+        assert_eq!(lm.content, "[Vị trí] Saigon");
+        assert_eq!(lm.file_url, "https://maps.google.com/?q=10.7769,106.7009");
+    }
+
+    #[test]
+    fn sprite_meta_and_resize_preserve_horizontal_strip() {
+        let (base, frames, dur) =
+            parse_sprite_meta("https://zalo-api.zadn.vn/api/emoticon/sprite?eid=394&size=130#frames=3&dur=300");
+        assert_eq!(
+            base,
+            "https://zalo-api.zadn.vn/api/emoticon/sprite?eid=394&size=130"
+        );
+        assert_eq!(frames, 3);
+        assert_eq!(dur, 300);
+
+        let strip = RgbaImage::from_pixel(390, 130, image::Rgba([0, 200, 255, 255]));
+        let (w, h, rgba) = resize_sprite_rgba(DynamicImage::ImageRgba8(strip), 3);
+        assert_eq!((w, h), (390, 130));
+        assert_eq!(rgba.len(), 390 * 130 * 4);
     }
 }

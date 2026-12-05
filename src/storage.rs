@@ -482,6 +482,14 @@ impl Storage {
         None
     }
 
+    pub fn update_message_thumb(&self, conv_id: &str, msg_id: &str, thumb_url: &str) -> Option<ChatMessage> {
+        let _ = self.conn.execute(
+            "UPDATE messages SET thumb_url = ?3 WHERE conv_id = ?1 AND (msg_id = ?2 OR cli_msg_id = ?2)",
+            params![conv_id, msg_id, thumb_url],
+        );
+        self.get_message(conv_id, msg_id)
+    }
+
     pub fn load_messages(&self, conv_id: &str, limit: usize) -> Result<Vec<ChatMessage>, String> {
         let mut stmt = self
             .conn
