@@ -20,7 +20,7 @@ use std::io::{Cursor, Write};
 use std::path::Path;
 use std::ptr;
 
-const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_V2_FILES: usize = 10_000;
 
 struct BoundedWriter {

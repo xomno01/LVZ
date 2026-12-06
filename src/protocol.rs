@@ -335,7 +335,7 @@ pub fn is_allowed_zalo_cookie_url(raw: &str) -> bool {
         return false;
     };
     let host = host.to_ascii_lowercase();
-    ["zalo.me", "zadn.vn", "zdn.vn"]
+    ["zalo.me", "zalo.vn", "zaloapp.com", "zadn.vn", "zdn.vn", "zbox.vn"]
         .iter()
         .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")))
 }
@@ -6495,8 +6495,16 @@ fn handle_mobile_sync_backup_ready(
         });
         (repaint)();
 
+        let attach_cookie = is_allowed_zalo_cookie_url(&info.url);
+        let dl_host = parsed_url.host_str().unwrap_or("<unknown>");
+        emit_log(
+            &event_tx,
+            &repaint,
+            format!("[MOBILE-SYNC] Downloading backup from host={dl_host} (cookie={attach_cookie})"),
+        );
+
         let mut dl_req = http.get(&info.url).timeout(Duration::from_secs(180));
-        if is_allowed_zalo_cookie_url(&info.url) {
+        if attach_cookie {
             dl_req = dl_req.header(reqwest::header::COOKIE, format!("zpw_sek={}", sess.zpw_sek));
         }
         let resp = match dl_req.send().await {
@@ -6504,7 +6512,19 @@ fn handle_mobile_sync_backup_ready(
             Err(e) => return finish_err(format!("Tải bản sao lưu thất bại: {e}")),
         };
         if !resp.status().is_success() {
-            return finish_err(format!("Tải bản sao lưu lỗi HTTP {}", resp.status()));
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            let snippet: String = err_body
+                .chars()
+                .filter(|&c| c != '\r' && c != '\n')
+                .take(200)
+                .collect();
+            emit_log(
+                &event_tx,
+                &repaint,
+                format!("[MOBILE-SYNC] Backup HTTP {status} from {dl_host}: {snippet}"),
+            );
+            return finish_err(format!("Tải bản sao lưu lỗi HTTP {status}"));
         }
         let enc_bytes = match resp.bytes().await {
             Ok(b) => b.to_vec(),
@@ -7048,9 +7068,14 @@ mod tests {
     fn is_allowed_zalo_cookie_url_restricts_to_zalo_https() {
         assert!(is_allowed_zalo_cookie_url("https://f21-zpc.zdn.vn/backup.enc"));
         assert!(is_allowed_zalo_cookie_url("https://files.chat.zalo.me/x"));
+        assert!(is_allowed_zalo_cookie_url("https://bkpc2mb.zaloapp.com/download?x=1"));
+        assert!(is_allowed_zalo_cookie_url("https://api.zaloapp.com/v1"));
+        assert!(is_allowed_zalo_cookie_url("https://cloud.zbox.vn/x"));
         assert!(!is_allowed_zalo_cookie_url("http://f21-zpc.zdn.vn/backup.enc"));
+        assert!(!is_allowed_zalo_cookie_url("http://bkpc2mb.zaloapp.com/x"));
         assert!(!is_allowed_zalo_cookie_url("https://evil.example/backup.enc"));
         assert!(!is_allowed_zalo_cookie_url("https://zalo.me.evil.com/backup.enc"));
+        assert!(!is_allowed_zalo_cookie_url("https://zaloapp.com.evil.com/x"));
     }
 
     #[test]
