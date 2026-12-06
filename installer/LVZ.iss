@@ -1,11 +1,11 @@
 ; LVZ — Inno Setup 6 Installer Script
-; Builds a single self-contained Windows x64 installer in ..\dist\LVZ-Setup-0.5.0-x64.exe
+; Builds a single self-contained Windows x64 installer in ..\dist\LVZ-Setup-0.5.1-x64.exe
 
 [Setup]
 AppId={{8E4C72C4-91D5-4E6B-8A10-37F1C2A9B401}
 AppName=LVZ
-AppVersion=0.5.0
-AppVerName=LVZ 0.5.0
+AppVersion=0.5.1
+AppVerName=LVZ 0.5.1
 AppPublisher=xomno01
 AppPublisherURL=https://github.com/xomno01/LVZ
 AppSupportURL=https://github.com/xomno01/LVZ
@@ -21,7 +21,7 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 OutputDir=..\dist
-OutputBaseFilename=LVZ-Setup-0.5.0-x64
+OutputBaseFilename=LVZ-Setup-0.5.1-x64
 CloseApplications=yes
 DisableProgramGroupPage=yes
 

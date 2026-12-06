@@ -30,6 +30,39 @@ enum ConvFilter {
     Groups,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MobileSyncBannerKind {
+    Active,
+    Success,
+    Warning,
+    Error,
+}
+
+fn classify_mobile_sync_banner(active: bool, message: &str) -> MobileSyncBannerKind {
+    if active {
+        return MobileSyncBannerKind::Active;
+    }
+    let lower = message.trim().to_lowercase();
+    if lower.contains("đã hủy") || lower.contains("từ chối yêu cầu") || lower.contains("đang bận") {
+        return MobileSyncBannerKind::Warning;
+    }
+    if lower.contains("lỗi")
+        || lower.contains("thất bại")
+        || lower.contains("không hợp lệ")
+        || lower.contains("không thể")
+        || lower.contains("không trả về")
+        || lower.contains("không có tin nhắn")
+        || lower.contains("không tạo được")
+        || lower.contains("từ chối tải")
+        || lower.contains("quá nhiều chuyển hướng")
+        || lower.contains("từ chối chuyển hướng")
+        || lower.contains("rỗng khi chuyển hướng")
+    {
+        return MobileSyncBannerKind::Error;
+    }
+    MobileSyncBannerKind::Success
+}
+
 #[derive(Debug, Clone, Copy)]
 enum RailIcon {
     Chat,
@@ -1208,15 +1241,33 @@ impl ZaloNativeApp {
                 if !self.mobile_sync_banner.is_empty() {
                     let mut dismiss_banner = false;
                     let mut cancel_mobile = false;
-                    let banner_base = if self.mobile_sync_active { t.accent } else { t.online_dot };
+                    let banner_kind =
+                        classify_mobile_sync_banner(self.mobile_sync_active, &self.mobile_sync_banner);
+                    let banner_base = match banner_kind {
+                        MobileSyncBannerKind::Active => t.accent,
+                        MobileSyncBannerKind::Success => t.online_dot,
+                        MobileSyncBannerKind::Warning => t.warn_fg,
+                        MobileSyncBannerKind::Error => t.error_fg,
+                    };
+                    let fill_alpha = if t.is_dark { 30 } else { 24 };
                     let banner_fill = Color32::from_rgba_unmultiplied(
                         banner_base.r(),
                         banner_base.g(),
                         banner_base.b(),
-                        24,
+                        fill_alpha,
+                    );
+                    let banner_stroke = Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(
+                            banner_base.r(),
+                            banner_base.g(),
+                            banner_base.b(),
+                            110,
+                        ),
                     );
                     Frame::new()
                         .fill(banner_fill)
+                        .stroke(banner_stroke)
                         .inner_margin(Margin::symmetric(14, 7))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -3088,5 +3139,29 @@ mod tests {
             queued = out.to_fetch_avatars;
         });
         assert!(queued.is_empty(), "failed avatar should not be re-queued: {queued:?}");
+    }
+
+    #[test]
+    fn classify_mobile_sync_banner_distinguishes_error_warn_and_success() {
+        assert_eq!(
+            classify_mobile_sync_banner(true, "Tải bản sao lưu lỗi HTTP 404 Not Found"),
+            MobileSyncBannerKind::Active
+        );
+        assert_eq!(
+            classify_mobile_sync_banner(false, "Tải bản sao lưu lỗi HTTP 404 Not Found"),
+            MobileSyncBannerKind::Error
+        );
+        assert_eq!(
+            classify_mobile_sync_banner(false, "Giải nén CrossDB thất bại: bad padding"),
+            MobileSyncBannerKind::Error
+        );
+        assert_eq!(
+            classify_mobile_sync_banner(false, "Đã hủy đồng bộ từ điện thoại."),
+            MobileSyncBannerKind::Warning
+        );
+        assert_eq!(
+            classify_mobile_sync_banner(false, "Đã đồng bộ thành công 120 tin nhắn từ điện thoại (5 hội thoại)!"),
+            MobileSyncBannerKind::Success
+        );
     }
 }

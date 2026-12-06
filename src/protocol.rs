@@ -35,8 +35,9 @@ use image::{imageops::FilterType, DynamicImage, ImageBuffer, ImageFormat, Luma};
 use md5::{Digest, Md5};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use qrcode::{Color as QrColor, QrCode};
+use reqwest::cookie::CookieStore;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -340,6 +341,176 @@ pub fn is_allowed_zalo_cookie_url(raw: &str) -> bool {
         .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")))
 }
 
+fn apply_env_root_cert(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    if let Ok(cert_path) = std::env::var("SSL_CERT_FILE") {
+        if let Ok(pem) = std::fs::read(&cert_path) {
+            if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+    }
+    builder
+}
+
+/// Dedicated HTTP client for mobile CrossDB backup downloads, matching Electron `net.request`
+/// defaults (no forced `Origin`/`Referer`, explicit cookie control, manual HTTPS redirects).
+fn build_backup_download_client() -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::USER_AGENT,
+        reqwest::header::HeaderValue::from_static(USER_AGENT),
+    );
+    let builder = reqwest::Client::builder()
+        .default_headers(headers)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(300));
+    apply_env_root_cert(builder)
+        .build()
+        .expect("backup reqwest client build")
+}
+
+/// Merges session cookies from jar headers with explicit `zpw_sek`, deduplicated by name.
+/// Returns `(cookie_header, ordered_cookie_names_only)`.
+fn build_backup_cookie_header(jar_headers: &[Option<String>], zpw_sek: &str) -> (String, Vec<String>) {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut upsert = |name: &str, value: &str| {
+        let key = name.trim();
+        let val = value.trim();
+        if key.is_empty() || val.is_empty() {
+            return;
+        }
+        if let Some((_, existing)) = pairs.iter_mut().find(|(k, _)| k == key) {
+            *existing = val.to_string();
+        } else {
+            pairs.push((key.to_string(), val.to_string()));
+        }
+    };
+
+    for raw_opt in jar_headers {
+        let Some(raw) = raw_opt.as_deref() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            if let Some((k, v)) = part.split_once('=') {
+                upsert(k, v);
+            }
+        }
+    }
+
+    upsert("zpw_sek", zpw_sek);
+
+    let names: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
+    let header = pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    (header, names)
+}
+
+fn is_sensitive_path_segment(seg: &str) -> bool {
+    seg.len() > 24 || (seg.len() >= 16 && seg.bytes().any(|b| b.is_ascii_digit()))
+}
+
+/// Formats a URL for diagnostics with host, short masked path prefix, segment count, and
+/// sorted query key names only (never values or long tokens).
+fn safe_url_diag(u: &url::Url) -> String {
+    let host = u.host_str().unwrap_or("<unknown>");
+    let segments: Vec<&str> = u
+        .path_segments()
+        .map(|it| it.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let prefix_parts: Vec<&str> = segments
+        .iter()
+        .take(2)
+        .map(|s| {
+            if is_sensitive_path_segment(s) {
+                "<tok>"
+            } else {
+                *s
+            }
+        })
+        .collect();
+    let prefix = if prefix_parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", prefix_parts.join("/"))
+    };
+    let qkeys: BTreeSet<String> = u
+        .query_pairs()
+        .map(|(k, _)| k.into_owned())
+        .filter(|k| !k.is_empty())
+        .collect();
+    let qkeys_str = qkeys.into_iter().collect::<Vec<_>>().join(",");
+    format!(
+        "host={host} path={prefix} segs={} qkeys=[{qkeys_str}]",
+        segments.len()
+    )
+}
+
+fn resolve_redirect_url(current: &url::Url, location: &str) -> Result<url::Url, String> {
+    let trimmed = location.trim();
+    if trimmed.is_empty() {
+        return Err("Location header rỗng khi chuyển hướng.".to_string());
+    }
+    let next = current
+        .join(trimmed)
+        .map_err(|e| format!("URL chuyển hướng không hợp lệ ({e})."))?;
+    if next.scheme() != "https" {
+        return Err("Từ chối chuyển hướng sang kết nối không phải HTTPS.".to_string());
+    }
+    Ok(next)
+}
+
+fn should_retry_backup_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::NOT_FOUND
+            | reqwest::StatusCode::REQUEST_TIMEOUT
+            | reqwest::StatusCode::TOO_MANY_REQUESTS
+    ) || status.is_server_error()
+}
+
+fn format_safe_response_headers(headers: &reqwest::header::HeaderMap) -> String {
+    let mut items = Vec::new();
+    for (name, value) in headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "set-cookie" | "cookie" | "authorization" | "proxy-authenticate" | "www-authenticate"
+        ) {
+            continue;
+        }
+        let keep = matches!(
+            lower.as_str(),
+            "server" | "content-type" | "content-length" | "location" | "cf-ray" | "via"
+        ) || lower.starts_with("x-");
+        if !keep {
+            continue;
+        }
+        let Ok(raw_val) = value.to_str() else {
+            continue;
+        };
+        let sanitized = if lower == "location" {
+            if let Ok(u) = url::Url::parse(raw_val.trim()) {
+                safe_url_diag(&u)
+            } else {
+                "<relative>".to_string()
+            }
+        } else {
+            raw_val
+                .chars()
+                .filter(|&c| c != '\r' && c != '\n')
+                .take(80)
+                .collect()
+        };
+        items.push(format!("{lower}={sanitized}"));
+    }
+    let joined = items.join("; ");
+    joined.chars().take(240).collect()
+}
+
 fn format_file_size(bytes: u64) -> String {
     if bytes == 0 {
         return String::new();
@@ -388,6 +559,7 @@ struct SyncMsgInfo {
     db_format: i64,
     msg_thread: i64,
     msg_total: i64,
+    data_keys: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -413,6 +585,7 @@ impl WorkerDeps {
 
 struct WorkerCtx {
     http: reqwest::Client,
+    cookie_jar: Arc<reqwest::cookie::Jar>,
     storage: Arc<Mutex<Storage>>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
     repaint: Arc<dyn Fn() + Send + Sync>,
@@ -507,23 +680,20 @@ async fn worker_main(
         reqwest::header::HeaderValue::from_static("https://chat.zalo.me/"),
     );
 
-    let mut client_builder = reqwest::Client::builder()
+    let cookie_jar = Arc::new(reqwest::cookie::Jar::default());
+    let client_builder = reqwest::Client::builder()
         .default_headers(headers)
-        .cookie_store(true)
+        .cookie_provider(cookie_jar.clone())
         .timeout(Duration::from_secs(60));
-    if let Ok(cert_path) = std::env::var("SSL_CERT_FILE") {
-        if let Ok(pem) = std::fs::read(&cert_path) {
-            if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
-                client_builder = client_builder.add_root_certificate(cert);
-            }
-        }
-    }
-    let http = client_builder.build().expect("reqwest client build");
+    let http = apply_env_root_cert(client_builder)
+        .build()
+        .expect("reqwest client build");
 
     let _ = std::fs::write(log_file_path(), "");
 
     let mut ctx = WorkerCtx {
         http,
+        cookie_jar,
         storage: Arc::new(Mutex::new(storage)),
         event_tx,
         repaint,
@@ -6159,6 +6329,12 @@ fn parse_syncmsg_info_control(data_obj: &Value) -> Option<SyncMsgInfo> {
     let msg_total = if backup_total > 0 { backup_total } else { origin_total };
     let msg_thread = if backup_thread > 0 { backup_thread } else { origin_thread };
 
+    let mut data_keys: Vec<String> = data_obj
+        .as_object()
+        .map(|obj| obj.keys().cloned().collect())
+        .unwrap_or_default();
+    data_keys.sort();
+
     Some(SyncMsgInfo {
         raw_uid: data_obj.get("uid").map(val_to_str).unwrap_or_default(),
         url,
@@ -6173,6 +6349,7 @@ fn parse_syncmsg_info_control(data_obj: &Value) -> Option<SyncMsgInfo> {
         db_format,
         msg_thread,
         msg_total,
+        data_keys,
     })
 }
 
@@ -6515,6 +6692,201 @@ async fn delete_snapshot_mobile_msg(
     }
 }
 
+enum BackupAttemptOutcome {
+    Bytes(Vec<u8>),
+    RetryHttp(reqwest::StatusCode),
+    RetryNet(String),
+    Fatal(String),
+}
+
+async fn download_backup_bytes(
+    initial_url: &url::Url,
+    cookie_jar: &reqwest::cookie::Jar,
+    zpw_sek: &str,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    repaint: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<Vec<u8>, String> {
+    const RETRY_DELAYS_SECS: [u64; 3] = [3, 5, 8];
+    const MAX_REDIRECTS: usize = 5;
+
+    let backup_http = build_backup_download_client();
+    let chat_cookie_url = url::Url::parse("https://chat.zalo.me/").ok();
+    let wpa_cookie_url = url::Url::parse("https://wpa.chat.zalo.me/").ok();
+    let max_attempts = RETRY_DELAYS_SECS.len() + 1;
+
+    emit_log(
+        event_tx,
+        repaint,
+        format!("[MOBILE-SYNC] Backup target: {}", safe_url_diag(initial_url)),
+    );
+
+    for attempt in 1..=max_attempts {
+        let mut current_url = initial_url.clone();
+        let mut hops = 0usize;
+
+        let outcome = loop {
+            let attach_cookie = is_allowed_zalo_cookie_url(current_url.as_str());
+            let mut req = backup_http.get(current_url.clone());
+            let mut cookie_names = Vec::new();
+            if attach_cookie {
+                let jar_chat = chat_cookie_url
+                    .as_ref()
+                    .and_then(|u| cookie_jar.cookies(u))
+                    .and_then(|v| v.to_str().ok().map(|s| s.to_string()));
+                let jar_wpa = wpa_cookie_url
+                    .as_ref()
+                    .and_then(|u| cookie_jar.cookies(u))
+                    .and_then(|v| v.to_str().ok().map(|s| s.to_string()));
+                let jar_target = cookie_jar
+                    .cookies(&current_url)
+                    .and_then(|v| v.to_str().ok().map(|s| s.to_string()));
+                let (cookie_hdr, names) =
+                    build_backup_cookie_header(&[jar_chat, jar_wpa, jar_target], zpw_sek);
+                cookie_names = names;
+                if !cookie_hdr.is_empty() {
+                    req = req.header(reqwest::header::COOKIE, cookie_hdr);
+                }
+            }
+
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    break BackupAttemptOutcome::RetryNet(format!("Tải bản sao lưu thất bại: {e}"));
+                }
+            };
+
+            if attach_cookie {
+                let mut set_cookies = resp.headers().get_all(reqwest::header::SET_COOKIE).iter();
+                cookie_jar.set_cookies(&mut set_cookies, &current_url);
+            }
+
+            let status = resp.status();
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                {
+                    if hops >= MAX_REDIRECTS {
+                        break BackupAttemptOutcome::Fatal(
+                            "Quá nhiều chuyển hướng HTTP khi tải bản sao lưu.".to_string(),
+                        );
+                    }
+                    let next_url = match resolve_redirect_url(&current_url, loc) {
+                        Ok(u) => u,
+                        Err(e) => break BackupAttemptOutcome::Fatal(e),
+                    };
+                    emit_log(
+                        event_tx,
+                        repaint,
+                        format!(
+                            "[MOBILE-SYNC] Redirect hop {}: {} -> {}",
+                            hops + 1,
+                            safe_url_diag(&current_url),
+                            safe_url_diag(&next_url)
+                        ),
+                    );
+                    current_url = next_url;
+                    hops += 1;
+                    continue;
+                }
+            }
+
+            if status.is_success() {
+                match resp.bytes().await {
+                    Ok(b) => {
+                        emit_log(
+                            event_tx,
+                            repaint,
+                            format!(
+                                "[MOBILE-SYNC] Backup download OK on attempt {attempt}/{max_attempts} ({}, hops={hops}, bytes={})",
+                                safe_url_diag(&current_url),
+                                b.len()
+                            ),
+                        );
+                        break BackupAttemptOutcome::Bytes(b.to_vec());
+                    }
+                    Err(e) => {
+                        break BackupAttemptOutcome::RetryNet(format!(
+                            "Đọc dữ liệu sao lưu thất bại: {e}"
+                        ));
+                    }
+                }
+            }
+
+            let hdrs_str = format_safe_response_headers(resp.headers());
+            let err_body = resp.text().await.unwrap_or_default();
+            let snippet: String = err_body
+                .chars()
+                .filter(|&c| c != '\r' && c != '\n')
+                .take(200)
+                .collect();
+            emit_log(
+                event_tx,
+                repaint,
+                format!(
+                    "[MOBILE-SYNC] Attempt {attempt}/{max_attempts} HTTP {status} ({}, hops={hops}, cookies=[{}], hdrs=[{hdrs_str}]): {snippet}",
+                    safe_url_diag(&current_url),
+                    cookie_names.join(",")
+                ),
+            );
+            if should_retry_backup_status(status) {
+                break BackupAttemptOutcome::RetryHttp(status);
+            }
+            break BackupAttemptOutcome::Fatal(format!("Tải bản sao lưu lỗi HTTP {status}"));
+        };
+
+        match outcome {
+            BackupAttemptOutcome::Bytes(bytes) => return Ok(bytes),
+            BackupAttemptOutcome::Fatal(msg) => return Err(msg),
+            BackupAttemptOutcome::RetryHttp(status) => {
+                if attempt < max_attempts {
+                    let wait_s = RETRY_DELAYS_SECS[attempt - 1];
+                    let _ = event_tx.send(AppEvent::MobileSyncProgress {
+                        active: true,
+                        message: format!(
+                            "Máy chủ chưa sẵn sàng tải bản sao lưu (HTTP {}), tự thử lại lần {}/{} sau {}s...",
+                            status.as_u16(),
+                            attempt + 1,
+                            max_attempts,
+                            wait_s
+                        ),
+                    });
+                    (repaint)();
+                    tokio::time::sleep(Duration::from_secs(wait_s)).await;
+                } else {
+                    return Err(format!("Tải bản sao lưu lỗi HTTP {status}"));
+                }
+            }
+            BackupAttemptOutcome::RetryNet(msg) => {
+                emit_log(
+                    event_tx,
+                    repaint,
+                    format!("[MOBILE-SYNC] Attempt {attempt}/{max_attempts} {msg}"),
+                );
+                if attempt < max_attempts {
+                    let wait_s = RETRY_DELAYS_SECS[attempt - 1];
+                    let _ = event_tx.send(AppEvent::MobileSyncProgress {
+                        active: true,
+                        message: format!(
+                            "Kết nối tải sao lưu gián đoạn, tự thử lại lần {}/{} sau {}s...",
+                            attempt + 1,
+                            max_attempts,
+                            wait_s
+                        ),
+                    });
+                    (repaint)();
+                    tokio::time::sleep(Duration::from_secs(wait_s)).await;
+                } else {
+                    return Err(msg);
+                }
+            }
+        }
+    }
+
+    Err("Tải bản sao lưu thất bại.".to_string())
+}
+
 fn handle_mobile_sync_backup_ready(
     ctx: &WorkerCtx,
     session: &SessionInfo,
@@ -6531,6 +6903,7 @@ fn handle_mobile_sync_backup_ready(
 
     let keypair = active.keypair.clone();
     let http = ctx.http.clone();
+    let cookie_jar = ctx.cookie_jar.clone();
     let sess = session.clone();
     let storage = ctx.storage.clone();
     let event_tx = ctx.event_tx.clone();
@@ -6541,8 +6914,12 @@ fn handle_mobile_sync_backup_ready(
         &event_tx,
         &repaint,
         format!(
-            "[MOBILE-SYNC] syncmsg_info ready: format={}, threads={}, msgs={}, checksum={}",
-            info.db_format, info.msg_thread, info.msg_total, info.checksum
+            "[MOBILE-SYNC] syncmsg_info ready: format={}, threads={}, msgs={}, checksum={}, keys=[{}]",
+            info.db_format,
+            info.msg_thread,
+            info.msg_total,
+            info.checksum,
+            info.data_keys.join(",")
         ),
     );
 
@@ -6567,7 +6944,7 @@ fn handle_mobile_sync_backup_ready(
             (repaint)();
             return;
         }
-        let Ok(parsed_url) = reqwest::Url::parse(&info.url) else {
+        let Ok(parsed_url) = url::Url::parse(&info.url) else {
             return finish_err("URL tải bản sao lưu không hợp lệ.".to_string());
         };
         if parsed_url.scheme() != "https" {
@@ -6583,40 +6960,17 @@ fn handle_mobile_sync_backup_ready(
         });
         (repaint)();
 
-        let attach_cookie = is_allowed_zalo_cookie_url(&info.url);
-        let dl_host = parsed_url.host_str().unwrap_or("<unknown>");
-        emit_log(
+        let enc_bytes = match download_backup_bytes(
+            &parsed_url,
+            &cookie_jar,
+            &sess.zpw_sek,
             &event_tx,
             &repaint,
-            format!("[MOBILE-SYNC] Downloading backup from host={dl_host} (cookie={attach_cookie})"),
-        );
-
-        let mut dl_req = http.get(&info.url).timeout(Duration::from_secs(180));
-        if attach_cookie {
-            dl_req = dl_req.header(reqwest::header::COOKIE, format!("zpw_sek={}", sess.zpw_sek));
-        }
-        let resp = match dl_req.send().await {
-            Ok(r) => r,
-            Err(e) => return finish_err(format!("Tải bản sao lưu thất bại: {e}")),
-        };
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_body = resp.text().await.unwrap_or_default();
-            let snippet: String = err_body
-                .chars()
-                .filter(|&c| c != '\r' && c != '\n')
-                .take(200)
-                .collect();
-            emit_log(
-                &event_tx,
-                &repaint,
-                format!("[MOBILE-SYNC] Backup HTTP {status} from {dl_host}: {snippet}"),
-            );
-            return finish_err(format!("Tải bản sao lưu lỗi HTTP {status}"));
-        }
-        let enc_bytes = match resp.bytes().await {
-            Ok(b) => b.to_vec(),
-            Err(e) => return finish_err(format!("Đọc dữ liệu sao lưu thất bại: {e}")),
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => return finish_err(e),
         };
         let expected_md5 = info.checksum.trim().to_ascii_lowercase();
         if expected_md5.len() == 32 && expected_md5.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -7225,5 +7579,48 @@ mod tests {
             jxl_to_jpg_fallback("https://photo-stal-13.zdn.vn/gr/jxl/123/img.jxl").as_deref(),
             Some("https://photo-stal-13.zdn.vn/gr/123/img.jpg")
         );
+    }
+
+    #[test]
+    fn build_backup_cookie_header_merges_and_deduplicates_zpw_sek() {
+        let jar1 = Some("zpsid=abc123; zpw_sek=stale; foo=bar".to_string());
+        let jar2 = Some("foo=baz; extra=1".to_string());
+        let (hdr, names) = build_backup_cookie_header(&[jar1, None, jar2], "fresh_sek");
+        assert_eq!(hdr, "zpsid=abc123; zpw_sek=fresh_sek; foo=baz; extra=1");
+        assert_eq!(names, vec!["zpsid", "zpw_sek", "foo", "extra"]);
+    }
+
+    #[test]
+    fn safe_url_diag_redacts_query_values_and_long_tokens() {
+        let u = url::Url::parse(
+            "https://trans-bin.zaloapp.com/download/a1b2c3d4e5f60718293a4b5c6d7e8f90/file.bin?token=SECRET_XYZ&id=99&token=DUP",
+        )
+        .unwrap();
+        let diag = safe_url_diag(&u);
+        assert_eq!(
+            diag,
+            "host=trans-bin.zaloapp.com path=/download/<tok> segs=3 qkeys=[id,token]"
+        );
+        assert!(!diag.contains("SECRET_XYZ"));
+        assert!(!diag.contains("a1b2c3d4"));
+    }
+
+    #[test]
+    fn resolve_redirect_url_blocks_http_downgrade_and_resolves_relative() {
+        let base = url::Url::parse("https://trans-bin.zaloapp.com/v1/item").unwrap();
+        let rel = resolve_redirect_url(&base, "/cdn/part2?k=1").unwrap();
+        assert_eq!(rel.as_str(), "https://trans-bin.zaloapp.com/cdn/part2?k=1");
+        assert!(resolve_redirect_url(&base, "http://f21-zpc.zdn.vn/file.bin").is_err());
+        assert!(resolve_redirect_url(&base, "   ").is_err());
+    }
+
+    #[test]
+    fn should_retry_backup_status_matches_transient_and_404() {
+        assert!(should_retry_backup_status(reqwest::StatusCode::NOT_FOUND));
+        assert!(should_retry_backup_status(reqwest::StatusCode::REQUEST_TIMEOUT));
+        assert!(should_retry_backup_status(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(should_retry_backup_status(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(!should_retry_backup_status(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(!should_retry_backup_status(reqwest::StatusCode::FORBIDDEN));
     }
 }
