@@ -7,6 +7,7 @@ use crate::models::{
 use crate::protocol::{parse_sprite_meta, resize_media_rgba, spawn_worker, WorkerHandle};
 use crate::ram_monitor::{sample_current_process_ram, RamStats};
 use crate::storage::{compare_zalo_msg_id, sanitize_profile_name, Storage};
+use crate::theme::{paint_prism_hairline, paint_theme_preview, ThemePreset, ThemeSpec};
 use crate::win_native::{pick_any_file, pick_photo_file, read_clipboard_image_png, WinNotifier};
 use chrono::{Local, TimeZone};
 use egui::{
@@ -19,9 +20,6 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
-const ZALO_BLUE: Color32 = Color32::from_rgb(0, 104, 255);
-const ZALO_BLUE_DARK: Color32 = Color32::from_rgb(0, 82, 204);
-const ZALO_RAIL_ACTIVE: Color32 = Color32::from_rgb(0, 91, 224);
 const MAX_AVATAR_CACHE: usize = 150;
 const MAX_MEDIA_CACHE: usize = 160;
 
@@ -126,7 +124,8 @@ pub struct ZaloNativeApp {
     last_typing_sent: Instant,
     seen_sent: HashSet<String>,
 
-    dark_mode: bool,
+    theme: ThemePreset,
+    show_theme_modal: bool,
     show_logs: bool,
     logs: Vec<String>,
 
@@ -195,7 +194,8 @@ impl ZaloNativeApp {
             send_error: None,
             last_typing_sent: Instant::now() - std::time::Duration::from_secs(10),
             seen_sent: HashSet::new(),
-            dark_mode: false,
+            theme: ThemePreset::load_saved(),
+            show_theme_modal: false,
             show_logs: false,
             logs: Vec::new(),
             ram: sample_current_process_ram(),
@@ -205,29 +205,60 @@ impl ZaloNativeApp {
         app
     }
 
+    fn set_theme(&mut self, ctx: &egui::Context, preset: ThemePreset) {
+        self.theme = preset;
+        preset.save();
+        self.apply_theme(ctx);
+    }
+
     fn apply_theme(&self, ctx: &egui::Context) {
-        let mut visuals = if self.dark_mode {
+        let t = self.theme.spec();
+        let mut visuals = if t.is_dark {
             egui::Visuals::dark()
         } else {
             egui::Visuals::light()
         };
-        visuals.window_corner_radius = CornerRadius::same(8);
-        visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
-        visuals.widgets.active.corner_radius = CornerRadius::same(6);
+        visuals.panel_fill = t.chat_bg;
+        visuals.window_fill = t.card_bg;
+        visuals.extreme_bg_color = t.input_bg;
+        visuals.faint_bg_color = t.card_bg;
+        visuals.override_text_color = Some(t.text_primary);
+        visuals.selection.bg_fill = t.sidebar_item_selected;
+        visuals.selection.stroke = Stroke::new(1.0_f32, t.accent);
+        visuals.window_stroke = Stroke::new(1.0_f32, t.border);
+        visuals.window_corner_radius = CornerRadius::same(t.window_radius);
+        let wr = CornerRadius::same(t.widget_radius);
+        visuals.widgets.noninteractive.corner_radius = wr;
+        visuals.widgets.noninteractive.bg_fill = t.card_bg;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, t.border);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
+        visuals.widgets.inactive.corner_radius = wr;
+        visuals.widgets.inactive.bg_fill = t.card_bg;
+        visuals.widgets.inactive.weak_bg_fill = t.card_bg;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, t.border);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
+        visuals.widgets.hovered.corner_radius = wr;
+        visuals.widgets.hovered.bg_fill = t.sidebar_item_hover;
+        visuals.widgets.hovered.weak_bg_fill = t.sidebar_item_hover;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, t.accent);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
+        visuals.widgets.active.corner_radius = wr;
+        visuals.widgets.active.bg_fill = t.sidebar_item_selected;
+        visuals.widgets.active.weak_bg_fill = t.sidebar_item_selected;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, t.accent);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, t.text_primary);
         ctx.set_visuals(visuals);
     }
 
     fn request_image_once(&mut self, url: &str, is_avatar: bool) {
         let clean = url.trim();
-        if clean.is_empty() {
+        if clean.is_empty() || self.failed_images.contains(clean) {
             return;
         }
         let already = if is_avatar {
             self.avatar_textures.contains_key(clean)
         } else {
-            self.media_textures.contains_key(clean) || self.failed_images.contains(clean)
+            self.media_textures.contains_key(clean)
         };
         if already {
             return;
@@ -753,30 +784,15 @@ impl ZaloNativeApp {
     }
 
     fn render_login_screen(&mut self, ctx: &egui::Context) {
-        let bg = if self.dark_mode {
-            Color32::from_rgb(20, 24, 31)
-        } else {
-            Color32::from_rgb(238, 243, 250)
-        };
-        let card_bg = if self.dark_mode {
-            Color32::from_rgb(30, 36, 46)
-        } else {
-            Color32::WHITE
-        };
-        let text_primary = if self.dark_mode {
-            Color32::from_rgb(240, 244, 248)
-        } else {
-            Color32::from_rgb(24, 30, 41)
-        };
-        let text_muted = if self.dark_mode {
-            Color32::from_rgb(156, 166, 182)
-        } else {
-            Color32::from_rgb(96, 108, 128)
-        };
+        let t = self.theme.spec();
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(bg))
+            .frame(Frame::new().fill(t.chat_bg))
             .show(ctx, |ui| {
+                if t.has_prism_accents {
+                    let top_bar = Rect::from_min_size(ui.max_rect().min, Vec2::new(ui.max_rect().width(), 2.5));
+                    paint_prism_hairline(ui.painter(), top_bar);
+                }
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
                     ui.label(
@@ -785,13 +801,16 @@ impl ZaloNativeApp {
                             self.ram.private_mb, self.ram.working_set_mb
                         ))
                         .size(12.0)
-                        .color(Color32::from_rgb(16, 150, 72)),
+                        .color(t.online_dot),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(12.0);
-                        if ui.button(if self.dark_mode { "Sáng" } else { "Tối" }).clicked() {
-                            self.dark_mode = !self.dark_mode;
-                            self.apply_theme(ctx);
+                        if ui
+                            .button(format!("Style: {}", self.theme.display_name()))
+                            .on_hover_text("Đổi giao diện (Ctrl+Shift+T để chuyển nhanh)")
+                            .clicked()
+                        {
+                            self.show_theme_modal = !self.show_theme_modal;
                         }
                         if ui.button(if self.show_logs { "Ẩn Log" } else { "Xem Log" }).clicked() {
                             self.show_logs = !self.show_logs;
@@ -815,27 +834,20 @@ impl ZaloNativeApp {
                         RichText::new("LVZ")
                             .size(34.0)
                             .strong()
-                            .color(ZALO_BLUE),
+                            .color(t.accent),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("Đăng nhập tài khoản Zalo bằng mã QR (LVZ Rust GPU Core — Không Chromium)")
                             .size(14.0)
-                            .color(text_muted),
+                            .color(t.text_muted),
                     );
                     ui.add_space(20.0);
 
                     Frame::new()
-                        .fill(card_bg)
-                        .corner_radius(CornerRadius::same(12))
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            if self.dark_mode {
-                                Color32::from_rgb(48, 56, 70)
-                            } else {
-                                Color32::from_rgb(218, 226, 238)
-                            },
-                        ))
+                        .fill(t.card_bg)
+                        .corner_radius(CornerRadius::same(t.card_radius))
+                        .stroke(Stroke::new(1.0_f32, t.border))
                         .inner_margin(Margin::symmetric(32, 28))
                         .show(ui, |ui| {
                             ui.set_width(320.0);
@@ -848,7 +860,7 @@ impl ZaloNativeApp {
                                         ui.label(
                                             RichText::new("Đang lấy mã QR từ Zalo...")
                                                 .size(14.0)
-                                                .color(text_primary),
+                                                .color(t.text_primary),
                                         );
                                         ui.add_space(80.0);
                                     }
@@ -867,13 +879,13 @@ impl ZaloNativeApp {
                                             RichText::new("Mở Zalo trên điện thoại và quét mã")
                                                 .size(14.0)
                                                 .strong()
-                                                .color(text_primary),
+                                                .color(t.text_primary),
                                         );
                                         ui.add_space(4.0);
                                         ui.label(
                                             RichText::new("Khuyến nghị test trước trên tài khoản phụ")
                                                 .size(12.0)
-                                                .color(text_muted),
+                                                .color(t.text_muted),
                                         );
                                         ui.add_space(10.0);
                                         if ui.button("Tải lại mã QR").clicked() {
@@ -888,13 +900,13 @@ impl ZaloNativeApp {
                                             RichText::new(format!("Đã quét bởi: {user_name}"))
                                                 .size(16.0)
                                                 .strong()
-                                                .color(ZALO_BLUE),
+                                                .color(t.accent),
                                         );
                                         ui.add_space(6.0);
                                         ui.label(
                                             RichText::new("Hãy bấm Xác nhận đăng nhập trên điện thoại")
                                                 .size(13.0)
-                                                .color(text_primary),
+                                                .color(t.text_primary),
                                         );
                                         ui.add_space(50.0);
                                     }
@@ -904,19 +916,19 @@ impl ZaloNativeApp {
                                             RichText::new("Không thể đăng nhập bằng QR")
                                                 .size(15.0)
                                                 .strong()
-                                                .color(Color32::from_rgb(215, 65, 65)),
+                                                .color(t.error_fg),
                                         );
                                         ui.add_space(8.0);
                                         ui.label(
-                                            RichText::new(reason).size(12.5).color(text_muted),
+                                            RichText::new(reason).size(12.5).color(t.text_muted),
                                         );
                                         ui.add_space(16.0);
                                         let btn = egui::Button::new(
                                             RichText::new("Tạo mã QR mới")
-                                                .color(Color32::WHITE)
+                                                .color(t.accent_fg)
                                                 .strong(),
                                         )
-                                        .fill(ZALO_BLUE);
+                                        .fill(t.accent);
                                         if ui.add_sized([180.0, 34.0], btn).clicked() {
                                             let _ = self.worker.tx.send(UiCommand::RefreshQr);
                                         }
@@ -934,7 +946,7 @@ impl ZaloNativeApp {
                     ui.label(
                         RichText::new(format!("Protocol target: {ZALO_BUILD_PROVENANCE}"))
                             .size(11.5)
-                            .color(text_muted),
+                            .color(t.text_muted),
                     );
                 });
             });
@@ -961,7 +973,9 @@ impl ZaloNativeApp {
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
-            ctx.request_repaint_after(std::time::Duration::from_millis(180));
+            if ctx.input(|i| i.focused) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(240));
+            }
         }
         resp
     }
@@ -983,52 +997,36 @@ impl ZaloNativeApp {
             is_group,
             diameter,
             ring_white,
+            self.theme.spec().accent,
         )
     }
 
     fn render_main_chat(&mut self, ctx: &egui::Context) {
-        let pane_bg = if self.dark_mode {
-            Color32::from_rgb(24, 28, 36)
-        } else {
-            Color32::WHITE
-        };
-        let chat_bg = if self.dark_mode {
-            Color32::from_rgb(17, 21, 28)
-        } else {
-            Color32::from_rgb(235, 240, 247)
-        };
-        let border_col = if self.dark_mode {
-            Color32::from_rgb(45, 52, 66)
-        } else {
-            Color32::from_rgb(220, 226, 235)
-        };
-        let text_primary = if self.dark_mode {
-            Color32::from_rgb(240, 244, 248)
-        } else {
-            Color32::from_rgb(24, 30, 41)
-        };
-        let text_muted = if self.dark_mode {
-            Color32::from_rgb(154, 165, 182)
-        } else {
-            Color32::from_rgb(104, 114, 130)
-        };
+        let t = self.theme.spec();
 
         if !self.self_avatar_url.is_empty() {
             let avt = self.self_avatar_url.clone();
             self.request_image_once(&avt, true);
         }
 
-        // 1. Left #0068FF Navigation Rail
+        // 1. Left Navigation Rail
         egui::SidePanel::left("zalo-nav-rail")
             .exact_width(64.0)
             .resizable(false)
-            .frame(Frame::new().fill(ZALO_BLUE).inner_margin(Margin::symmetric(8, 12)))
+            .frame(Frame::new().fill(t.rail_bg).inner_margin(Margin::symmetric(8, 12)))
             .show(ctx, |ui| {
+                if t.has_prism_accents {
+                    let top_strip = Rect::from_min_size(
+                        ui.max_rect().min - Vec2::new(8.0, 12.0),
+                        Vec2::new(64.0, 2.5),
+                    );
+                    paint_prism_hairline(ui.painter(), top_strip);
+                }
                 ui.vertical_centered(|ui| {
                     self.render_lvz_pixel_logo(ctx, ui, 40.0)
                         .on_hover_text("LVZ — Zalo Native Core");
                     ui.add_space(2.0);
-                    ui.label(RichText::new("LVZ").size(10.0).strong().color(Color32::WHITE));
+                    ui.label(RichText::new("LVZ").size(10.0).strong().color(t.rail_icon_fg));
                     ui.add_space(10.0);
 
                     let resp = self.render_avatar(
@@ -1048,6 +1046,7 @@ impl ZaloNativeApp {
                         RailIcon::Chat,
                         "Tất cả tin nhắn",
                         self.conv_filter == ConvFilter::All,
+                        &t,
                     ) {
                         self.conv_filter = ConvFilter::All;
                     }
@@ -1057,6 +1056,7 @@ impl ZaloNativeApp {
                         RailIcon::Friends,
                         "Danh sách bạn bè",
                         self.conv_filter == ConvFilter::Friends,
+                        &t,
                     ) {
                         self.conv_filter = ConvFilter::Friends;
                     }
@@ -1066,6 +1066,7 @@ impl ZaloNativeApp {
                         RailIcon::Groups,
                         "Danh sách nhóm",
                         self.conv_filter == ConvFilter::Groups,
+                        &t,
                     ) {
                         self.conv_filter = ConvFilter::Groups;
                     }
@@ -1075,13 +1076,14 @@ impl ZaloNativeApp {
                         RailIcon::AddAccount,
                         "Nhiều tài khoản (Mở thêm cửa sổ Zalo)",
                         self.show_accounts_modal,
+                        &t,
                     ) {
                         self.show_accounts_modal = !self.show_accounts_modal;
                         self.account_launch_error = None;
                     }
 
                     ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                        if paint_rail_icon_btn(ui, RailIcon::Logout, "Đăng xuất", false) {
+                        if paint_rail_icon_btn(ui, RailIcon::Logout, "Đăng xuất", false, &t) {
                             let _ = self.worker.tx.send(UiCommand::Logout);
                         }
                         ui.add_space(8.0);
@@ -1094,6 +1096,7 @@ impl ZaloNativeApp {
                                 "Xem Log kết nối"
                             },
                             self.show_logs,
+                            &t,
                         ) {
                             self.show_logs = !self.show_logs;
                         }
@@ -1101,15 +1104,11 @@ impl ZaloNativeApp {
                         if paint_rail_icon_btn(
                             ui,
                             RailIcon::Theme,
-                            if self.dark_mode {
-                                "Chuyển giao diện Sáng"
-                            } else {
-                                "Chuyển giao diện Tối"
-                            },
-                            false,
+                            &format!("Giao diện: {} (Ctrl+Shift+T để đổi nhanh)", self.theme.display_name()),
+                            self.show_theme_modal,
+                            &t,
                         ) {
-                            self.dark_mode = !self.dark_mode;
-                            self.apply_theme(ctx);
+                            self.show_theme_modal = !self.show_theme_modal;
                         }
                         ui.add_space(8.0);
                         if paint_rail_icon_btn(
@@ -1121,6 +1120,7 @@ impl ZaloNativeApp {
                                 "Thông báo Windows: ĐANG TẮT (bấm để bật)"
                             },
                             self.notifications_enabled,
+                            &t,
                         ) {
                             self.notifications_enabled = !self.notifications_enabled;
                         }
@@ -1130,6 +1130,7 @@ impl ZaloNativeApp {
                             RailIcon::Sync,
                             "Đồng bộ hồ sơ, Cloud, ghim & tin nhắn gần đây",
                             false,
+                            &t,
                         ) {
                             let _ = self.worker.tx.send(UiCommand::RefreshConversations);
                         }
@@ -1138,12 +1139,6 @@ impl ZaloNativeApp {
             });
 
         // 2. Middle Conversation List Pane
-        let palette = UiPalette {
-            pane_bg,
-            border_col,
-            text_primary,
-            text_muted,
-        };
         let ConvListRenderOutput {
             panel_rect: _,
             to_fetch_avatars,
@@ -1155,8 +1150,8 @@ impl ZaloNativeApp {
             &self.conversations,
             self.selected_conv_id.as_deref(),
             &self.avatar_textures,
-            self.dark_mode,
-            palette,
+            &self.failed_images,
+            t,
         );
 
         for u in to_fetch_avatars {
@@ -1178,7 +1173,7 @@ impl ZaloNativeApp {
         let mut pending_undo: Option<ChatMessage> = None;
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(chat_bg))
+            .frame(Frame::new().fill(t.chat_bg))
             .show(ctx, |ui| {
                 let selected = self
                     .selected_conv_id
@@ -1194,7 +1189,7 @@ impl ZaloNativeApp {
                     self.ram.private_mb,
                     &self.ws_status,
                     &self.sync_status,
-                    palette,
+                    t,
                 );
                 if header_actions.mobile_sync {
                     let _ = self.worker.tx.send(UiCommand::SyncFromMobile);
@@ -1213,11 +1208,13 @@ impl ZaloNativeApp {
                 if !self.mobile_sync_banner.is_empty() {
                     let mut dismiss_banner = false;
                     let mut cancel_mobile = false;
-                    let banner_fill = if self.mobile_sync_active {
-                        Color32::from_rgba_unmultiplied(0, 104, 255, 22)
-                    } else {
-                        Color32::from_rgba_unmultiplied(22, 163, 74, 22)
-                    };
+                    let banner_base = if self.mobile_sync_active { t.accent } else { t.online_dot };
+                    let banner_fill = Color32::from_rgba_unmultiplied(
+                        banner_base.r(),
+                        banner_base.g(),
+                        banner_base.b(),
+                        24,
+                    );
                     Frame::new()
                         .fill(banner_fill)
                         .inner_margin(Margin::symmetric(14, 7))
@@ -1229,7 +1226,7 @@ impl ZaloNativeApp {
                                 ui.label(
                                     RichText::new(&self.mobile_sync_banner)
                                         .size(12.0)
-                                        .color(text_primary),
+                                        .color(t.text_primary),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if self.mobile_sync_active {
@@ -1258,8 +1255,15 @@ impl ZaloNativeApp {
                         ui.label(
                             RichText::new("Chào mừng tới LVZ — Chọn bạn bè hoặc nhóm bên trái để nhắn tin")
                                 .size(14.5)
-                                .color(text_muted),
+                                .color(t.text_muted),
                         );
+                        ui.add_space(10.0);
+                        if ui
+                            .button(format!("Style hiện tại: {} (Đổi giao diện)", self.theme.display_name()))
+                            .clicked()
+                        {
+                            self.show_theme_modal = true;
+                        }
                     });
                     return;
                 };
@@ -1300,7 +1304,7 @@ impl ZaloNativeApp {
                                     ui.label(
                                         RichText::new("Đang tải lịch sử & media từ máy chủ Zalo...")
                                             .size(11.5)
-                                            .color(text_muted),
+                                            .color(t.text_muted),
                                     );
                                 });
                             } else if ui
@@ -1312,7 +1316,7 @@ impl ZaloNativeApp {
                             }
                             if let Some(note) = &hist_note {
                                 ui.add_space(2.0);
-                                ui.label(RichText::new(note).size(11.0).color(text_muted));
+                                ui.label(RichText::new(note).size(11.0).color(t.text_muted));
                             }
                         });
                         ui.add_space(6.0);
@@ -1323,16 +1327,16 @@ impl ZaloNativeApp {
                                 ui.label(
                                     RichText::new("Chưa có tin nhắn cục bộ trong phiên này.\nTài khoản mới đăng nhập cần bấm 'Đồng bộ từ điện thoại' (hoặc xác nhận trên Zalo mobile) để kéo toàn bộ tin nhắn 1-1 & nhóm.")
                                         .size(13.0)
-                                        .color(text_muted),
+                                        .color(t.text_muted),
                                 );
                                 ui.add_space(10.0);
                                 ui.horizontal(|ui| {
                                     let mob_btn = egui::Button::new(
                                         RichText::new("Đồng bộ từ điện thoại")
-                                            .color(Color32::WHITE)
+                                            .color(t.accent_fg)
                                             .strong(),
                                     )
-                                    .fill(ZALO_BLUE);
+                                    .fill(t.accent);
                                     if ui.add(mob_btn).clicked() {
                                         trigger_mobile_sync = true;
                                     }
@@ -1353,8 +1357,7 @@ impl ZaloNativeApp {
                                 ui,
                                 m,
                                 conv.is_group,
-                                text_primary,
-                                text_muted,
+                                t,
                                 &mut pending_reply,
                                 &mut pending_reaction,
                                 &mut pending_undo,
@@ -1386,15 +1389,15 @@ impl ZaloNativeApp {
 
                 // Rich bottom composer bar (Media toolbar + reply/photo preview + input)
                 Frame::new()
-                    .fill(pane_bg)
-                    .stroke(Stroke::new(1.0_f32, border_col))
+                    .fill(t.composer_bg)
+                    .stroke(Stroke::new(1.0_f32, t.border))
                     .inner_margin(Margin::symmetric(14, 8))
                     .show(ui, |ui| {
                         if let Some(err) = &self.send_error {
                             ui.label(
                                 RichText::new(format!("Lỗi: {err}"))
                                     .size(11.5)
-                                    .color(Color32::from_rgb(220, 38, 38)),
+                                    .color(t.error_fg),
                             );
                         }
 
@@ -1451,12 +1454,9 @@ impl ZaloNativeApp {
                             let mut clicked_sticker: Option<StickerItem> = None;
 
                             Frame::new()
-                                .fill(if self.dark_mode {
-                                    Color32::from_rgb(30, 36, 46)
-                                } else {
-                                    Color32::from_rgb(245, 248, 253)
-                                })
-                                .corner_radius(CornerRadius::same(8))
+                                .fill(t.card_bg)
+                                .stroke(Stroke::new(1.0_f32, t.border))
+                                .corner_radius(CornerRadius::same(t.card_radius))
                                 .inner_margin(Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
@@ -1481,7 +1481,7 @@ impl ZaloNativeApp {
                                                 });
                                             } else if let Some(list) = items {
                                                 if list.is_empty() {
-                                                    ui.label(RichText::new("Không có sticker trong bộ này").size(12.0).color(text_muted));
+                                                    ui.label(RichText::new("Không có sticker trong bộ này").size(12.0).color(t.text_muted));
                                                 } else {
                                                     ui.horizontal_wrapped(|ui| {
                                                         for item in list.iter().take(36) {
@@ -1494,8 +1494,8 @@ impl ZaloNativeApp {
                                                             if resp.hovered() {
                                                                 ui.painter().rect_filled(
                                                                     rect,
-                                                                    CornerRadius::same(6),
-                                                                    Color32::from_rgba_unmultiplied(0, 104, 255, 28),
+                                                                    CornerRadius::same(t.widget_radius),
+                                                                    t.sidebar_item_hover,
                                                                 );
                                                             }
                                                             if let Some((tex, _)) = self.media_textures.get(&item.preview_url) {
@@ -1508,8 +1508,8 @@ impl ZaloNativeApp {
                                                             } else {
                                                                 ui.painter().rect_stroke(
                                                                     rect.shrink(4.0),
-                                                                    CornerRadius::same(6),
-                                                                    Stroke::new(1.0_f32, text_muted),
+                                                                    CornerRadius::same(t.widget_radius),
+                                                                    Stroke::new(1.0_f32, t.text_muted),
                                                                     egui::StrokeKind::Middle,
                                                                 );
                                                             }
@@ -1549,12 +1549,8 @@ impl ZaloNativeApp {
                         if let Some(target) = self.reply_target.clone() {
                             ui.add_space(4.0);
                             Frame::new()
-                                .fill(if self.dark_mode {
-                                    Color32::from_rgb(35, 44, 58)
-                                } else {
-                                    Color32::from_rgb(239, 244, 252)
-                                })
-                                .corner_radius(CornerRadius::same(6))
+                                .fill(t.quote_bg)
+                                .corner_radius(CornerRadius::same(t.widget_radius))
                                 .inner_margin(Margin::symmetric(8, 4))
                                 .show(ui, |ui| {
                                     let row_w = ui.available_width().max(120.0);
@@ -1582,7 +1578,7 @@ impl ZaloNativeApp {
                                                                 target.content
                                                             ))
                                                             .size(12.0)
-                                                            .color(ZALO_BLUE),
+                                                            .color(t.accent),
                                                         )
                                                         .truncate(),
                                                     );
@@ -1597,12 +1593,9 @@ impl ZaloNativeApp {
                         if let Some(staged) = &self.staged_photo {
                             ui.add_space(4.0);
                             Frame::new()
-                                .fill(if self.dark_mode {
-                                    Color32::from_rgb(35, 44, 58)
-                                } else {
-                                    Color32::from_rgb(239, 244, 252)
-                                })
-                                .corner_radius(CornerRadius::same(6))
+                                .fill(t.card_bg)
+                                .stroke(Stroke::new(1.0_f32, t.border))
+                                .corner_radius(CornerRadius::same(t.widget_radius))
                                 .inner_margin(Margin::symmetric(8, 4))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
@@ -1619,7 +1612,7 @@ impl ZaloNativeApp {
                                             ui.label(
                                                 RichText::new("Nhập chú thích (tùy chọn) rồi nhấn Enter/Gửi")
                                                     .size(11.0)
-                                                    .color(text_muted),
+                                                    .color(t.text_muted),
                                             );
                                         });
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1674,9 +1667,9 @@ impl ZaloNativeApp {
                             }
 
                             let send_btn = egui::Button::new(
-                                RichText::new("Gửi").color(Color32::WHITE).strong(),
+                                RichText::new("Gửi").color(t.accent_fg).strong(),
                             )
-                            .fill(ZALO_BLUE)
+                            .fill(t.accent)
                             .min_size(Vec2::new(76.0, 42.0));
                             if ui.add(send_btn).clicked() {
                                 self.submit_draft();
@@ -1722,27 +1715,25 @@ impl ZaloNativeApp {
         ui: &mut egui::Ui,
         m: &ChatMessage,
         is_group: bool,
-        text_primary: Color32,
-        text_muted: Color32,
+        t: ThemeSpec,
         pending_reply: &mut Option<ChatMessage>,
         pending_reaction: &mut Option<(ChatMessage, &'static str, i32)>,
         pending_undo: &mut Option<ChatMessage>,
     ) {
-        let bubble_bg = if m.is_self {
-            if self.dark_mode {
-                Color32::from_rgb(0, 86, 200)
-            } else {
-                Color32::from_rgb(229, 239, 255)
-            }
-        } else if self.dark_mode {
-            Color32::from_rgb(34, 41, 52)
+        let (bubble_bg, bubble_border, content_color, meta_color) = if m.is_self {
+            (
+                t.self_bubble_bg,
+                t.self_bubble_border,
+                t.self_bubble_text,
+                t.self_bubble_meta,
+            )
         } else {
-            Color32::WHITE
-        };
-        let content_color = if m.is_self && self.dark_mode {
-            Color32::WHITE
-        } else {
-            text_primary
+            (
+                t.peer_bubble_bg,
+                t.peer_bubble_border,
+                t.peer_bubble_text,
+                t.peer_bubble_meta,
+            )
         };
 
         let layout = if m.is_self {
@@ -1755,7 +1746,8 @@ impl ZaloNativeApp {
             ui.add_space(14.0);
             Frame::new()
                 .fill(bubble_bg)
-                .corner_radius(CornerRadius::same(10))
+                .stroke(Stroke::new(1.0_f32, bubble_border))
+                .corner_radius(CornerRadius::same(t.bubble_radius))
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_max_width(460.0);
@@ -1765,25 +1757,27 @@ impl ZaloNativeApp {
                                 RichText::new(&m.sender_name)
                                     .size(11.5)
                                     .strong()
-                                    .color(ZALO_BLUE),
+                                    .color(t.accent),
                             );
                         }
                         if !m.quote_preview.is_empty() {
-                            Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(0, 104, 255, 22))
-                                .corner_radius(CornerRadius::same(5))
-                                .inner_margin(Margin::symmetric(8, 4))
+                            let quote_resp = Frame::new()
+                                .fill(t.quote_bg)
+                                .corner_radius(CornerRadius::same(t.widget_radius.min(6)))
+                                .inner_margin(Margin::symmetric(10, 4))
                                 .show(ui, |ui| {
                                     ui.label(
                                         RichText::new(&m.quote_preview)
                                             .size(11.5)
-                                            .color(if m.is_self && self.dark_mode {
-                                                Color32::from_rgb(220, 235, 255)
-                                            } else {
-                                                text_muted
-                                            }),
+                                            .color(meta_color),
                                     );
                                 });
+                            let qr = quote_resp.response.rect;
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(qr.min, Pos2::new(qr.left() + 2.5, qr.bottom())),
+                                CornerRadius::same(1),
+                                t.quote_bar,
+                            );
                             ui.add_space(3.0);
                         }
                         if m.msg_type == "chat.sticker" {
@@ -1806,8 +1800,11 @@ impl ZaloNativeApp {
                                         Rect::from_min_max(Pos2::new(u0, 0.0), Pos2::new(u1, 1.0)),
                                         Color32::WHITE,
                                     );
-                                    ui.ctx()
-                                        .request_repaint_after(std::time::Duration::from_millis(frame_ms as u64));
+                                    if ui.ctx().input(|i| i.focused) {
+                                        ui.ctx().request_repaint_after(
+                                            std::time::Duration::from_millis(frame_ms as u64),
+                                        );
+                                    }
                                 } else {
                                     ui.painter().image(
                                         tex.id(),
@@ -1821,13 +1818,13 @@ impl ZaloNativeApp {
                                 ui.label(
                                     RichText::new("[Sticker — không tải được ảnh]")
                                         .size(12.5)
-                                        .color(text_muted),
+                                        .color(meta_color),
                                 );
                             } else if !m.thumb_url.is_empty() {
                                 ui.label(
                                     RichText::new("Đang tải sticker...")
                                         .size(12.0)
-                                        .color(text_muted),
+                                        .color(meta_color),
                                 );
                             } else {
                                 ui.label(RichText::new(&m.content).size(13.5).color(content_color));
@@ -1847,13 +1844,13 @@ impl ZaloNativeApp {
                                     ui.label(
                                         RichText::new("[Không tải được ảnh xem trước]")
                                             .size(11.5)
-                                            .color(text_muted),
+                                            .color(meta_color),
                                     );
                                 } else {
                                     ui.label(
                                         RichText::new("Đang tải ảnh...")
                                             .size(11.5)
-                                            .color(text_muted),
+                                            .color(meta_color),
                                     );
                                 }
                             }
@@ -1887,11 +1884,7 @@ impl ZaloNativeApp {
                             ui.label(
                                 RichText::new(format_ts(m.timestamp_ms))
                                     .size(10.5)
-                                    .color(if m.is_self && self.dark_mode {
-                                        Color32::from_rgb(210, 226, 250)
-                                    } else {
-                                        text_muted
-                                    }),
+                                    .color(meta_color),
                             );
                             if !m.reactions.is_empty() {
                                 ui.label(RichText::new(&m.reactions).size(11.5));
@@ -1961,8 +1954,90 @@ impl ZaloNativeApp {
         }
     }
 
+    fn render_theme_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_theme_modal;
+        let cur = self.theme;
+        let t = cur.spec();
+        let mut chosen: Option<ThemePreset> = None;
+
+        egui::Window::new("Phong cách giao diện LVZ (Style Studio)")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(570.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Chọn style giao diện hoàn toàn khác biệt cho LVZ (tự động lưu theo profile; bấm Ctrl+Shift+T để đổi nhanh).")
+                        .size(12.0)
+                        .color(t.text_muted),
+                );
+                ui.add_space(10.0);
+
+                egui::Grid::new("lvz-theme-studio-grid")
+                    .num_columns(2)
+                    .spacing([12.0, 12.0])
+                    .show(ui, |ui| {
+                        for (idx, &preset) in ThemePreset::ALL.iter().enumerate() {
+                            let is_active = preset == cur;
+                            let card_resp = Frame::new()
+                                .fill(if is_active { t.sidebar_item_selected } else { t.card_bg })
+                                .stroke(Stroke::new(
+                                    if is_active { 1.5_f32 } else { 1.0_f32 },
+                                    if is_active { t.accent } else { t.border },
+                                ))
+                                .corner_radius(CornerRadius::same(t.card_radius))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(250.0);
+                                    let (preview_rect, _) =
+                                        ui.allocate_exact_size(Vec2::new(250.0, 56.0), Sense::hover());
+                                    paint_theme_preview(ui.painter(), preview_rect, preset, is_active);
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(preset.display_name())
+                                                .size(13.5)
+                                                .strong()
+                                                .color(if is_active { t.accent } else { t.text_primary }),
+                                        );
+                                        if is_active {
+                                            ui.label(
+                                                RichText::new("• Đang dùng")
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(t.online_dot),
+                                            );
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new(preset.tagline())
+                                            .size(11.0)
+                                            .color(t.text_muted),
+                                    );
+                                })
+                                .response
+                                .interact(Sense::click());
+
+                            if card_resp.clicked() {
+                                chosen = Some(preset);
+                            }
+                            if idx % 2 == 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+
+        self.show_theme_modal = open;
+        if let Some(preset) = chosen {
+            self.set_theme(ctx, preset);
+        }
+    }
+
     fn render_accounts_modal(&mut self, ctx: &egui::Context) {
         let mut open = self.show_accounts_modal;
+        let t = self.theme.spec();
         let current_label = self
             .active_profile
             .clone()
@@ -1994,16 +2069,16 @@ impl ZaloNativeApp {
                 ui.label(
                     RichText::new("Mỗi profile có SQLite & session riêng (~47 MB RAM/cửa sổ), chạy song song không đụng nhau.")
                         .size(11.5)
-                        .color(Color32::GRAY),
+                        .color(t.text_muted),
                 );
                 ui.add_space(10.0);
 
                 let new_btn = egui::Button::new(
                     RichText::new(format!("+ Mở cửa sổ tài khoản mới ({next_auto})"))
-                        .color(Color32::WHITE)
+                        .color(t.accent_fg)
                         .strong(),
                 )
-                .fill(ZALO_BLUE);
+                .fill(t.accent);
                 if ui.add_sized([340.0, 32.0], new_btn).clicked() {
                     launch_target = Some(Some(next_auto.clone()));
                 }
@@ -2031,7 +2106,7 @@ impl ZaloNativeApp {
                     ui.label("• default (tài khoản chính)");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if current_label == "default" {
-                            ui.label(RichText::new("Đang mở").size(11.5).color(Color32::from_rgb(22, 163, 74)));
+                            ui.label(RichText::new("Đang mở").size(11.5).color(t.online_dot));
                         } else if ui.small_button("Mở").clicked() {
                             launch_target = Some(None);
                         }
@@ -2043,7 +2118,7 @@ impl ZaloNativeApp {
                         ui.label(format!("• {p}"));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if &current_label == p {
-                                ui.label(RichText::new("Đang mở").size(11.5).color(Color32::from_rgb(22, 163, 74)));
+                                ui.label(RichText::new("Đang mở").size(11.5).color(t.online_dot));
                             } else if ui.small_button("Mở").clicked() {
                                 launch_target = Some(Some(p.clone()));
                             }
@@ -2053,7 +2128,7 @@ impl ZaloNativeApp {
 
                 if let Some(err) = &self.account_launch_error {
                     ui.add_space(6.0);
-                    ui.label(RichText::new(err).size(11.5).color(Color32::from_rgb(220, 38, 38)));
+                    ui.label(RichText::new(err).size(11.5).color(t.error_fg));
                 }
             });
 
@@ -2073,6 +2148,13 @@ impl eframe::App for ZaloNativeApp {
         self.drain_picker_results();
         self.drain_events(ctx);
 
+        if ctx.input_mut(|i| {
+            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::T)
+        }) {
+            let next = self.theme.next();
+            self.set_theme(ctx, next);
+        }
+
         if self.last_ram_sample.elapsed().as_secs_f32() >= 2.0 {
             self.ram = sample_current_process_ram();
             self.last_ram_sample = Instant::now();
@@ -2087,25 +2169,47 @@ impl eframe::App for ZaloNativeApp {
         if self.show_accounts_modal {
             self.render_accounts_modal(ctx);
         }
+        if self.show_theme_modal {
+            self.render_theme_modal(ctx);
+        }
     }
 }
 
-fn paint_rail_icon_btn(ui: &mut egui::Ui, icon: RailIcon, tooltip: &str, active: bool) -> bool {
+fn paint_rail_icon_btn(
+    ui: &mut egui::Ui,
+    icon: RailIcon,
+    tooltip: &str,
+    active: bool,
+    t: &ThemeSpec,
+) -> bool {
     let size = Vec2::splat(42.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
 
     if active || hovered {
         let fill = if active {
-            ZALO_RAIL_ACTIVE
+            t.rail_icon_active_bg
         } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+            t.rail_icon_hover_bg
         };
-        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(t.widget_radius), fill);
+        if active && t.has_prism_accents {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(t.widget_radius),
+                Stroke::new(1.0_f32, t.rail_icon_active_fg),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
 
     let c = rect.center();
-    let fg = Color32::WHITE;
+    let fg = if active {
+        t.rail_icon_active_fg
+    } else {
+        t.rail_icon_fg
+    };
     let stroke = Stroke::new(1.8_f32, fg);
     let p = ui.painter();
 
@@ -2215,17 +2319,21 @@ fn paint_rail_icon_btn(ui: &mut egui::Ui, icon: RailIcon, tooltip: &str, active:
             if !enabled {
                 p.line_segment(
                     [c + Vec2::new(-7.5, -7.5), c + Vec2::new(7.5, 7.5)],
-                    Stroke::new(2.0_f32, Color32::from_rgb(255, 190, 190)),
+                    Stroke::new(2.0_f32, t.error_fg),
                 );
             }
         }
         RailIcon::Theme => {
-            p.circle_stroke(c, 5.0, stroke);
-            for i in 0..8 {
-                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
-                let d = Vec2::new(ang.cos(), ang.sin());
-                p.line_segment([c + d * 7.2, c + d * 9.5], stroke);
+            let pts = [
+                c + Vec2::new(0.0, -9.0),
+                c + Vec2::new(8.5, 0.0),
+                c + Vec2::new(0.0, 9.0),
+                c + Vec2::new(-8.5, 0.0),
+            ];
+            for i in 0..4 {
+                p.line_segment([pts[i], pts[(i + 1) % 4]], stroke);
             }
+            p.circle_filled(c, 2.3, fg);
         }
         RailIcon::Log => {
             let box_r = Rect::from_center_size(c, Vec2::new(18.0, 14.0));
@@ -2341,14 +2449,6 @@ fn format_ts(ts_ms: i64) -> String {
         .unwrap_or_default()
 }
 
-#[derive(Clone, Copy)]
-struct UiPalette {
-    pane_bg: Color32,
-    border_col: Color32,
-    text_primary: Color32,
-    text_muted: Color32,
-}
-
 struct ConvListRenderOutput {
     #[cfg_attr(not(test), allow(dead_code))]
     panel_rect: Rect,
@@ -2364,6 +2464,7 @@ struct ChatHeaderActions {
     right_rect: Rect,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_avatar_with_cache(
     ui: &mut egui::Ui,
     avatar_textures: &HashMap<String, TextureHandle>,
@@ -2372,6 +2473,7 @@ fn render_avatar_with_cache(
     is_group: bool,
     diameter: f32,
     ring_white: bool,
+    ring_fill: Color32,
 ) -> egui::Response {
     if !avatar_url.is_empty() {
         if let Some(tex) = avatar_textures.get(avatar_url) {
@@ -2405,7 +2507,7 @@ fn render_avatar_with_cache(
     ui.painter().circle_filled(
         rect.center(),
         diameter * 0.5 - 1.0,
-        if ring_white { ZALO_BLUE_DARK } else { avatar_col },
+        if ring_white { ring_fill } else { avatar_col },
     );
     if ring_white {
         ui.painter().circle_stroke(
@@ -2439,8 +2541,8 @@ fn render_conv_list_side_panel(
     conversations: &[Conversation],
     selected_conv_id: Option<&str>,
     avatar_textures: &HashMap<String, TextureHandle>,
-    dark_mode: bool,
-    palette: UiPalette,
+    failed_images: &HashSet<String>,
+    t: ThemeSpec,
 ) -> ConvListRenderOutput {
     let mut to_fetch_avatars: Vec<String> = Vec::new();
     let mut clicked_conv: Option<String> = None;
@@ -2450,10 +2552,10 @@ fn render_conv_list_side_panel(
         .width_range(240.0..=420.0)
         .resizable(true)
         .show_separator_line(true)
-        .frame(Frame::new().fill(palette.pane_bg).inner_margin(Margin::ZERO))
+        .frame(Frame::new().fill(t.sidebar_bg).inner_margin(Margin::ZERO))
         .show(ctx, |ui| {
             Frame::new()
-                .fill(palette.pane_bg)
+                .fill(t.sidebar_bg)
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     let search_w = ui.available_width().max(120.0);
@@ -2490,21 +2592,20 @@ fn render_conv_list_side_panel(
 
                     for idx in row_range {
                         let c = filtered[idx];
-                        if !c.avatar_url.is_empty() && !avatar_textures.contains_key(&c.avatar_url) {
+                        if !c.avatar_url.is_empty()
+                            && !avatar_textures.contains_key(&c.avatar_url)
+                            && !failed_images.contains(&c.avatar_url)
+                        {
                             to_fetch_avatars.push(c.avatar_url.clone());
                         }
                         let is_sel = selected_conv_id == Some(c.id.as_str());
                         let row_bg = if is_sel {
-                            if dark_mode {
-                                Color32::from_rgb(30, 58, 95)
-                            } else {
-                                Color32::from_rgb(229, 239, 255)
-                            }
+                            t.sidebar_item_selected
                         } else {
-                            palette.pane_bg
+                            t.sidebar_bg
                         };
 
-                        let resp = Frame::new()
+                        let frame_resp = Frame::new()
                             .fill(row_bg)
                             .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
@@ -2519,6 +2620,7 @@ fn render_conv_list_side_panel(
                                         c.is_group,
                                         40.0,
                                         false,
+                                        t.accent,
                                     );
                                     let text_col_w = ui.available_width().max(60.0);
                                     ui.allocate_ui_with_layout(
@@ -2534,7 +2636,7 @@ fn render_conv_list_side_panel(
                                                         ui.label(
                                                             RichText::new(format_ts(c.last_ts))
                                                                 .size(11.0)
-                                                                .color(palette.text_muted),
+                                                                .color(t.text_muted),
                                                         );
                                                     }
                                                     ui.with_layout(
@@ -2550,7 +2652,7 @@ fn render_conv_list_side_panel(
                                                                     RichText::new(title_str)
                                                                         .size(13.5)
                                                                         .strong()
-                                                                        .color(palette.text_primary),
+                                                                        .color(t.text_primary),
                                                                 )
                                                                 .truncate(),
                                                             );
@@ -2564,7 +2666,7 @@ fn render_conv_list_side_panel(
                                                 |ui| {
                                                     if c.unread_count > 0 {
                                                         Frame::new()
-                                                            .fill(Color32::from_rgb(225, 55, 55))
+                                                            .fill(t.badge_bg)
                                                             .corner_radius(CornerRadius::same(10))
                                                             .inner_margin(Margin::symmetric(6, 1))
                                                             .show(ui, |ui| {
@@ -2574,7 +2676,7 @@ fn render_conv_list_side_panel(
                                                                     )
                                                                     .size(10.5)
                                                                     .strong()
-                                                                    .color(Color32::WHITE),
+                                                                    .color(t.badge_fg),
                                                                 );
                                                             });
                                                     }
@@ -2595,7 +2697,7 @@ fn render_conv_list_side_panel(
                                                                 egui::Label::new(
                                                                     RichText::new(preview)
                                                                         .size(12.0)
-                                                                        .color(palette.text_muted),
+                                                                        .color(t.text_muted),
                                                                 )
                                                                 .truncate(),
                                                             );
@@ -2606,10 +2708,19 @@ fn render_conv_list_side_panel(
                                         },
                                     );
                                 });
-                            })
-                            .response
-                            .interact(Sense::click());
+                            });
 
+                        if is_sel {
+                            let r = frame_resp.response.rect;
+                            let bar = Rect::from_min_max(r.min, Pos2::new(r.left() + 3.0, r.bottom()));
+                            if t.has_prism_accents {
+                                paint_prism_hairline(ui.painter(), bar);
+                            } else {
+                                ui.painter().rect_filled(bar, CornerRadius::ZERO, t.sidebar_selected_bar);
+                            }
+                        }
+
+                        let resp = frame_resp.response.interact(Sense::click());
                         if resp.clicked() {
                             clicked_conv = Some(c.id.clone());
                         }
@@ -2631,7 +2742,7 @@ fn render_chat_header_bar(
     ram_private_mb: f64,
     ws_status: &WsStatus,
     sync_status: &str,
-    palette: UiPalette,
+    t: ThemeSpec,
 ) -> ChatHeaderActions {
     let mut actions = ChatHeaderActions {
         mobile_sync: false,
@@ -2641,9 +2752,9 @@ fn render_chat_header_bar(
         right_rect: Rect::NOTHING,
     };
 
-    Frame::new()
-        .fill(palette.pane_bg)
-        .stroke(Stroke::new(1.0_f32, palette.border_col))
+    let header_frame = Frame::new()
+        .fill(t.header_bg)
+        .stroke(Stroke::new(1.0_f32, t.border))
         .inner_margin(Margin::symmetric(16, 10))
         .show(ui, |ui| {
             let header_w = ui.available_width().max(200.0);
@@ -2659,16 +2770,22 @@ fn render_chat_header_bar(
                         };
                     };
 
+                    let ram_pill_bg = Color32::from_rgba_unmultiplied(
+                        t.online_dot.r(),
+                        t.online_dot.g(),
+                        t.online_dot.b(),
+                        26,
+                    );
                     let ram_resp = Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(16, 150, 72, 24))
-                        .corner_radius(CornerRadius::same(8))
+                        .fill(ram_pill_bg)
+                        .corner_radius(CornerRadius::same(t.widget_radius))
                         .inner_margin(Margin::symmetric(8, 4))
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(format!("RAM: {:.1} MB", ram_private_mb))
                                     .size(12.0)
                                     .strong()
-                                    .color(Color32::from_rgb(16, 150, 72)),
+                                    .color(t.online_dot),
                             );
                         });
                     track_right(ram_resp.response.rect);
@@ -2699,22 +2816,22 @@ fn render_chat_header_bar(
 
                     let (dot_col, short_status, full_status) = match ws_status {
                         WsStatus::Connected => (
-                            Color32::from_rgb(22, 163, 74),
+                            t.online_dot,
                             "Realtime".to_string(),
                             "Realtime đang hoạt động".to_string(),
                         ),
                         WsStatus::Connecting => (
-                            Color32::from_rgb(217, 119, 6),
+                            t.warn_fg,
                             "Đang kết nối...".to_string(),
                             "Đang kết nối WS...".to_string(),
                         ),
                         WsStatus::Disconnected => (
-                            Color32::GRAY,
+                            t.text_muted,
                             "Chưa kết nối".to_string(),
                             "Chưa kết nối WS".to_string(),
                         ),
                         WsStatus::Error(e) => (
-                            Color32::from_rgb(220, 38, 38),
+                            t.error_fg,
                             "Mất kết nối".to_string(),
                             e.clone(),
                         ),
@@ -2725,7 +2842,7 @@ fn render_chat_header_bar(
                         format!("{full_status}\n{sync_status}")
                     };
                     let st_lbl = ui
-                        .label(RichText::new(short_status).size(12.0).color(palette.text_muted))
+                        .label(RichText::new(short_status).size(12.0).color(t.text_muted))
                         .on_hover_text(&tooltip);
                     track_right(st_lbl.rect);
                     let dot_lbl = ui
@@ -2740,7 +2857,7 @@ fn render_chat_header_bar(
                         let sync_lbl = ui
                             .add(
                                 egui::Label::new(
-                                    RichText::new(sync_status).size(11.5).color(ZALO_BLUE),
+                                    RichText::new(sync_status).size(11.5).color(t.accent),
                                 )
                                 .truncate(),
                             )
@@ -2760,6 +2877,7 @@ fn render_chat_header_bar(
                                 conv.is_group,
                                 36.0,
                                 false,
+                                t.accent,
                             );
                             let title_w = ui.available_width().max(20.0);
                             ui.vertical(|ui| {
@@ -2769,7 +2887,7 @@ fn render_chat_header_bar(
                                         RichText::new(&conv.name)
                                             .size(16.0)
                                             .strong()
-                                            .color(palette.text_primary),
+                                            .color(t.text_primary),
                                     )
                                     .truncate(),
                                 )
@@ -2781,7 +2899,7 @@ fn render_chat_header_bar(
                                 };
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&sub).size(11.5).color(palette.text_muted),
+                                        RichText::new(&sub).size(11.5).color(t.text_muted),
                                     )
                                     .truncate(),
                                 );
@@ -2792,7 +2910,7 @@ fn render_chat_header_bar(
                                     RichText::new("Chọn một hội thoại để bắt đầu")
                                         .size(15.0)
                                         .strong()
-                                        .color(palette.text_primary),
+                                        .color(t.text_primary),
                                 )
                                 .truncate(),
                             );
@@ -2802,6 +2920,12 @@ fn render_chat_header_bar(
                 },
             );
         });
+
+    if t.has_prism_accents {
+        let hr = header_frame.response.rect;
+        let line = Rect::from_min_max(Pos2::new(hr.left(), hr.bottom() - 2.0), hr.max);
+        paint_prism_hairline(ui.painter(), line);
+    }
 
     actions
 }
@@ -2857,12 +2981,8 @@ mod tests {
             avatar_url: String::new(),
         };
         let avatar_textures = HashMap::new();
-        let palette = UiPalette {
-            pane_bg: Color32::WHITE,
-            border_col: Color32::from_rgb(220, 226, 235),
-            text_primary: Color32::from_rgb(24, 30, 41),
-            text_muted: Color32::from_rgb(104, 114, 130),
-        };
+        let failed_images = HashSet::new();
+        let t = ThemePreset::ObsidianPrism.spec();
         let mut search = String::new();
         let mut filter = ConvFilter::All;
 
@@ -2881,7 +3001,7 @@ mod tests {
                 nav_rect = egui::SidePanel::left("zalo-nav-rail")
                     .exact_width(64.0)
                     .resizable(false)
-                    .frame(Frame::new().fill(ZALO_BLUE).inner_margin(Margin::symmetric(8, 12)))
+                    .frame(Frame::new().fill(t.rail_bg).inner_margin(Margin::symmetric(8, 12)))
                     .show(ctx, |ui| {
                         ui.label("LVZ");
                     })
@@ -2895,13 +3015,13 @@ mod tests {
                     &convs,
                     Some(&convs[0].id),
                     &avatar_textures,
-                    false,
-                    palette,
+                    &failed_images,
+                    t,
                 );
                 conv_rect = out.panel_rect;
 
                 let cp_resp = egui::CentralPanel::default()
-                    .frame(Frame::new().fill(Color32::from_rgb(235, 240, 247)))
+                    .frame(Frame::new().fill(t.chat_bg))
                     .show(ctx, |ui| {
                         let actions = render_chat_header_bar(
                             ui,
@@ -2910,7 +3030,7 @@ mod tests {
                             68.5,
                             &WsStatus::Connected,
                             "Realtime + Đã đồng bộ",
-                            palette,
+                            t,
                         );
                         header_left = actions.left_rect;
                         header_right = actions.right_rect;
@@ -2935,5 +3055,38 @@ mod tests {
             header_left.max.x <= header_right.min.x + 1.0,
             "header title ({header_left:?}) overlapped right controls ({header_right:?})"
         );
+    }
+
+    #[test]
+    fn conv_list_never_queues_failed_avatar_url() {
+        let ctx = egui::Context::default();
+        let mut convs = sample_conversations();
+        convs.truncate(1);
+        convs[0].avatar_url = "https://example.invalid/dead_avatar.jpg".to_string();
+        let avatar_textures = HashMap::new();
+        let mut failed_images = HashSet::new();
+        failed_images.insert(convs[0].avatar_url.clone());
+        let t = ThemePreset::ObsidianPrism.spec();
+        let mut search = String::new();
+        let mut filter = ConvFilter::All;
+        let mut queued = Vec::new();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run(raw_input, |ctx| {
+            let out = render_conv_list_side_panel(
+                ctx,
+                &mut search,
+                &mut filter,
+                &convs,
+                None,
+                &avatar_textures,
+                &failed_images,
+                t,
+            );
+            queued = out.to_fetch_avatars;
+        });
+        assert!(queued.is_empty(), "failed avatar should not be re-queued: {queued:?}");
     }
 }

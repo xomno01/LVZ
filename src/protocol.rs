@@ -1057,6 +1057,68 @@ fn spawn_image_fetch(deps: &WorkerDeps, url: String, is_avatar: bool) {
     });
 }
 
+fn is_jxl_url(u: &str) -> bool {
+    let path = u.split(['?', '#']).next().unwrap_or(u);
+    path.to_ascii_lowercase().ends_with(".jxl")
+}
+
+fn jxl_to_jpg_fallback(u: &str) -> Option<String> {
+    let (base, rest) = match u.find(['?', '#']) {
+        Some(idx) => (&u[..idx], &u[idx..]),
+        None => (u, ""),
+    };
+    if !base.to_ascii_lowercase().ends_with(".jxl") {
+        return None;
+    }
+    let stem = &base[..base.len() - 4];
+    let swapped = if stem.contains("/jxl/") {
+        stem.replacen("/jxl/", "/", 1)
+    } else {
+        stem.to_string()
+    };
+    Some(format!("{swapped}.jpg{rest}"))
+}
+
+async fn fetch_image_bytes(
+    http: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let resp = http
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| format!("img http err: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("img HTTP {}", resp.status()));
+    }
+    if let Some(ct) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let ct_low = ct.to_ascii_lowercase();
+        if ct_low.starts_with("text/")
+            || ct_low.contains("json")
+            || ct_low.contains("html")
+        {
+            return Err(format!("non-image content-type: {ct}"));
+        }
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err("img exceeds 15 MB limit".to_string());
+    }
+    let bytes = resp.bytes().await.map_err(|e| format!("img read err: {e}"))?;
+    if bytes.len() > max_bytes {
+        return Err("img exceeds 15 MB limit".to_string());
+    }
+    Ok(bytes.to_vec())
+}
+
 async fn load_or_fetch_image(
     http: &reqwest::Client,
     url: &str,
@@ -1094,35 +1156,44 @@ async fn load_or_fetch_image(
         }
     }
 
-    let resp = http
-        .get(http_url)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|e| format!("img http err: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("img HTTP {}", resp.status()));
-    }
-    if resp.content_length().is_some_and(|len| len > MAX_IMG_BYTES as u64) {
-        return Err("img exceeds 15 MB limit".to_string());
-    }
-    let bytes = resp.bytes().await.map_err(|e| format!("img read err: {e}"))?;
-    if bytes.len() > MAX_IMG_BYTES {
-        return Err("img exceeds 15 MB limit".to_string());
-    }
+    let bytes = fetch_image_bytes(http, http_url, MAX_IMG_BYTES).await?;
+    let decode_primary = tokio::task::spawn_blocking(move || {
+        image::load_from_memory(&bytes).map_err(|e| format!("img decode err: {e}"))
+    })
+    .await
+    .map_err(|e| format!("img decode join: {e}"))?;
 
-    let (w, h, rgba) = tokio::task::spawn_blocking(move || -> Result<(usize, usize, Vec<u8>), String> {
-        let dyn_img = image::load_from_memory(&bytes).map_err(|e| format!("img decode err: {e}"))?;
-        Ok(if is_avatar {
+    let dyn_img = match decode_primary {
+        Ok(img) => img,
+        Err(primary_err) => {
+            if let Some(jpg_url) = jxl_to_jpg_fallback(http_url) {
+                if let Ok(fb_bytes) = fetch_image_bytes(http, &jpg_url, MAX_IMG_BYTES).await {
+                    tokio::task::spawn_blocking(move || {
+                        image::load_from_memory(&fb_bytes)
+                            .map_err(|e| format!("img decode err: {e}"))
+                    })
+                    .await
+                    .map_err(|e| format!("img decode join: {e}"))??
+                } else {
+                    return Err(primary_err);
+                }
+            } else {
+                return Err(primary_err);
+            }
+        }
+    };
+
+    let (w, h, rgba) = tokio::task::spawn_blocking(move || {
+        if is_avatar {
             make_circular_avatar_rgba(dyn_img, 64)
         } else if frames > 1 {
             resize_sprite_rgba(dyn_img, frames)
         } else {
             resize_media_rgba(dyn_img, 260)
-        })
+        }
     })
     .await
-    .map_err(|e| format!("img decode join: {e}"))??;
+    .map_err(|e| format!("img resize join: {e}"))?;
 
     let mut bin = Vec::with_capacity(8 + rgba.len());
     bin.extend_from_slice(&(w as u32).to_le_bytes());
@@ -5837,6 +5908,19 @@ fn first_valid_url(obj: &Value, keys: &[&str]) -> String {
     String::new()
 }
 
+fn first_valid_image_url(obj: &Value, keys: &[&str]) -> String {
+    for &k in keys {
+        if let Some(raw) = obj.get(k).and_then(|v| v.as_str()) {
+            if let Some(clean) = normalize_media_url(raw) {
+                if !is_jxl_url(&clean) {
+                    return clean;
+                }
+            }
+        }
+    }
+    first_valid_url(obj, keys)
+}
+
 fn parse_nested_params(obj: &Value) -> Option<Value> {
     match obj.get("params") {
         Some(Value::Object(_)) => obj.get("params").cloned(),
@@ -5911,10 +5995,14 @@ fn parse_rich_content(
         return (label.to_string(), String::new(), String::new(), None);
     }
 
-    let thumb_url = first_valid_url(
-        &obj,
-        &["thumb", "thumbUrl", "hdThumb", "normalUrl", "oriUrl", "href"],
-    );
+    let thumb_url = match msg_type {
+        "share.file" => first_valid_image_url(&obj, &["thumb", "thumbUrl"]),
+        "chat.recommended" => first_valid_image_url(&obj, &["thumb", "thumbUrl", "hdThumb"]),
+        _ => first_valid_image_url(
+            &obj,
+            &["thumb", "thumbUrl", "hdThumb", "normalUrl", "oriUrl", "href"],
+        ),
+    };
     let mut file_url = first_valid_url(
         &obj,
         &["hdUrl", "oriUrl", "href", "normalUrl", "thumb", "thumbUrl"],
@@ -7092,5 +7180,50 @@ mod tests {
         assert!(first_lines[1].starts_with("Content-Disposition: form-data;"));
         assert!(first_lines[1].contains("filename=\"evil___X-Injected: 1_next.png\""));
         assert_eq!(first_lines[2], "Content-Type: image/png");
+    }
+
+    #[test]
+    fn parse_rich_content_never_uses_webpage_or_file_href_as_thumb() {
+        let link_msg = json!({
+            "uidFrom": "1000000000000000002",
+            "idTo": "1000000000000000001",
+            "msgId": "9501",
+            "msgType": "chat.recommended",
+            "content": {"title": "Post", "href": "https://x.com/user/status/123456"}
+        });
+        let parsed_link = parse_ws_msg(&link_msg, false, "1000000000000000001").unwrap();
+        assert_eq!(parsed_link.thumb_url, "");
+        assert_eq!(parsed_link.file_url, "https://x.com/user/status/123456");
+
+        let file_msg = json!({
+            "uidFrom": "1000000000000000002",
+            "idTo": "1000000000000000001",
+            "msgId": "9502",
+            "msgType": "share.file",
+            "content": {"title": "archive.bin", "href": "https://file-stal-14.dlfl.vn/gr/abc"}
+        });
+        let parsed_file = parse_ws_msg(&file_msg, false, "1000000000000000001").unwrap();
+        assert_eq!(parsed_file.thumb_url, "");
+        assert_eq!(parsed_file.file_url, "https://file-stal-14.dlfl.vn/gr/abc");
+    }
+
+    #[test]
+    fn parse_rich_content_prefers_non_jxl_thumb_over_jxl() {
+        let photo_msg = json!({
+            "uidFrom": "1000000000000000002",
+            "idTo": "1000000000000000001",
+            "msgId": "9503",
+            "msgType": "chat.photo",
+            "content": {
+                "thumb": "https://photo-stal-13.zdn.vn/gr/jxl/123/img.jxl",
+                "normalUrl": "https://photo-stal-13.zdn.vn/gr/123/img.jpg"
+            }
+        });
+        let parsed = parse_ws_msg(&photo_msg, false, "1000000000000000001").unwrap();
+        assert_eq!(parsed.thumb_url, "https://photo-stal-13.zdn.vn/gr/123/img.jpg");
+        assert_eq!(
+            jxl_to_jpg_fallback("https://photo-stal-13.zdn.vn/gr/jxl/123/img.jxl").as_deref(),
+            Some("https://photo-stal-13.zdn.vn/gr/123/img.jpg")
+        );
     }
 }

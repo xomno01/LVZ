@@ -8,6 +8,7 @@ mod models;
 mod protocol;
 mod ram_monitor;
 mod storage;
+mod theme;
 mod ui;
 mod win_native;
 
