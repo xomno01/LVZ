@@ -12,7 +12,8 @@ use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -301,6 +302,90 @@ pub fn read_clipboard_image_png() -> Option<(Vec<u8>, u32, u32)> {
         .write_to(&mut cursor, ImageFormat::Png)
         .ok()?;
     Some((cursor.into_inner(), w, h))
+}
+
+pub fn copy_image_rgba_to_clipboard(width: usize, height: usize, rgba: &[u8]) -> Result<(), String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| format!("Không mở được clipboard: {e}"))?;
+    cb.set_image(arboard::ImageData {
+        width,
+        height,
+        bytes: std::borrow::Cow::Borrowed(rgba),
+    })
+    .map_err(|e| format!("Không chép được ảnh vào clipboard: {e}"))
+}
+
+pub fn save_image_png_dialog(
+    default_name: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<Option<PathBuf>, String> {
+    let rgba_img = RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| "Dữ liệu RGBA ảnh không hợp lệ.".to_string())?;
+
+    let mut filter_utf16: Vec<u16> = Vec::new();
+    for part in ["Hình ảnh PNG (*.png)", "*.png"] {
+        filter_utf16.extend(part.encode_utf16());
+        filter_utf16.push(0);
+    }
+    filter_utf16.push(0);
+
+    let sanitized: String = default_name
+        .chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let stem = if sanitized.trim().is_empty() {
+        "lvz-image.png".to_string()
+    } else if sanitized.to_ascii_lowercase().ends_with(".png") {
+        sanitized
+    } else {
+        format!("{sanitized}.png")
+    };
+
+    let mut file_buf = vec![0u16; 2048];
+    for (dst, u) in file_buf.iter_mut().take(2040).zip(stem.encode_utf16()) {
+        *dst = u;
+    }
+
+    let title_w = to_wide_null("Lưu hình ảnh từ LVZ");
+    let def_ext_w = to_wide_null("png");
+    let chosen: Option<PathBuf> = unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = find_self_window_hwnd();
+        ofn.lpstrFilter = filter_utf16.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = file_buf.as_mut_ptr();
+        ofn.nMaxFile = file_buf.len() as u32;
+        ofn.lpstrTitle = title_w.as_ptr();
+        ofn.lpstrDefExt = def_ext_w.as_ptr();
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+        if GetSaveFileNameW(&mut ofn) != 0 {
+            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+            if end > 0 {
+                Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    let Some(path) = chosen else {
+        return Ok(None);
+    };
+    image::DynamicImage::ImageRgba8(rgba_img)
+        .save_with_format(&path, ImageFormat::Png)
+        .map_err(|e| format!("Lưu tệp PNG thất bại: {e}"))?;
+    Ok(Some(path))
 }
 
 #[cfg(test)]

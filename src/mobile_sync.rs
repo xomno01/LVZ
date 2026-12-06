@@ -1353,19 +1353,20 @@ pub fn convert_cross_msgs_to_chat_messages(
             "chat.recommended" => {
                 if let Some(att) = &attach_opt {
                     file_url = clean_http_url(&att.href);
-                    thumb_url = clean_http_url(&att.thumb);
-                    let t = if !att.title.trim().is_empty() {
-                        att.title.trim()
-                    } else {
-                        file_url.as_str()
-                    };
-                    if t.is_empty() {
-                        "[Liên kết]".to_string()
-                    } else {
-                        format!("[Liên kết] {t}")
+                    let candidate_thumb = clean_http_url(&att.thumb);
+                    if !candidate_thumb.is_empty()
+                        && crate::protocol::is_valid_image_url(&candidate_thumb, &file_url)
+                    {
+                        thumb_url = candidate_thumb;
                     }
+                    crate::protocol::format_link_card_storage(
+                        &att.title,
+                        "",
+                        &att.description,
+                        &file_url,
+                    )
                 } else {
-                    "[Liên kết]".to_string()
+                    "Liên kết chia sẻ".to_string()
                 }
             }
             "chat.undo" => "[Tin nhắn đã thu hồi]".to_string(),

@@ -124,6 +124,9 @@ pub enum UiCommand {
         url: String,
         is_avatar: bool,
     },
+    FetchFullImage {
+        url: String,
+    },
     SendMessage {
         conv_id: String,
         peer_id: String,
@@ -257,6 +260,16 @@ pub enum AppEvent {
     },
     ImageFailed {
         url: String,
+    },
+    FullImageReady {
+        url: String,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    },
+    FullImageFailed {
+        url: String,
+        error: String,
     },
     StickerPackLoaded {
         cate_id: i64,

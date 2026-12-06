@@ -10,6 +10,7 @@ mod ram_monitor;
 mod storage;
 mod theme;
 mod ui;
+mod win_emoji;
 mod win_native;
 
 use std::sync::Arc;

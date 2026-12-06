@@ -40,7 +40,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, Semaphore};
@@ -315,6 +315,282 @@ fn normalize_media_url(raw: &str) -> Option<String> {
     }
 }
 
+pub fn is_valid_image_url(raw: &str, exclude_href: &str) -> bool {
+    let Some(norm) = normalize_media_url(raw) else {
+        return false;
+    };
+    let ex = exclude_href.trim();
+    if !ex.is_empty() && norm == ex {
+        return false;
+    }
+    let path = norm.split(['?', '#']).next().unwrap_or(&norm).to_ascii_lowercase();
+    !matches!(
+        path.rsplit('.').next(),
+        Some("html" | "htm" | "php" | "asp" | "aspx")
+    )
+}
+
+fn clamp_chars_ellipsis(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", prefix.trim_end())
+}
+
+fn collapse_text_lines_clamped(raw: &str, max_chars: usize) -> String {
+    let normalized = raw.replace("\r\n", "\n");
+    let mut lines: Vec<&str> = Vec::new();
+    let mut blank_run = 0usize;
+    for line in normalized.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            if !lines.is_empty() && blank_run == 0 {
+                lines.push("");
+            }
+            blank_run += 1;
+        } else {
+            lines.push(t);
+            blank_run = 0;
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    clamp_chars_ellipsis(&lines.join("\n"), max_chars)
+}
+
+pub fn format_link_card_storage(
+    caption: &str,
+    media_title: &str,
+    desc: &str,
+    href: &str,
+) -> String {
+    let href_trim = href.trim();
+    let cap_raw = caption.trim();
+    let cap_stripped = cap_raw
+        .strip_prefix("[Liên kết]")
+        .map(str::trim)
+        .unwrap_or(cap_raw);
+    let clean_caption = if cap_stripped.is_empty() || cap_stripped == href_trim {
+        String::new()
+    } else {
+        collapse_text_lines_clamped(cap_stripped, 520)
+    };
+
+    let mtitle_raw = media_title.trim();
+    let clean_title = if mtitle_raw.is_empty() || mtitle_raw == href_trim || mtitle_raw == clean_caption {
+        String::new()
+    } else {
+        collapse_text_lines_clamped(mtitle_raw, 200)
+    };
+
+    let clean_desc_filtered: String = desc
+        .replace("\r\n", "\n")
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.is_empty() || (*l != href_trim && *l != clean_title && *l != clean_caption))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let clean_desc = if clean_desc_filtered.is_empty() {
+        String::new()
+    } else {
+        collapse_text_lines_clamped(&clean_desc_filtered, 360)
+    };
+
+    let mut meta_parts: Vec<String> = Vec::new();
+    if !clean_title.is_empty() {
+        meta_parts.push(clean_title);
+    }
+    if !clean_desc.is_empty() {
+        meta_parts.push(clean_desc);
+    }
+
+    match (!clean_caption.is_empty(), meta_parts.is_empty()) {
+        (true, false) => format!("{clean_caption}\n──\n{}", meta_parts.join("\n")),
+        (false, false) => meta_parts.join("\n"),
+        (true, true) => clean_caption,
+        (false, true) => {
+            if !href_trim.is_empty() {
+                href_trim.to_string()
+            } else {
+                "Liên kết chia sẻ".to_string()
+            }
+        }
+    }
+}
+
+pub fn format_link_sidebar_preview(stored_content: &str, href: &str) -> String {
+    let first = stored_content
+        .split("\n──\n")
+        .next()
+        .unwrap_or(stored_content)
+        .replace('\n', " ");
+    let clean = first
+        .trim()
+        .strip_prefix("[Liên kết]")
+        .unwrap_or(first.trim())
+        .trim();
+    let label = if !clean.is_empty() {
+        clean.to_string()
+    } else if let Some(host) = url::Url::parse(href.trim()).ok().and_then(|u| u.host_str().map(str::to_string)) {
+        host
+    } else {
+        "Liên kết".to_string()
+    };
+    clamp_chars_ellipsis(&format!("🔗 {label}"), 80)
+}
+
+fn decode_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+}
+
+fn extract_meta_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let mut idx = 0usize;
+    while let Some(rel) = lower[idx..].find(attr_name) {
+        let start = idx + rel;
+        let prev_ok = start == 0
+            || lower.as_bytes()[start - 1].is_ascii_whitespace()
+            || lower.as_bytes()[start - 1] == b'<';
+        let after_idx = start + attr_name.len();
+        if prev_ok && after_idx < tag.len() {
+            let mut rest = tag[after_idx..].trim_start();
+            if let Some(eq_rest) = rest.strip_prefix('=') {
+                rest = eq_rest.trim_start();
+                if let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+                    let inner = &rest[1..];
+                    if let Some(end) = inner.find(quote) {
+                        return Some(decode_html_entities(inner[..end].trim()));
+                    }
+                } else {
+                    let end = rest
+                        .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                        .unwrap_or(rest.len());
+                    if end > 0 {
+                        return Some(decode_html_entities(rest[..end].trim()));
+                    }
+                }
+            }
+        }
+        idx = after_idx;
+    }
+    None
+}
+
+fn parse_html_meta(html: &str, base_url: &url::Url) -> (String, String, String) {
+    let mut og_title = String::new();
+    let mut title_tag = String::new();
+    let mut og_desc = String::new();
+    let mut og_image = String::new();
+
+    let lower = html.to_ascii_lowercase();
+    if let Some(ts) = lower.find("<title") {
+        if let Some(gt) = lower[ts..].find('>') {
+            let content_start = ts + gt + 1;
+            if let Some(end) = lower[content_start..].find("</title>") {
+                title_tag = decode_html_entities(html[content_start..content_start + end].trim());
+            }
+        }
+    }
+
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<meta") {
+        let start = pos + rel;
+        let Some(end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let tag = &html[start..=start + end_rel];
+        let key = extract_meta_attr(tag, "property")
+            .or_else(|| extract_meta_attr(tag, "name"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if let Some(content) = extract_meta_attr(tag, "content").filter(|s| !s.is_empty()) {
+            match key.as_str() {
+                "og:title" | "twitter:title" if og_title.is_empty() => og_title = content,
+                "og:description" | "twitter:description" | "description" if og_desc.is_empty() => {
+                    og_desc = content
+                }
+                "og:image" | "twitter:image" | "og:image:secure_url" if og_image.is_empty() => {
+                    if let Ok(resolved) = base_url.join(&content) {
+                        let res_s = resolved.to_string();
+                        if is_valid_image_url(&res_s, base_url.as_str()) {
+                            og_image = res_s;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        pos = start + end_rel + 1;
+    }
+
+    let final_title = if !og_title.is_empty() {
+        clamp_chars_ellipsis(&og_title, 200)
+    } else {
+        clamp_chars_ellipsis(&title_tag, 200)
+    };
+    let final_desc = clamp_chars_ellipsis(&og_desc, 320);
+    (final_title, final_desc, og_image)
+}
+
+async fn fetch_link_preview_meta(raw_url: &str) -> (String, String, String, String) {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return (String::new(), String::new(), String::new(), String::new());
+    };
+    let host = parsed.host_str().unwrap_or("").to_string();
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return (host, String::new(), String::new(), String::new());
+    }
+
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::USER_AGENT,
+        reqwest::header::HeaderValue::from_static(USER_AGENT),
+    );
+    let client = match apply_env_root_cert(
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(3)),
+    )
+    .build()
+    {
+        Ok(c) => c,
+        Err(_) => return (host, String::new(), String::new(), String::new()),
+    };
+
+    let Ok(resp) = client.get(parsed.clone()).send().await else {
+        return (host, String::new(), String::new(), String::new());
+    };
+    if !resp.status().is_success() {
+        return (host, String::new(), String::new(), String::new());
+    }
+    let is_html = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("html"));
+    if !is_html {
+        return (host, String::new(), String::new(), String::new());
+    }
+    let Ok(bytes) = resp.bytes().await else {
+        return (host, String::new(), String::new(), String::new());
+    };
+    let cap = bytes.len().min(256 * 1024);
+    let html = String::from_utf8_lossy(&bytes[..cap]);
+    let (title, desc, thumb) = parse_html_meta(&html, &parsed);
+    (host, title, desc, thumb)
+}
+
 fn format_duration_ms(ms: i64) -> String {
     if ms <= 0 {
         return String::new();
@@ -547,6 +823,7 @@ pub fn spawn_worker(
 struct ActiveMobileSync {
     keypair: Arc<RsaSyncKeyPair>,
     pc_name: String,
+    cancelled: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone)]
@@ -876,6 +1153,9 @@ async fn worker_main(
                     }
                     UiCommand::FetchImage { url, is_avatar } => {
                         spawn_image_fetch(&ctx.deps(), url, is_avatar);
+                    }
+                    UiCommand::FetchFullImage { url } => {
+                        spawn_full_image_fetch(&ctx.deps(), url);
                     }
                     UiCommand::SendMessage { conv_id, peer_id, is_group, text } => {
                         if let Some(sess) = ctx.session.clone() {
@@ -1289,12 +1569,88 @@ async fn fetch_image_bytes(
     Ok(bytes.to_vec())
 }
 
+async fn fetch_and_decode_image(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<DynamicImage, String> {
+    const MAX_IMG_BYTES: usize = 15 * 1024 * 1024;
+    let bytes = fetch_image_bytes(http, url, MAX_IMG_BYTES).await?;
+    let decode_primary = tokio::task::spawn_blocking(move || {
+        image::load_from_memory(&bytes).map_err(|e| format!("img decode err: {e}"))
+    })
+    .await
+    .map_err(|e| format!("img decode join: {e}"))?;
+
+    match decode_primary {
+        Ok(img) => Ok(img),
+        Err(primary_err) => {
+            if let Some(jpg_url) = jxl_to_jpg_fallback(url) {
+                if let Ok(fb_bytes) = fetch_image_bytes(http, &jpg_url, MAX_IMG_BYTES).await {
+                    tokio::task::spawn_blocking(move || {
+                        image::load_from_memory(&fb_bytes)
+                            .map_err(|e| format!("img decode err: {e}"))
+                    })
+                    .await
+                    .map_err(|e| format!("img decode join: {e}"))?
+                } else {
+                    Err(primary_err)
+                }
+            } else {
+                Err(primary_err)
+            }
+        }
+    }
+}
+
+fn spawn_full_image_fetch(deps: &WorkerDeps, url: String) {
+    let clean = url.trim().to_string();
+    if !(clean.starts_with("https://") || clean.starts_with("http://")) {
+        deps.emit(AppEvent::FullImageFailed {
+            url: clean,
+            error: "URL ảnh không hợp lệ.".to_string(),
+        });
+        return;
+    }
+    let http = deps.http.clone();
+    let sem = deps.img_sem.clone();
+    let event_tx = deps.event_tx.clone();
+    let repaint = deps.repaint.clone();
+    tokio::spawn(async move {
+        let _permit = sem.acquire_owned().await;
+        match load_or_fetch_full_image(&http, &clean).await {
+            Ok((width, height, rgba)) => {
+                let _ = event_tx.send(AppEvent::FullImageReady {
+                    url: clean,
+                    width,
+                    height,
+                    rgba,
+                });
+                (repaint)();
+            }
+            Err(error) => {
+                let _ = event_tx.send(AppEvent::FullImageFailed { url: clean, error });
+                (repaint)();
+            }
+        }
+    });
+}
+
+async fn load_or_fetch_full_image(
+    http: &reqwest::Client,
+    url: &str,
+) -> Result<(usize, usize, Vec<u8>), String> {
+    let (http_url, _, _) = parse_sprite_meta(url);
+    let dyn_img = fetch_and_decode_image(http, http_url).await?;
+    tokio::task::spawn_blocking(move || resize_media_rgba(dyn_img, 2048))
+        .await
+        .map_err(|e| format!("full img resize join: {e}"))
+}
+
 async fn load_or_fetch_image(
     http: &reqwest::Client,
     url: &str,
     is_avatar: bool,
 ) -> Result<(usize, usize, Vec<u8>), String> {
-    const MAX_IMG_BYTES: usize = 15 * 1024 * 1024;
     let (http_url, frames, _) = parse_sprite_meta(url);
     let cache_dir = Storage::data_dir().join("avatars");
     let hash = format!("{:x}", Md5::digest(url.as_bytes()));
@@ -1326,32 +1682,7 @@ async fn load_or_fetch_image(
         }
     }
 
-    let bytes = fetch_image_bytes(http, http_url, MAX_IMG_BYTES).await?;
-    let decode_primary = tokio::task::spawn_blocking(move || {
-        image::load_from_memory(&bytes).map_err(|e| format!("img decode err: {e}"))
-    })
-    .await
-    .map_err(|e| format!("img decode join: {e}"))?;
-
-    let dyn_img = match decode_primary {
-        Ok(img) => img,
-        Err(primary_err) => {
-            if let Some(jpg_url) = jxl_to_jpg_fallback(http_url) {
-                if let Ok(fb_bytes) = fetch_image_bytes(http, &jpg_url, MAX_IMG_BYTES).await {
-                    tokio::task::spawn_blocking(move || {
-                        image::load_from_memory(&fb_bytes)
-                            .map_err(|e| format!("img decode err: {e}"))
-                    })
-                    .await
-                    .map_err(|e| format!("img decode join: {e}"))??
-                } else {
-                    return Err(primary_err);
-                }
-            } else {
-                return Err(primary_err);
-            }
-        }
-    };
+    let dyn_img = fetch_and_decode_image(http, http_url).await?;
 
     let (w, h, rgba) = tokio::task::spawn_blocking(move || {
         if is_avatar {
@@ -1851,6 +2182,20 @@ async fn activate_session(
         }
         if !session.send2me_id.is_empty() {
             let _ = st.set_kv("send2me_id", &session.send2me_id);
+        }
+    }
+
+    // Seed Zalo PC auth domains in shared CookieStore so backup/media downloads have session cookies.
+    for (url_str, domain) in [
+        ("https://chat.zalo.me/", "chat.zalo.me"),
+        ("https://zalo.me/", "zalo.me"),
+        ("https://zaloapp.com/", "zaloapp.com"),
+    ] {
+        if let Ok(u) = url::Url::parse(url_str) {
+            ctx.cookie_jar.add_cookie_str(
+                &format!("zpw_sek={}; Domain={domain}; Path=/; Secure", session.zpw_sek),
+                &u,
+            );
         }
     }
 
@@ -3241,10 +3586,13 @@ pub fn parse_mediastore_page(
                 let title = item
                     .get("title")
                     .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(file_url.as_str());
-                ("chat.recommended".to_string(), format!("[Liên kết] {title}"))
+                    .unwrap_or("");
+                let desc = item
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let formatted = format_link_card_storage(title, "", desc, &file_url);
+                ("chat.recommended".to_string(), formatted)
             }
             "video" => ("chat.video.msg".to_string(), "[Video]".to_string()),
             "photo" | "image" => ("chat.photo".to_string(), "[Hình ảnh]".to_string()),
@@ -4101,6 +4449,112 @@ async fn handle_send_message(
     text: String,
 ) {
     let client_id = now_ms();
+    if let Some(href) = crate::win_emoji::extract_first_http_url(&text) {
+        let (host, meta_title, meta_desc, meta_thumb) = fetch_link_preview_meta(&href).await;
+        let send_desc = if meta_desc.is_empty() {
+            meta_title.as_str()
+        } else {
+            meta_desc.as_str()
+        };
+        let send_title = if !meta_title.is_empty() && text.trim() == href {
+            meta_title.as_str()
+        } else {
+            text.as_str()
+        };
+        let (link_url, link_payload) = if is_group {
+            let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
+            (
+                format!("{domain}/api/group/sendlink?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+                json!({
+                    "grid": peer_id,
+                    "msg": text,
+                    "href": href,
+                    "src": host,
+                    "title": send_title,
+                    "desc": send_desc,
+                    "language": "vi",
+                    "thumb": meta_thumb,
+                    "type": 0,
+                    "media": "",
+                    "clientId": client_id,
+                    "mentionInfo": "[]",
+                    "imei": session.imei,
+                    "visibility": 0
+                }),
+            )
+        } else {
+            let domain = session.domain_for("chat", DEFAULT_CHAT_DOMAIN);
+            (
+                format!("{domain}/api/message/link?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+                json!({
+                    "toId": peer_id,
+                    "msg": text,
+                    "href": href,
+                    "src": host,
+                    "title": send_title,
+                    "desc": send_desc,
+                    "language": "vi",
+                    "thumb": meta_thumb,
+                    "type": 0,
+                    "media": "",
+                    "clientId": client_id,
+                    "mentionInfo": "",
+                    "imei": session.imei
+                }),
+            )
+        };
+
+        match post_form_encrypted(&deps.http, &session, &link_url, &link_payload).await {
+            Ok(dec) => {
+                let id_candidate = dec
+                    .get("msgId")
+                    .or_else(|| dec.get("data").and_then(|d| d.get("msgId")))
+                    .map(val_to_str)
+                    .unwrap_or_default();
+                let msg_id = if id_candidate.is_empty() {
+                    format!("local-{client_id}")
+                } else {
+                    id_candidate
+                };
+                let content = format_link_card_storage(&text, &meta_title, &meta_desc, &href);
+                let preview = format_link_sidebar_preview(&content, &href);
+                let msg = ChatMessage {
+                    msg_id,
+                    cli_msg_id: client_id.to_string(),
+                    conv_id: conv_id.clone(),
+                    sender_id: session.uid.clone(),
+                    sender_name: session.display_name.clone(),
+                    content,
+                    thumb_url: meta_thumb,
+                    file_url: href,
+                    quote_preview: String::new(),
+                    reactions: String::new(),
+                    timestamp_ms: client_id,
+                    is_self: true,
+                    msg_type: "chat.recommended".to_string(),
+                };
+                if let Ok(st) = deps.storage.lock() {
+                    let _ = st.insert_message(&msg);
+                    let _ = st.update_conversation_preview(
+                        &conv_id,
+                        &peer_id,
+                        &peer_id,
+                        is_group,
+                        &preview,
+                        client_id,
+                        0,
+                    );
+                }
+                deps.log(format!("[LINK] Sent link to {conv_id} (msg_id={})", msg.msg_id));
+                deps.emit(AppEvent::MessageSent(msg));
+                return;
+            }
+            Err(e) => {
+                deps.log(format!("[LINK] sendlink failed ({e}), falling back to text SMS"));
+            }
+        }
+    }
+
     let (url, payload) = if is_group {
         let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
         (
@@ -5901,6 +6355,12 @@ fn process_incoming_push(
             "LVZ".to_string()
         };
 
+        let preview_text = if msg.msg_type == "chat.recommended" {
+            format_link_sidebar_preview(&msg.content, &msg.file_url)
+        } else {
+            msg.content.clone()
+        };
+
         if let Ok(st) = storage.lock() {
             let _ = st.insert_message(&msg);
             let unread_delta = if msg.is_self || is_offline_batch { 0 } else { 1 };
@@ -5909,7 +6369,7 @@ fn process_incoming_push(
                 &peer_id,
                 &display_sender,
                 is_group,
-                &msg.content,
+                &preview_text,
                 msg.timestamp_ms,
                 unread_delta,
             );
@@ -5937,7 +6397,7 @@ fn process_incoming_push(
         if should_notify {
             let _ = event_tx.send(AppEvent::NotifyUser {
                 title: notify_title,
-                body: msg.content.clone(),
+                body: preview_text,
             });
         }
 
@@ -6165,7 +6625,11 @@ fn parse_rich_content(
         return (label.to_string(), String::new(), String::new(), None);
     }
 
-    let thumb_url = match msg_type {
+    let mut file_url = first_valid_url(
+        &obj,
+        &["hdUrl", "oriUrl", "href", "normalUrl", "thumb", "thumbUrl"],
+    );
+    let raw_thumb = match msg_type {
         "share.file" => first_valid_image_url(&obj, &["thumb", "thumbUrl"]),
         "chat.recommended" => first_valid_image_url(&obj, &["thumb", "thumbUrl", "hdThumb"]),
         _ => first_valid_image_url(
@@ -6173,10 +6637,11 @@ fn parse_rich_content(
             &["thumb", "thumbUrl", "hdThumb", "normalUrl", "oriUrl", "href"],
         ),
     };
-    let mut file_url = first_valid_url(
-        &obj,
-        &["hdUrl", "oriUrl", "href", "normalUrl", "thumb", "thumbUrl"],
-    );
+    let thumb_url = if msg_type == "chat.recommended" && !is_valid_image_url(&raw_thumb, &file_url) {
+        String::new()
+    } else {
+        raw_thumb
+    };
     if file_url.is_empty() {
         file_url = thumb_url.clone();
     }
@@ -6263,16 +6728,16 @@ fn parse_rich_content(
                     None => "[Danh thiếp]".to_string(),
                 }
             } else {
+                let media_title = params_val
+                    .as_ref()
+                    .and_then(|p| p.get("mediaTitle").or_else(|| p.get("title")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let desc = obj
                     .get("description")
                     .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                match (title, desc) {
-                    (Some(t), Some(d)) if t != d => format!("[Liên kết] {t}\n{d}"),
-                    (Some(t), _) => format!("[Liên kết] {t}"),
-                    _ => "[Thẻ chia sẻ]".to_string(),
-                }
+                    .unwrap_or("");
+                format_link_card_storage(title.unwrap_or(""), media_title, desc, &file_url)
             }
         }
         "chat.ecard" => match title {
@@ -6540,6 +7005,7 @@ async fn start_mobile_sync(
     ctx.mobile_sync = Some(ActiveMobileSync {
         keypair: keypair.clone(),
         pc_name: pc_name.clone(),
+        cancelled: Arc::new(AtomicBool::new(false)),
     });
 
     let banner = if is_auto {
@@ -6640,6 +7106,7 @@ async fn cancel_mobile_sync(ctx: &mut WorkerCtx, session: &SessionInfo) {
         });
         return;
     };
+    active.cancelled.store(true, Ordering::Relaxed);
     let domain = session.domain_for("file", DEFAULT_FILE_DOMAIN);
     let payload = json!({
         "pc_name": active.pc_name,
@@ -6699,10 +7166,22 @@ enum BackupAttemptOutcome {
     Fatal(String),
 }
 
+async fn wait_retry_or_cancel(wait_s: u64, cancelled: &AtomicBool) -> bool {
+    let ticks = (wait_s * 4).max(1);
+    for _ in 0..ticks {
+        if cancelled.load(Ordering::Relaxed) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    cancelled.load(Ordering::Relaxed)
+}
+
 async fn download_backup_bytes(
     initial_url: &url::Url,
     cookie_jar: &reqwest::cookie::Jar,
     zpw_sek: &str,
+    cancelled: &AtomicBool,
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     repaint: &Arc<dyn Fn() + Send + Sync>,
 ) -> Result<Vec<u8>, String> {
@@ -6721,6 +7200,9 @@ async fn download_backup_bytes(
     );
 
     for attempt in 1..=max_attempts {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Đã hủy đồng bộ từ điện thoại.".to_string());
+        }
         let mut current_url = initial_url.clone();
         let mut hops = 0usize;
 
@@ -6853,7 +7335,9 @@ async fn download_backup_bytes(
                         ),
                     });
                     (repaint)();
-                    tokio::time::sleep(Duration::from_secs(wait_s)).await;
+                    if wait_retry_or_cancel(wait_s, cancelled).await {
+                        return Err("Đã hủy đồng bộ từ điện thoại.".to_string());
+                    }
                 } else {
                     return Err(format!("Tải bản sao lưu lỗi HTTP {status}"));
                 }
@@ -6876,7 +7360,9 @@ async fn download_backup_bytes(
                         ),
                     });
                     (repaint)();
-                    tokio::time::sleep(Duration::from_secs(wait_s)).await;
+                    if wait_retry_or_cancel(wait_s, cancelled).await {
+                        return Err("Đã hủy đồng bộ từ điện thoại.".to_string());
+                    }
                 } else {
                     return Err(msg);
                 }
@@ -6902,6 +7388,7 @@ fn handle_mobile_sync_backup_ready(
     }
 
     let keypair = active.keypair.clone();
+    let cancelled = active.cancelled.clone();
     let http = ctx.http.clone();
     let cookie_jar = ctx.cookie_jar.clone();
     let sess = session.clone();
@@ -6964,6 +7451,7 @@ fn handle_mobile_sync_backup_ready(
             &parsed_url,
             &cookie_jar,
             &sess.zpw_sek,
+            &cancelled,
             &event_tx,
             &repaint,
         )
@@ -7622,5 +8110,45 @@ mod tests {
         assert!(should_retry_backup_status(reqwest::StatusCode::BAD_GATEWAY));
         assert!(!should_retry_backup_status(reqwest::StatusCode::UNAUTHORIZED));
         assert!(!should_retry_backup_status(reqwest::StatusCode::FORBIDDEN));
+    }
+
+    #[test]
+    fn parse_rich_content_formats_recommended_link_cleanly_with_params_media_title() {
+        let raw = json!({
+            "uidFrom": "1000000000000000002",
+            "idTo": "1000000000000000001",
+            "msgId": "9510",
+            "msgType": "chat.recommended",
+            "content": {
+                "action": "recommened.link",
+                "title": "https://x.com/example/status/42",
+                "href": "https://x.com/example/status/42",
+                "description": "Line 1 body\n\n\n\nLine 2 body",
+                "thumb": "https://x.com/example/status/42",
+                "params": r#"{"mediaTitle":"Cool Thread on X","src":"x.com"}"#
+            }
+        });
+        let m = parse_ws_msg(&raw, false, "1000000000000000001").unwrap();
+        assert_eq!(m.thumb_url, "");
+        assert_eq!(m.file_url, "https://x.com/example/status/42");
+        assert!(!m.content.contains("[Liên kết]"));
+        assert!(!m.content.contains("https://x.com/example/status/42"));
+        assert!(m.content.contains("Cool Thread on X"));
+        assert!(m.content.contains("Line 1 body\n\nLine 2 body"));
+    }
+
+    #[test]
+    fn extract_html_meta_parses_og_title_desc_and_image_safely() {
+        let html = r#"<html><head>
+            <title>Fallback &amp; Title</title>
+            <meta property="og:title" content="OpenGraph &quot;Title&quot;">
+            <meta name="description" content="Summary text &lt;beta&gt;">
+            <meta property="og:image" content="/assets/preview.png">
+        </head></html>"#;
+        let base = url::Url::parse("https://example.com/post/1").unwrap();
+        let (title, desc, img) = parse_html_meta(html, &base);
+        assert_eq!(title, "OpenGraph \"Title\"");
+        assert_eq!(desc, "Summary text <beta>");
+        assert_eq!(img, "https://example.com/assets/preview.png");
     }
 }
