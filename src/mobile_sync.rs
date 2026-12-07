@@ -17,7 +17,6 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::io::{Cursor, Write};
-use std::path::Path;
 use std::ptr;
 
 const MAX_DECOMPRESSED_BYTES: usize = 1024 * 1024 * 1024;
@@ -48,6 +47,8 @@ impl Write for BoundedWriter {
 
 struct InMemorySqlite<'a> {
     conn: Connection,
+    was_wal_header: bool,
+    _owned_buf: Option<Box<[u8]>>,
     _backing: std::marker::PhantomData<&'a [u8]>,
 }
 
@@ -60,12 +61,24 @@ impl<'a> InMemorySqlite<'a> {
             .len()
             .try_into()
             .map_err(|_| "SQLite buffer too large".to_string())?;
+        let is_wal = bytes[18] == 2 || bytes[19] == 2;
+        let (owned_buf, data_ptr) = if is_wal {
+            // Patch SQLite format write/read version bytes (WAL=2 -> rollback=1) in a copied
+            // buffer so SQLite's memdb VFS (`xShmMap=0`) does not fail with SQLITE_CANTOPEN.
+            let mut owned = bytes.to_vec().into_boxed_slice();
+            owned[18] = 1;
+            owned[19] = 1;
+            let ptr = owned.as_mut_ptr();
+            (Some(owned), ptr)
+        } else {
+            (None, bytes.as_ptr().cast_mut())
+        };
         let conn = Connection::open_in_memory().map_err(|e| format!("open_in_memory: {e}"))?;
         let rc = unsafe {
             rusqlite::ffi::sqlite3_deserialize(
                 conn.handle(),
                 c"main".as_ptr(),
-                bytes.as_ptr().cast_mut(),
+                data_ptr,
                 sz,
                 sz,
                 rusqlite::ffi::SQLITE_DESERIALIZE_READONLY,
@@ -76,6 +89,8 @@ impl<'a> InMemorySqlite<'a> {
         }
         Ok(Self {
             conn,
+            was_wal_header: is_wal,
+            _owned_buf: owned_buf,
             _backing: std::marker::PhantomData,
         })
     }
@@ -536,7 +551,9 @@ pub fn decrypt_and_extract_v2(
         if name_len > 128 || pos + name_len + 4 > total_len {
             return Err(format!("invalid V2 header name_len={name_len}"));
         }
-        let name = String::from_utf8_lossy(&decrypted[pos..pos + name_len]).to_string();
+        let name = String::from_utf8_lossy(&decrypted[pos..pos + name_len])
+            .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+            .to_string();
         pos += name_len;
         let file_size = u32::from_be_bytes([
             decrypted[pos],
@@ -563,21 +580,24 @@ pub fn decrypt_and_extract_v2(
         return Ok(toc.into_iter().map(|(name, _)| (name, Vec::new())).collect());
     }
 
-    let mut compressed = &decrypted[pos..total_len];
-    let mut writer = BoundedWriter {
-        buf: Vec::with_capacity(expected_uncompressed_total.min(64 * 1024 * 1024)),
-        limit: MAX_DECOMPRESSED_BYTES,
-    };
-    while !compressed.is_empty() && writer.buf.len() < expected_uncompressed_total {
-        let before_in = compressed.len();
-        let before_out = writer.buf.len();
-        lzma_rs::xz_decompress(&mut compressed, &mut writer)
-            .map_err(|e| format!("XZ decompress fail: {e}"))?;
-        if compressed.len() >= before_in && writer.buf.len() <= before_out {
-            return Err("XZ decompress stalled without making progress".to_string());
+    let decompressed = {
+        let mut compressed = &decrypted[pos..total_len];
+        let mut writer = BoundedWriter {
+            buf: Vec::with_capacity(expected_uncompressed_total.min(64 * 1024 * 1024)),
+            limit: MAX_DECOMPRESSED_BYTES,
+        };
+        while !compressed.is_empty() && writer.buf.len() < expected_uncompressed_total {
+            let before_in = compressed.len();
+            let before_out = writer.buf.len();
+            lzma_rs::xz_decompress(&mut compressed, &mut writer)
+                .map_err(|e| format!("XZ decompress fail: {e}"))?;
+            if compressed.len() >= before_in && writer.buf.len() <= before_out {
+                return Err("XZ decompress stalled without making progress".to_string());
+            }
         }
-    }
-    let decompressed = writer.buf;
+        writer.buf
+    };
+    drop(decrypted);
 
     if decompressed.len() < expected_uncompressed_total {
         return Err(format!(
@@ -941,42 +961,57 @@ fn col_as_text(row: &rusqlite::Row<'_>, idx: usize) -> String {
 
 const SKIPPED_V1_MSG_TYPES: &[i64] = &[20, 21, 25, 26, 29, 32, 34, 35, 45, 51, 52];
 
-/// Extracts messages directly in-memory from Format-1 per-conversation SQLite databases (`<id>.db`, `group_<id>.db`).
-pub fn extract_raw_rows_v1(files: &[(String, Vec<u8>)]) -> Result<Vec<RawCrossMsg>, String> {
-    let mut all = Vec::new();
+#[derive(Debug, Clone, Default)]
+pub struct ExtractV1Stats {
+    pub total_files: usize,
+    pub db_files: usize,
+    pub wal_companions: usize,
+    pub wal_header_patched: usize,
+    pub skipped_non_db: usize,
+    pub skipped_bad_name: usize,
+    pub open_errors: usize,
+    pub prepare_errors: usize,
+    pub first_error: Option<String>,
+}
 
-    for (raw_name, bytes) in files {
-        let Some(fname) = Path::new(raw_name).file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !fname.ends_with(".db") || bytes.len() < 100 {
-            continue;
-        }
-        let is_group = fname.starts_with("group_");
-        let owner_plain_id = fname
-            .strip_prefix("group_")
-            .unwrap_or(fname)
-            .strip_suffix(".db")
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if owner_plain_id.is_empty() || !owner_plain_id.chars().all(|c| c.is_ascii_digit()) {
-            continue;
-        }
+fn normalized_crossdb_basename(raw: &str) -> &str {
+    let clean = raw.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    clean.rsplit(['/', '\\']).next().unwrap_or(clean).trim()
+}
 
-        let Ok(mem_db) = InMemorySqlite::open_read_only(bytes) else {
-            continue;
-        };
-        let Ok(mut stmt) = mem_db.conn.prepare(
-            "SELECT SenderId, MsgType, GlbMsgId, CliMsgId, MsgContent, TimeStamp, BinNet
-             FROM ChatContent
-             WHERE MsgStatus > 0 AND CliMsgId IS NOT NULL
-             ORDER BY TimeStamp DESC
-             LIMIT 500",
-        ) else {
-            continue;
-        };
-        let Ok(rows) = stmt.query_map([], |row| {
+fn query_v1_chat_content(
+    conn: &Connection,
+    owner_plain_id: &str,
+    is_group: bool,
+    out: &mut Vec<RawCrossMsg>,
+) -> Result<(), String> {
+    let mut stmt = match conn.prepare(
+        "SELECT SenderId, MsgType, GlbMsgId, CliMsgId, MsgContent, TimeStamp, BinNet
+         FROM ChatContent
+         WHERE MsgStatus > 0 AND CliMsgId IS NOT NULL
+         ORDER BY TimeStamp DESC
+         LIMIT 500",
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut tables = Vec::new();
+            if let Ok(mut ts) =
+                conn.prepare("SELECT name FROM sqlite_master WHERE type='table' LIMIT 10")
+            {
+                if let Ok(trows) = ts.query_map([], |r| r.get::<_, String>(0)) {
+                    for t in trows.flatten() {
+                        tables.push(t);
+                    }
+                }
+            }
+            return Err(format!(
+                "prepare ChatContent: {e} (tables=[{}])",
+                tables.join(",")
+            ));
+        }
+    };
+    let rows = stmt
+        .query_map([], |row| {
             let sender_plain_id = col_as_id_string(row, 0);
             let msg_type_code = col_as_i64(row, 1);
             let global_msg_id = col_as_id_string(row, 2);
@@ -996,40 +1031,146 @@ pub fn extract_raw_rows_v1(files: &[(String, Vec<u8>)]) -> Result<Vec<RawCrossMs
                 ts_ms,
                 bin_blob,
             ))
-        }) else {
+        })
+        .map_err(|e| format!("query ChatContent: {e}"))?;
+
+    for item in rows.flatten() {
+        let (sender_plain_id, msg_type_code, global_msg_id, cli_msg_id, text, ts_ms, bin_blob) =
+            item;
+        if SKIPPED_V1_MSG_TYPES.contains(&msg_type_code) {
+            continue;
+        }
+        let Some(msg_type_str) = map_cross_msg_type(msg_type_code) else {
             continue;
         };
+        let bin_net = if bin_blob.is_empty() {
+            None
+        } else {
+            Some(parse_bin_net(&bin_blob))
+        };
+        out.push(RawCrossMsg {
+            owner_plain_id: owner_plain_id.to_string(),
+            is_group,
+            sender_plain_id,
+            sender_name: String::new(),
+            msg_type_str: msg_type_str.to_string(),
+            global_msg_id,
+            cli_msg_id,
+            text,
+            ts_ms,
+            bin_net,
+            attach_json: None,
+        });
+    }
+    Ok(())
+}
 
-        for item in rows.flatten() {
-            let (sender_plain_id, msg_type_code, global_msg_id, cli_msg_id, text, ts_ms, bin_blob) =
-                item;
-            if SKIPPED_V1_MSG_TYPES.contains(&msg_type_code) {
-                continue;
-            }
-            let Some(msg_type_str) = map_cross_msg_type(msg_type_code) else {
-                continue;
-            };
-            let bin_net = if bin_blob.is_empty() {
-                None
-            } else {
-                Some(parse_bin_net(&bin_blob))
-            };
-            all.push(RawCrossMsg {
-                owner_plain_id: owner_plain_id.clone(),
-                is_group,
-                sender_plain_id,
-                sender_name: String::new(),
-                msg_type_str: msg_type_str.to_string(),
-                global_msg_id,
-                cli_msg_id,
-                text,
-                ts_ms,
-                bin_net,
-                attach_json: None,
-            });
+/// Extracts messages directly in-memory from Format-1 per-conversation SQLite databases (`<id>.db`, `group_<id>.db`),
+/// returning both extracted rows and non-PII diagnostic counters.
+pub fn extract_raw_rows_v1_with_stats(
+    files: &[(String, Vec<u8>)],
+) -> Result<(Vec<RawCrossMsg>, ExtractV1Stats), String> {
+    let mut all = Vec::new();
+    let mut stats = ExtractV1Stats::default();
+
+    let mut sidecar_files: HashMap<String, &[u8]> = HashMap::new();
+    for (raw_name, bytes) in files {
+        let fname = normalized_crossdb_basename(raw_name);
+        if (fname.ends_with(".db-wal") || fname.ends_with(".db-shm")) && !bytes.is_empty() {
+            sidecar_files.insert(fname.to_string(), bytes.as_slice());
         }
     }
-    Ok(all)
+
+    for (raw_name, bytes) in files {
+        stats.total_files += 1;
+        let fname = normalized_crossdb_basename(raw_name);
+        if !fname.ends_with(".db") {
+            stats.skipped_non_db += 1;
+            continue;
+        }
+        stats.db_files += 1;
+        let is_group = fname.starts_with("group_");
+        let owner_plain_id = fname
+            .strip_prefix("group_")
+            .unwrap_or(fname)
+            .strip_suffix(".db")
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if owner_plain_id.is_empty()
+            || !owner_plain_id.chars().all(|c| c.is_ascii_digit())
+            || bytes.len() < 100
+        {
+            stats.skipped_bad_name += 1;
+            continue;
+        }
+
+        let wal_name = format!("{fname}-wal");
+        if let Some(wal_bytes) = sidecar_files.get(&wal_name) {
+            stats.wal_companions += 1;
+            let shm_name = format!("{fname}-shm");
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "lvz_crossdb_wal_{}_{}",
+                std::process::id(),
+                stats.db_files
+            ));
+            let res: Result<(), (bool, String)> = (|| {
+                std::fs::create_dir_all(&tmp_dir)
+                    .map_err(|e| (true, format!("create wal dir: {e}")))?;
+                let db_path = tmp_dir.join(fname);
+                std::fs::write(&db_path, bytes)
+                    .map_err(|e| (true, format!("write db: {e}")))?;
+                std::fs::write(tmp_dir.join(&wal_name), wal_bytes)
+                    .map_err(|e| (true, format!("write wal: {e}")))?;
+                if let Some(shm_bytes) = sidecar_files.get(&shm_name) {
+                    let _ = std::fs::write(tmp_dir.join(&shm_name), shm_bytes);
+                }
+                let conn = Connection::open(&db_path)
+                    .map_err(|e| (true, format!("open wal db: {e}")))?;
+                query_v1_chat_content(&conn, &owner_plain_id, is_group, &mut all)
+                    .map_err(|e| (false, e))
+            })();
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            if let Err((is_open_err, e)) = res {
+                if is_open_err {
+                    stats.open_errors += 1;
+                } else {
+                    stats.prepare_errors += 1;
+                }
+                if stats.first_error.is_none() {
+                    stats.first_error = Some(e);
+                }
+            }
+            continue;
+        }
+
+        let mem_db = match InMemorySqlite::open_read_only(bytes) {
+            Ok(db) => db,
+            Err(e) => {
+                stats.open_errors += 1;
+                if stats.first_error.is_none() {
+                    stats.first_error = Some(e);
+                }
+                continue;
+            }
+        };
+        if mem_db.was_wal_header {
+            stats.wal_header_patched += 1;
+        }
+        if let Err(e) = query_v1_chat_content(&mem_db.conn, &owner_plain_id, is_group, &mut all) {
+            stats.prepare_errors += 1;
+            if stats.first_error.is_none() {
+                stats.first_error = Some(e);
+            }
+        }
+    }
+    Ok((all, stats))
+}
+
+/// Extracts messages directly in-memory from Format-1 per-conversation SQLite databases (`<id>.db`, `group_<id>.db`).
+#[cfg(test)]
+pub fn extract_raw_rows_v1(files: &[(String, Vec<u8>)]) -> Result<Vec<RawCrossMsg>, String> {
+    extract_raw_rows_v1_with_stats(files).map(|(rows, _)| rows)
 }
 
 /// Extracts messages directly in-memory from Format-0 single SQLite database (`threads` + `chats` tables).
@@ -1834,5 +1975,95 @@ mod tests {
 
         let err = decrypt_and_extract_v2(&container, &raw_key).unwrap_err();
         assert!(err.contains("exceeds") || err.contains("invalid V2 file size"), "got: {err}");
+    }
+
+    #[test]
+    fn v1_wal_mode_sqlite_deserializes_and_extracts_rows() {
+        let base_dir =
+            std::env::temp_dir().join(format!("lvz_wal_test_{}", std::process::id()));
+        let ckpt_dir = base_dir.join("ckpt");
+        let unckpt_dir = base_dir.join("unckpt");
+        let v0_dir = base_dir.join("v0");
+        let _ = std::fs::create_dir_all(&ckpt_dir);
+        let _ = std::fs::create_dir_all(&unckpt_dir);
+        let _ = std::fs::create_dir_all(&v0_dir);
+
+        // 1. Checkpointed WAL-mode Format-1 SQLite DB (header[18]==2, header[19]==2) + trailing NUL filename
+        let ckpt_path = ckpt_dir.join("group_7777.db");
+        {
+            let conn = Connection::open(&ckpt_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE ChatContent (SenderId INT, MsgType INT, GlbMsgId INT, CliMsgId INT, MsgContent TEXT, TimeStamp INT, BinNet BLOB, MsgStatus INT);
+                 INSERT INTO ChatContent VALUES (1001, 0, 91001, 81001, 'WAL checkpointed group msg', 1700000100000, X'', 1);
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        }
+        let ckpt_bytes = std::fs::read(&ckpt_path).unwrap();
+        assert_eq!(ckpt_bytes[18], 2, "expected WAL format write byte");
+        assert_eq!(ckpt_bytes[19], 2, "expected WAL format read byte");
+
+        let (rows, stats) = extract_raw_rows_v1_with_stats(&[(
+            "sub/group_7777.db\0".to_string(),
+            ckpt_bytes,
+        )])
+        .expect("extract checkpointed WAL v1");
+        assert_eq!(stats.wal_header_patched, 1);
+        assert_eq!(stats.open_errors, 0);
+        assert_eq!(stats.prepare_errors, 0, "first_error: {:?}", stats.first_error);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_group);
+        assert_eq!(rows[0].owner_plain_id, "7777");
+        assert_eq!(rows[0].text, "WAL checkpointed group msg");
+
+        // 2. Uncheckpointed WAL-mode DB + companion `-wal` file where the row only exists in `-wal`
+        let unckpt_path = unckpt_dir.join("8888.db");
+        let unckpt_wal_path = unckpt_dir.join("8888.db-wal");
+        {
+            let conn = Connection::open(&unckpt_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 CREATE TABLE ChatContent (SenderId INT, MsgType INT, GlbMsgId INT, CliMsgId INT, MsgContent TEXT, TimeStamp INT, BinNet BLOB, MsgStatus INT);
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 INSERT INTO ChatContent VALUES (8888, 0, 92001, 82001, 'Row only in -wal frame', 1700000200000, X'', 1);",
+            )
+            .unwrap();
+            let db_bytes = std::fs::read(&unckpt_path).unwrap();
+            let wal_bytes = std::fs::read(&unckpt_wal_path).unwrap();
+            assert!(!wal_bytes.is_empty(), "expected non-empty companion -wal");
+
+            let (wrows, wstats) = extract_raw_rows_v1_with_stats(&[
+                ("8888.db".to_string(), db_bytes),
+                ("8888.db-wal".to_string(), wal_bytes),
+            ])
+            .expect("extract companion wal v1");
+            assert_eq!(wstats.wal_companions, 1);
+            assert_eq!(wstats.open_errors, 0);
+            assert_eq!(wstats.prepare_errors, 0, "first_error: {:?}", wstats.first_error);
+            assert_eq!(wrows.len(), 1);
+            assert_eq!(wrows[0].text, "Row only in -wal frame");
+        }
+
+        // 3. WAL-mode Format-0 SQLite DB also succeeds via InMemorySqlite
+        let v0_path = v0_dir.join("v0_wal.db");
+        {
+            let conn = Connection::open(&v0_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE threads (ownerId TEXT, ownerType INTEGER, ts INTEGER);
+                 CREATE TABLE chats (ownerId TEXT, fromId TEXT, fromName TEXT, type TEXT, globalMsgId TEXT, cliMsgId TEXT, msg TEXT, attach TEXT, ts INTEGER);
+                 INSERT INTO threads VALUES ('555', 0, 1700000000000);
+                 INSERT INTO chats VALUES ('555', '555', 'Peer', 'webchat', '93001', '93001', 'V0 WAL msg', '{}', 1700000300000);
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        }
+        let v0_bytes = std::fs::read(&v0_path).unwrap();
+        assert_eq!(v0_bytes[18], 2);
+        let v0_rows = extract_raw_rows_v0(&v0_bytes).expect("extract WAL v0");
+        assert_eq!(v0_rows.len(), 1);
+        assert_eq!(v0_rows[0].text, "V0 WAL msg");
     }
 }

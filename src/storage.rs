@@ -760,6 +760,18 @@ impl Storage {
             return Ok(0);
         }
         let tx = self.conn.transaction().map_err(|e| format!("tx batch_msg: {e}"))?;
+        let mut pending_locals: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        {
+            let mut q = tx
+                .prepare("SELECT conv_id, cli_msg_id FROM messages WHERE msg_id LIKE 'local-%' AND cli_msg_id != ''")
+                .map_err(|e| format!("prep find_local_msg: {e}"))?;
+            if let Ok(rows) = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for pair in rows.flatten() {
+                    pending_locals.insert(pair);
+                }
+            };
+        }
         let mut count = 0usize;
         {
             let mut del_local_stmt = tx
@@ -772,8 +784,13 @@ impl Storage {
                 if m.conv_id.trim().is_empty() || m.msg_id.trim().is_empty() {
                     continue;
                 }
-                if !m.msg_id.starts_with("local-") && !m.cli_msg_id.trim().is_empty() {
-                    let _ = del_local_stmt.execute(params![m.conv_id, m.cli_msg_id.trim()]);
+                let cli_trim = m.cli_msg_id.trim();
+                if !pending_locals.is_empty()
+                    && !m.msg_id.starts_with("local-")
+                    && !cli_trim.is_empty()
+                    && pending_locals.remove(&(m.conv_id.clone(), cli_trim.to_string()))
+                {
+                    let _ = del_local_stmt.execute(params![m.conv_id, cli_trim]);
                 }
                 stmt.execute(params![
                     m.msg_id,
@@ -1364,8 +1381,16 @@ mod tests {
             is_self: true,
             msg_type: "webchat".to_string(),
         };
+        let other_local = ChatMessage {
+            msg_id: "local-1700000000999".to_string(),
+            cli_msg_id: "1700000000999".to_string(),
+            conv_id: "u2".to_string(),
+            ..local.clone()
+        };
         st.insert_message(&local).unwrap();
+        st.insert_message(&other_local).unwrap();
         assert_eq!(st.count_messages_for_conv("u1"), 1);
+        assert_eq!(st.count_messages_for_conv("u2"), 1);
 
         let echo = ChatMessage {
             msg_id: "90012345".to_string(),
@@ -1373,8 +1398,10 @@ mod tests {
         };
         st.insert_messages_batch(&[echo]).unwrap();
         assert_eq!(st.count_messages_for_conv("u1"), 1);
+        assert_eq!(st.count_messages_for_conv("u2"), 1);
         assert!(st.get_message("u1", "local-1700000000123").is_none());
         assert!(st.get_message("u1", "90012345").is_some());
+        assert!(st.get_message("u2", "local-1700000000999").is_some());
         assert_eq!(
             st.load_messages("u1", 10).unwrap()[0].msg_id,
             "90012345"

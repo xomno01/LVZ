@@ -22,7 +22,8 @@ use crate::crypto::{
 };
 use crate::mobile_sync::{
     convert_cross_msgs_to_chat_messages, decrypt_and_extract_v0, decrypt_and_extract_v2,
-    extract_raw_rows_v0, extract_raw_rows_v1, RsaSyncKeyPair, ZNoiseMap,
+    extract_raw_rows_v0, extract_raw_rows_v1_with_stats, ExtractV1Stats, RsaSyncKeyPair,
+    ZNoiseMap,
 };
 use crate::models::{
     AppEvent, AuthPhase, ChatMessage, Conversation, QrData, SessionInfo, StickerItem, UiCommand,
@@ -6910,8 +6911,8 @@ async fn fetch_znoise_map(
     let mut gid_idx = 0usize;
 
     while uid_idx < plain_uids.len() || gid_idx < plain_gids.len() {
-        let uid_slice = &plain_uids[uid_idx..(uid_idx + 300).min(plain_uids.len())];
-        let gid_slice = &plain_gids[gid_idx..(gid_idx + 300).min(plain_gids.len())];
+        let uid_slice = &plain_uids[uid_idx..(uid_idx + 500).min(plain_uids.len())];
+        let gid_slice = &plain_gids[gid_idx..(gid_idx + 500).min(plain_gids.len())];
         uid_idx += uid_slice.len();
         gid_idx += gid_slice.len();
 
@@ -7496,19 +7497,46 @@ fn handle_mobile_sync_backup_ready(
         let raw_rows_res = tokio::task::spawn_blocking(move || {
             if db_format == 0 {
                 let db_bytes = decrypt_and_extract_v0(&enc_bytes, &raw_aes_key)?;
-                extract_raw_rows_v0(&db_bytes)
+                drop(enc_bytes);
+                let rows = extract_raw_rows_v0(&db_bytes)?;
+                Ok::<_, String>((rows, None::<ExtractV1Stats>))
             } else {
                 let files = decrypt_and_extract_v2(&enc_bytes, &raw_aes_key)?;
-                extract_raw_rows_v1(&files)
+                drop(enc_bytes);
+                let (rows, stats) = extract_raw_rows_v1_with_stats(&files)?;
+                Ok::<_, String>((rows, Some(stats)))
             }
         })
         .await;
 
-        let raw_rows = match raw_rows_res {
-            Ok(Ok(rows)) => rows,
+        let (raw_rows, v1_stats) = match raw_rows_res {
+            Ok(Ok(res)) => res,
             Ok(Err(e)) => return finish_err(format!("Giải nén CrossDB thất bại: {e}")),
             Err(e) => return finish_err(format!("Tác vụ giải mã lỗi: {e}")),
         };
+
+        if let Some(st) = v1_stats {
+            let err_suffix = match st.first_error {
+                Some(ref e) => format!(", first_err={e}"),
+                None => String::new(),
+            };
+            emit_log(
+                &event_tx,
+                &repaint,
+                format!(
+                    "[MOBILE-SYNC] V1 extracted: files={}, db={}, wal_hdr_patched={}, wal_companions={}, skip_non_db={}, skip_name={}, open_err={}, prep_err={}, rows={}{err_suffix}",
+                    st.total_files,
+                    st.db_files,
+                    st.wal_header_patched,
+                    st.wal_companions,
+                    st.skipped_non_db,
+                    st.skipped_bad_name,
+                    st.open_errors,
+                    st.prepare_errors,
+                    raw_rows.len(),
+                ),
+            );
+        }
 
         if raw_rows.is_empty() {
             delete_snapshot_mobile_msg(&http, &sess, &info.public_key).await;
@@ -7573,6 +7601,17 @@ fn handle_mobile_sync_backup_ready(
         for m in &converted.messages {
             touched_convs.insert(m.conv_id.clone());
         }
+        emit_log(
+            &event_tx,
+            &repaint,
+            format!(
+                "[MOBILE-SYNC] Mapped znoise: uids={}, gids={}, converted={} msgs across {} convs",
+                noise_map.uid_map.len(),
+                noise_map.gid_map.len(),
+                converted.messages.len(),
+                touched_convs.len(),
+            ),
+        );
 
         let mut unknown_uids = converted.unknown_sender_uids.clone();
         let mut unknown_gids = Vec::new();

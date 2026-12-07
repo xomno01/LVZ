@@ -13,7 +13,7 @@
 
 ## Highlights
 
-- **Single tiny binary & installer:** Standalone `LVZ.exe` and Windows x64 Inno Setup installer `LVZ-Setup-0.6.0-x64.exe`.
+- **Single tiny binary & installer:** Standalone `LVZ.exe` and Windows x64 Inno Setup installer `LVZ-Setup-0.6.1-x64.exe`.
 - **Ultra-low memory footprint:** Measured **~36–55 MB** Task Manager `Working Set - Private` per account window (`eframe` / `egui` GPU UI + Tokio + `rustls` + `rusqlite`).
 - **Native Windows OS integration:** Embedded multi-size `.ico`, system tray balloon notifications (`Shell_NotifyIconW`), sound alerts (`MessageBeep`), taskbar flashing (`FlashWindowEx`), native file dialogs, and `Ctrl+V` clipboard image paste.
 - **Native Multi-Account:** Run unlimited independent Zalo accounts side-by-side in separate isolated profiles (`data/profiles/<name>`).
@@ -21,7 +21,7 @@
 
 ## Features Implemented
 
-- **Auth, Mobile-to-PC CrossDB Sync & Realtime Sync (v0.6.0):** QR login, persisted SQLite session (`zpw_sek`), Zalo WebSocket (`HTTP 101`, AES-GCM + GZIP decompression, auto-reconnect, `qCmds` & `ctrl_qCmds` offline/control queues with string `lastId`, `preIds` window, `bk_cmds` fallback & `none_ids_queue` safety), **Native Mobile-to-PC CrossDB Transfer Sync** (Windows CNG RSA-2048 ephemeral keypair + `/api/message/pull_mobile_msg` auto on login or via **Đồng bộ ĐT** + Zalo PC-matched clean backup downloader with domain-seeded cookie forwarding, manual HTTPS redirects, cancel-responsive retry backoff & status-tinted banner + AES-256-CBC/AES-128-CBC + XZ/LZMA decryption & extraction + binary `BinNet` attachment parser + `/api/znoise` ID mapping), automatic ghost conversation pruning, overflow-safe resizable sidebar & header layout, cross-device read/unread state (`/api/preloadconvers/get-last-seen` & `PUSH_STATUS`), archived chats, group member profile cache & backfill, group cloud + media store history (`/api/mediastore/preview` & `/api/mediastore/list`) across all active groups, **Đồng bộ sâu (Full Resync)**, and **Tải lịch sử / ảnh & file cũ hơn**.
+- **Auth, Mobile-to-PC CrossDB Sync & Realtime Sync (v0.6.1):** QR login, persisted SQLite session (`zpw_sek`), Zalo WebSocket (`HTTP 101`, AES-GCM + GZIP decompression, auto-reconnect, `qCmds` & `ctrl_qCmds` offline/control queues with string `lastId`, `preIds` window, `bk_cmds` fallback & `none_ids_queue` safety), **Native Mobile-to-PC CrossDB Transfer Sync** (Windows CNG RSA-2048 ephemeral keypair + `/api/message/pull_mobile_msg` auto on login or via **Đồng bộ ĐT** + Zalo PC-matched clean backup downloader with domain-seeded cookie forwarding, manual HTTPS redirects, cancel-responsive retry backoff & status-tinted banner + AES-256-CBC/AES-128-CBC + XZ/LZMA decryption & extraction + WAL-safe in-memory & companion `-wal` CrossDB SQLite reader + binary `BinNet` attachment parser + `/api/znoise` ID mapping + O(1)-check bulk batch insert), automatic ghost conversation pruning, overflow-safe resizable sidebar & header layout, cross-device read/unread state (`/api/preloadconvers/get-last-seen` & `PUSH_STATUS`), archived chats, group member profile cache & backfill, group cloud + media store history (`/api/mediastore/preview` & `/api/mediastore/list`) across all active groups, **Đồng bộ sâu (Full Resync)**, and **Tải lịch sử / ảnh & file cũ hơn**.
 - **Conversations & Media:** Friends, groups (with unknown group & member resolution), `Cloud của tôi`, pinned & unread markers, disk-cached circular avatars, static & animated stickers (`/api/message/sticker/sticker_detail`, sprite sheet animation, built-in Sticker Picker), Native Windows 11 full-color emoji rendering (Direct2D + DirectWrite + WIC) with categorized Emoji Picker, lazy CJK/Hangul Windows system font loading, clean Link Preview Cards & outgoing link sending (`/api/message/link` & `/api/group/sendlink`), in-app Image Lightbox (zoom, pan, prev/next photo, clipboard copy, native PNG save), photo/GIF/video/voice/file/location rich formatting, clipboard screenshot paste (`Ctrl+V`), quote/reply, 6 Zalo reactions, message Copy (`Chép`), `Ctrl+F` in-chat search, recall/undo & remote delete sync, typing & seen indicators.
 
 ## Current Limitations (Roadmap)
@@ -34,7 +34,7 @@
 
 ## Download & Install (Windows x64)
 
-1. Download **`LVZ-Setup-0.6.0-x64.exe`** from the [Releases](https://github.com/xomno01/LVZ/releases) page.
+1. Download **`LVZ-Setup-0.6.1-x64.exe`** from the [Releases](https://github.com/xomno01/LVZ/releases) page.
 2. Run the installer (installs to `%LocalAppData%\Programs\LVZ`, no administrator privileges required) and launch **LVZ** from Desktop or Start Menu.
 
 ---
@@ -65,6 +65,6 @@ cargo test
 # Build release executable (target\release\LVZ.exe)
 cargo build --release --bin LVZ
 
-# Optional: build single-file Windows installer (dist\LVZ-Setup-0.6.0-x64.exe)
+# Optional: build single-file Windows installer (dist\LVZ-Setup-0.6.1-x64.exe)
 ISCC.exe installer\LVZ.iss
 ```
