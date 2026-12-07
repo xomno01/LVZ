@@ -1707,15 +1707,12 @@ impl ZaloNativeApp {
                 let mut trigger_mobile_sync = false;
                 let mut open_lightbox_target: Option<(String, String)> = None;
 
-                let mut msg_scroll = ScrollArea::vertical()
+                let msg_scroll = ScrollArea::vertical()
                     .id_salt(("msg-scroll", &conv.id))
                     .max_height(avail_h)
                     .stick_to_bottom(true)
+                    .animated(false)
                     .auto_shrink([false, false]);
-                if self.scroll_to_bottom_once {
-                    msg_scroll = msg_scroll.vertical_scroll_offset(f32::MAX);
-                    self.scroll_to_bottom_once = false;
-                }
                 msg_scroll.show(ui, |ui| {
                     ui.add_space(8.0);
                     ui.vertical_centered(|ui| {
@@ -1796,6 +1793,13 @@ impl ZaloNativeApp {
                         );
                     }
                     ui.add_space(10.0);
+                    if self.scroll_to_bottom_once {
+                        ui.scroll_to_cursor_animation(
+                            Some(Align::BOTTOM),
+                            egui::style::ScrollAnimation::none(),
+                        );
+                        self.scroll_to_bottom_once = false;
+                    }
                 });
 
                 if let Some((thumb_u, file_u)) = open_lightbox_target {
@@ -1900,6 +1904,7 @@ impl ZaloNativeApp {
                                     .clicked()
                                 {
                                     self.scroll_to_bottom_once = true;
+                                    ctx.request_repaint();
                                 }
                             });
                         });
@@ -4601,5 +4606,86 @@ mod tests {
         assert_eq!(scard.caption, "Xem bài này hay nè");
         assert_eq!(scard.title, "GitHub Repository Title");
         assert_eq!(scard.desc, "Line one summary");
+    }
+
+    #[test]
+    fn scroll_to_bottom_cursor_keeps_messages_visible_and_clamped_offset() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+
+        let mut last_label_rect = Rect::NOTHING;
+        let mut last_out_rect = Rect::NOTHING;
+        let mut last_content_size = Vec2::ZERO;
+        let mut last_offset = Vec2::ZERO;
+
+        for frame in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))),
+                time: Some(frame as f64 * 0.1),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let mut sa = ScrollArea::vertical()
+                        .id_salt("test-msg-scroll")
+                        .max_height(240.0)
+                        .stick_to_bottom(true)
+                        .animated(false)
+                        .auto_shrink([false, false]);
+                    if frame == 0 {
+                        sa = sa.vertical_scroll_offset(0.0);
+                    }
+                    let out = sa.show(ui, |ui| {
+                        for i in 0..60 {
+                            let resp = ui.label(format!("Tin nhắn kiểm tra #{i}"));
+                            if i == 59 {
+                                last_label_rect = resp.rect;
+                            }
+                        }
+                        if frame == 1 {
+                            ui.scroll_to_cursor_animation(
+                                Some(Align::BOTTOM),
+                                egui::style::ScrollAnimation::none(),
+                            );
+                        }
+                    });
+                    last_out_rect = out.inner_rect;
+                    last_content_size = out.content_size;
+                    last_offset = out.state.offset;
+                });
+            });
+            if frame == 0 {
+                assert!(
+                    last_content_size.y > 240.0,
+                    "expected overflow content_size, got {:?}",
+                    last_content_size
+                );
+            }
+        }
+
+        assert!(
+            last_content_size.y > 240.0,
+            "content_size collapsed after scrolling to bottom: {:?}",
+            last_content_size
+        );
+        assert!(
+            last_offset.y.is_finite() && last_offset.y > 0.0,
+            "expected positive finite scroll offset, got {:?}",
+            last_offset
+        );
+        let expected_bottom = last_content_size.y - last_out_rect.height();
+        assert!(
+            (last_offset.y - expected_bottom).abs() <= 16.0,
+            "offset {} diverged from bottom {}",
+            last_offset.y,
+            expected_bottom
+        );
+        assert!(
+            last_label_rect.bottom() <= last_out_rect.bottom() + 20.0
+                && last_label_rect.top() >= last_out_rect.top(),
+            "newest message rect {:?} not visible inside {:?}",
+            last_label_rect,
+            last_out_rect
+        );
     }
 }
