@@ -23,7 +23,7 @@ use crate::win_native::{
     copy_image_rgba_to_clipboard, pick_any_file, pick_photo_file, read_clipboard_image_png,
     save_image_png_dialog, WinNotifier,
 };
-use chrono::{Local, TimeZone};
+use chrono::{Datelike, Local, TimeZone};
 use egui::{
     Align, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, Frame,
     Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextureHandle,
@@ -35,7 +35,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 const MAX_AVATAR_CACHE: usize = 150;
-const MAX_MEDIA_CACHE: usize = 160;
+const MAX_MEDIA_CACHE: usize = 240;
 const MAX_EMOJI_CACHE: usize = 512;
 const RECENT_EMOJIS_FILE: &str = "recent_emojis.txt";
 const DEFAULT_RECENT_EMOJIS: &[&str] = &["😂", "❤️", "👍", "😭", "😍", "🙏", "🎉", "🔥"];
@@ -999,6 +999,14 @@ impl ZaloNativeApp {
                         && query == self.chat_search_query.trim()
                     {
                         self.chat_search_loading = false;
+                        for hit in hits.iter().take(24) {
+                            if is_visual_media_msg(hit) {
+                                let thumb = best_preview_thumb_url(hit, &self.failed_images).to_string();
+                                if !thumb.is_empty() {
+                                    self.request_image_once(&thumb, false);
+                                }
+                            }
+                        }
                         self.chat_search_hits = hits;
                         self.chat_search_index = 0;
                     }
@@ -1006,6 +1014,14 @@ impl ZaloNativeApp {
                 AppEvent::GlobalSearchResults { query, convs, hits } => {
                     if query == self.global_search_query.trim() {
                         self.global_search_loading = false;
+                        for hit in hits.iter().take(24) {
+                            if is_visual_media_msg(&hit.msg) {
+                                let thumb = best_preview_thumb_url(&hit.msg, &self.failed_images).to_string();
+                                if !thumb.is_empty() {
+                                    self.request_image_once(&thumb, false);
+                                }
+                            }
+                        }
                         self.global_search_convs = convs;
                         self.global_search_hits = hits;
                     }
@@ -1030,13 +1046,9 @@ impl ZaloNativeApp {
                     self.conv_media_loading.remove(&(conv_id.clone(), kind));
                     if kind == ConvMediaKind::PhotoVideo {
                         for it in items.iter().take(36) {
-                            let thumb = if !it.thumb_url.is_empty() {
-                                &it.thumb_url
-                            } else {
-                                &it.file_url
-                            };
+                            let thumb = best_preview_thumb_url(it, &self.failed_images).to_string();
                             if !thumb.is_empty() {
-                                self.request_image_once(thumb, false);
+                                self.request_image_once(&thumb, false);
                             }
                         }
                     }
@@ -1292,7 +1304,11 @@ impl ZaloNativeApp {
 
     fn trigger_global_search(&mut self) {
         let q = self.global_search_query.trim().to_string();
-        if q.is_empty() {
+        let allow_empty = matches!(
+            self.global_search_scope,
+            GlobalSearchScope::Media | GlobalSearchScope::Files | GlobalSearchScope::Links
+        );
+        if q.is_empty() && !allow_empty {
             self.global_search_convs.clear();
             self.global_search_hits.clear();
             self.global_search_loading = false;
@@ -2165,7 +2181,11 @@ impl ZaloNativeApp {
 
                 let search_match_count = self.chat_search_hits.len();
                 let search_list_h = if self.show_chat_search && search_match_count > 0 {
-                    112.0
+                    if self.chat_search_kind == Some(ConvMediaKind::PhotoVideo) {
+                        236.0
+                    } else {
+                        132.0
+                    }
                 } else {
                     0.0
                 };
@@ -2238,6 +2258,8 @@ impl ZaloNativeApp {
                     let mut trigger_search = false;
                     let mut step_delta: Option<isize> = None;
                     let mut jump_hit: Option<(usize, ChatMessage)> = None;
+                    let mut open_search_lightbox: Option<(String, String)> = None;
+                    let mut open_gallery_panel = false;
                     let mut close_search = false;
                     let cur_hit_count = self.chat_search_hits.len();
                     let cur_idx = if cur_hit_count == 0 {
@@ -2314,38 +2336,152 @@ impl ZaloNativeApp {
                                         trigger_search = true;
                                     }
                                 }
+                                if self.chat_search_kind == Some(ConvMediaKind::PhotoVideo) {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .small_button("Mở kho (Ctrl+I)")
+                                            .on_hover_text("Mở toàn bộ kho ảnh & video ở panel bên phải")
+                                            .clicked()
+                                        {
+                                            open_gallery_panel = true;
+                                        }
+                                    });
+                                }
                             });
                             if !self.chat_search_hits.is_empty() {
                                 ui.add_space(4.0);
-                                ScrollArea::vertical()
-                                    .id_salt(("in-chat-search-hits", &conv.id))
-                                    .max_height(100.0)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        for (idx, hit) in self.chat_search_hits.iter().enumerate() {
-                                            let selected_hit = idx == cur_idx;
-                                            let who = if hit.is_self {
-                                                "Bạn"
-                                            } else if !hit.sender_name.is_empty() {
-                                                hit.sender_name.as_str()
-                                            } else {
-                                                conv.name.as_str()
-                                            };
-                                            let snippet = clamp_ui_text(
-                                                &hit.content.replace('\n', " "),
-                                                72,
-                                            );
-                                            let line = format!(
-                                                "[{}] {}: {}",
-                                                format_ts(hit.timestamp_ms),
-                                                who,
-                                                snippet
-                                            );
-                                            if ui.selectable_label(selected_hit, line).clicked() {
-                                                jump_hit = Some((idx, hit.clone()));
+                                if self.chat_search_kind == Some(ConvMediaKind::PhotoVideo) {
+                                    ScrollArea::vertical()
+                                        .id_salt(("in-chat-search-hits", &conv.id, "grid"))
+                                        .max_height(224.0)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            let cols =
+                                                ((ui.available_width() + 6.0) / 112.0).floor().max(3.0) as usize;
+                                            let card_w = ((ui.available_width()
+                                                - (cols.saturating_sub(1) as f32) * 6.0)
+                                                / cols as f32)
+                                                .clamp(92.0, 140.0);
+                                            for row in self.chat_search_hits.chunks(cols) {
+                                                let base_idx = (row.as_ptr() as usize
+                                                    - self.chat_search_hits.as_ptr() as usize)
+                                                    / std::mem::size_of::<ChatMessage>();
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    for (offset, hit) in row.iter().enumerate() {
+                                                        let idx = base_idx + offset;
+                                                        let selected_hit = idx == cur_idx;
+                                                        let who = if hit.is_self {
+                                                            "Bạn"
+                                                        } else if !hit.sender_name.is_empty() {
+                                                            hit.sender_name.as_str()
+                                                        } else {
+                                                            conv.name.as_str()
+                                                        };
+                                                        let ev = render_media_search_card(
+                                                            ui,
+                                                            hit,
+                                                            who,
+                                                            card_w,
+                                                            selected_hit,
+                                                            &self.media_textures,
+                                                            &self.failed_images,
+                                                            &t,
+                                                            &mut to_fetch_media,
+                                                        );
+                                                        if ev.open_preview {
+                                                            self.chat_search_index = idx;
+                                                            if hit.msg_type.contains("video") {
+                                                                let u = if !hit.file_url.is_empty() {
+                                                                    &hit.file_url
+                                                                } else {
+                                                                    &hit.thumb_url
+                                                                };
+                                                                if u.starts_with("http") {
+                                                                    let _ = webbrowser::open(u);
+                                                                }
+                                                            } else {
+                                                                open_search_lightbox = Some((
+                                                                    hit.thumb_url.clone(),
+                                                                    hit.file_url.clone(),
+                                                                ));
+                                                            }
+                                                        } else if ev.jump_msg {
+                                                            jump_hit = Some((idx, hit.clone()));
+                                                        }
+                                                    }
+                                                });
+                                                ui.add_space(6.0);
                                             }
-                                        }
-                                    });
+                                        });
+                                } else {
+                                    ScrollArea::vertical()
+                                        .id_salt(("in-chat-search-hits", &conv.id, "list"))
+                                        .max_height(122.0)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            for (idx, hit) in self.chat_search_hits.iter().enumerate() {
+                                                let selected_hit = idx == cur_idx;
+                                                let who = if hit.is_self {
+                                                    "Bạn"
+                                                } else if !hit.sender_name.is_empty() {
+                                                    hit.sender_name.as_str()
+                                                } else {
+                                                    conv.name.as_str()
+                                                };
+                                                let snippet = clamp_ui_text(
+                                                    &hit.content.replace('\n', " "),
+                                                    72,
+                                                );
+                                                let line = format!(
+                                                    "[{}] {}: {}",
+                                                    format_search_ts(hit.timestamp_ms),
+                                                    who,
+                                                    snippet
+                                                );
+                                                if is_visual_media_msg(hit) {
+                                                    ui.horizontal(|ui| {
+                                                        let (t_rect, t_resp) = ui.allocate_exact_size(
+                                                            Vec2::splat(38.0),
+                                                            Sense::click(),
+                                                        );
+                                                        paint_media_thumb_box(
+                                                            ui,
+                                                            t_rect,
+                                                            hit,
+                                                            selected_hit,
+                                                            &self.media_textures,
+                                                            &self.failed_images,
+                                                            &t,
+                                                            &mut to_fetch_media,
+                                                        );
+                                                        if t_resp.clicked() {
+                                                            if hit.msg_type.contains("video") {
+                                                                let u = if !hit.file_url.is_empty() {
+                                                                    &hit.file_url
+                                                                } else {
+                                                                    &hit.thumb_url
+                                                                };
+                                                                if u.starts_with("http") {
+                                                                    let _ = webbrowser::open(u);
+                                                                }
+                                                            } else {
+                                                                open_search_lightbox = Some((
+                                                                    hit.thumb_url.clone(),
+                                                                    hit.file_url.clone(),
+                                                                ));
+                                                            }
+                                                        }
+                                                        if ui.selectable_label(selected_hit, line).clicked() {
+                                                            jump_hit = Some((idx, hit.clone()));
+                                                        }
+                                                    });
+                                                } else if ui.selectable_label(selected_hit, line).clicked() {
+                                                    jump_hit = Some((idx, hit.clone()));
+                                                }
+                                            }
+                                        });
+                                }
                             }
                         });
 
@@ -2357,6 +2493,15 @@ impl ZaloNativeApp {
                         self.chat_search_index = 0;
                         self.chat_search_loading = false;
                     } else {
+                        if open_gallery_panel {
+                            self.show_info_panel = true;
+                            self.info_tab = ConvInfoTab::PhotoVideo;
+                            self.request_conv_media(&conv, ConvMediaKind::PhotoVideo, false);
+                        }
+                        if let Some((thumb_u, file_u)) = open_search_lightbox {
+                            let items = self.chat_search_hits.clone();
+                            self.open_image_lightbox(&items, &thumb_u, &file_u);
+                        }
                         if trigger_search {
                             self.trigger_in_chat_search();
                         }
@@ -4439,59 +4584,36 @@ impl ZaloNativeApp {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing = Vec2::splat(5.0);
                                             for item in chunk {
-                                                let thumb_u = if !item.thumb_url.is_empty() {
-                                                    &item.thumb_url
-                                                } else {
-                                                    &item.file_url
-                                                };
-                                                if !thumb_u.is_empty()
-                                                    && !self.media_textures.contains_key(thumb_u)
-                                                    && !self.failed_images.contains(thumb_u)
-                                                {
-                                                    queue_media.push(thumb_u.clone());
-                                                }
                                                 let (rect, resp) = ui.allocate_exact_size(
                                                     Vec2::splat(thumb_sz),
                                                     Sense::click(),
                                                 );
-                                                if let Some((tex, _)) = self.media_textures.get(thumb_u) {
-                                                    ui.painter().image(
-                                                        tex.id(),
-                                                        rect,
-                                                        Rect::from_min_max(
-                                                            Pos2::ZERO,
-                                                            Pos2::new(1.0, 1.0),
-                                                        ),
-                                                        Color32::WHITE,
-                                                    );
-                                                } else {
-                                                    ui.painter().rect_filled(
-                                                        rect,
-                                                        CornerRadius::same(4),
-                                                        t.card_bg,
-                                                    );
-                                                    ui.painter().text(
-                                                        rect.center(),
-                                                        egui::Align2::CENTER_CENTER,
-                                                        if item.msg_type.contains("video") {
-                                                            "▶"
-                                                        } else {
-                                                            "IMG"
-                                                        },
-                                                        egui::FontId::proportional(13.0),
-                                                        t.text_muted,
-                                                    );
-                                                }
-                                                if item.msg_type.contains("video") {
-                                                    ui.painter().text(
-                                                        rect.max - Vec2::new(4.0, 4.0),
-                                                        egui::Align2::RIGHT_BOTTOM,
-                                                        "▶",
-                                                        egui::FontId::proportional(12.0),
-                                                        Color32::WHITE,
-                                                    );
-                                                }
-                                                if resp.clicked() {
+                                                paint_media_thumb_box(
+                                                    ui,
+                                                    rect,
+                                                    item,
+                                                    false,
+                                                    &self.media_textures,
+                                                    &self.failed_images,
+                                                    &t,
+                                                    &mut queue_media,
+                                                );
+                                                let mut ctx_open = false;
+                                                let mut ctx_jump = false;
+                                                resp.context_menu(|ui| {
+                                                    if ui.button("Xem ảnh phóng to").clicked() {
+                                                        ctx_open = true;
+                                                        ui.close_menu();
+                                                    }
+                                                    if !item.msg_id.is_empty()
+                                                        && !item.msg_id.starts_with("cloud-")
+                                                        && ui.button("Nhảy tới tin nhắn").clicked()
+                                                    {
+                                                        ctx_jump = true;
+                                                        ui.close_menu();
+                                                    }
+                                                });
+                                                if resp.clicked() || ctx_open {
                                                     if item.msg_type.contains("video") {
                                                         let u = if !item.file_url.is_empty() {
                                                             &item.file_url
@@ -4508,10 +4630,16 @@ impl ZaloNativeApp {
                                                             item.file_url.clone(),
                                                         ));
                                                     }
+                                                } else if ctx_jump {
+                                                    jump_target = Some((
+                                                        conv.id.clone(),
+                                                        item.msg_id.clone(),
+                                                        item.timestamp_ms,
+                                                    ));
                                                 } else {
                                                     resp.on_hover_text(format!(
                                                         "{} • {}",
-                                                        format_ts(item.timestamp_ms),
+                                                        format_search_ts(item.timestamp_ms),
                                                         item.content
                                                     ));
                                                 }
@@ -4648,6 +4776,8 @@ impl ZaloNativeApp {
         let mut trigger_search = false;
         let mut lookup_phone = false;
         let mut jump_hit: Option<SearchHit> = None;
+        let mut open_lightbox_global: Option<(String, String)> = None;
+        let mut queue_media: Vec<String> = Vec::new();
         let mut open_conv_id: Option<String> = None;
         let mut open_dm: Option<PhoneLookupUser> = None;
 
@@ -4680,6 +4810,7 @@ impl ZaloNativeApp {
                         (GlobalSearchScope::All, "Tất cả"),
                         (GlobalSearchScope::Conversations, "Hội thoại"),
                         (GlobalSearchScope::Messages, "Tin nhắn"),
+                        (GlobalSearchScope::Media, "Ảnh/Video"),
                         (GlobalSearchScope::Files, "File"),
                         (GlobalSearchScope::Links, "Link"),
                     ];
@@ -4789,9 +4920,15 @@ impl ZaloNativeApp {
                     .id_salt("global-search-scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if self.global_search_query.trim().is_empty() {
+                        let allow_empty = matches!(
+                            self.global_search_scope,
+                            GlobalSearchScope::Media
+                                | GlobalSearchScope::Files
+                                | GlobalSearchScope::Links
+                        );
+                        if self.global_search_query.trim().is_empty() && !allow_empty {
                             ui.label(
-                                RichText::new("Nhập từ khóa để tìm across toàn bộ tin nhắn, tên hội thoại, file và link.")
+                                RichText::new("Nhập từ khóa để tìm trên toàn bộ tin nhắn, tên hội thoại, ảnh/video, file và link.")
                                     .size(12.5)
                                     .color(t.text_muted),
                             );
@@ -4840,63 +4977,155 @@ impl ZaloNativeApp {
                                 });
                             ui.add_space(4.0);
                         }
-                        for hit in &self.global_search_hits {
-                            Frame::new()
-                                .fill(t.card_bg)
-                                .stroke(Stroke::new(1.0_f32, t.border))
-                                .corner_radius(CornerRadius::same(t.widget_radius))
-                                .inner_margin(Margin::symmetric(10, 6))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(&hit.conv_name)
-                                                .size(13.0)
-                                                .strong()
-                                                .color(t.accent),
+                        if self.global_search_scope == GlobalSearchScope::Media {
+                            let cols = ((ui.available_width() + 8.0) / 132.0).floor().max(3.0) as usize;
+                            let card_w = ((ui.available_width()
+                                - (cols.saturating_sub(1) as f32) * 8.0)
+                                / cols as f32)
+                                .clamp(108.0, 156.0);
+                            for row in self.global_search_hits.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    for hit in row {
+                                        let ev = render_media_search_card(
+                                            ui,
+                                            &hit.msg,
+                                            &hit.conv_name,
+                                            card_w,
+                                            false,
+                                            &self.media_textures,
+                                            &self.failed_images,
+                                            &t,
+                                            &mut queue_media,
                                         );
-                                        if hit.is_group {
-                                            ui.label(
-                                                RichText::new("[Nhóm]")
-                                                    .size(11.0)
-                                                    .color(t.text_muted),
-                                            );
-                                        }
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if hit.msg.msg_id.is_empty() {
-                                                if ui.small_button("Mở chat").clicked() {
-                                                    jump_hit = Some(hit.clone());
+                                        if ev.open_preview {
+                                            if hit.msg.msg_type.contains("video") {
+                                                let u = if !hit.msg.file_url.is_empty() {
+                                                    &hit.msg.file_url
+                                                } else {
+                                                    &hit.msg.thumb_url
+                                                };
+                                                if u.starts_with("http") {
+                                                    let _ = webbrowser::open(u);
                                                 }
-                                            } else if ui.small_button("Nhảy tới tin").clicked() {
-                                                jump_hit = Some(hit.clone());
+                                            } else {
+                                                open_lightbox_global = Some((
+                                                    hit.msg.thumb_url.clone(),
+                                                    hit.msg.file_url.clone(),
+                                                ));
                                             }
-                                            if hit.msg.timestamp_ms > 0 {
-                                                ui.label(
-                                                    RichText::new(format_ts(hit.msg.timestamp_ms))
-                                                        .size(10.5)
-                                                        .color(t.text_muted),
-                                                );
-                                            }
-                                        });
-                                    });
-                                    let body = if !hit.msg.content.is_empty() {
-                                        clamp_ui_text(&hit.msg.content.replace('\n', " "), 110)
-                                    } else {
-                                        hit.msg.file_url.clone()
-                                    };
-                                    if !body.is_empty() {
-                                        ui.label(
-                                            RichText::new(body)
-                                                .size(12.0)
-                                                .color(t.text_primary),
-                                        );
+                                        } else if ev.jump_msg {
+                                            jump_hit = Some(hit.clone());
+                                        }
                                     }
                                 });
-                            ui.add_space(4.0);
+                                ui.add_space(8.0);
+                            }
+                        } else {
+                            for hit in &self.global_search_hits {
+                                Frame::new()
+                                    .fill(t.card_bg)
+                                    .stroke(Stroke::new(1.0_f32, t.border))
+                                    .corner_radius(CornerRadius::same(t.widget_radius))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            if is_visual_media_msg(&hit.msg) {
+                                                let (t_rect, t_resp) = ui.allocate_exact_size(
+                                                    Vec2::splat(42.0),
+                                                    Sense::click(),
+                                                );
+                                                paint_media_thumb_box(
+                                                    ui,
+                                                    t_rect,
+                                                    &hit.msg,
+                                                    false,
+                                                    &self.media_textures,
+                                                    &self.failed_images,
+                                                    &t,
+                                                    &mut queue_media,
+                                                );
+                                                if t_resp.clicked() {
+                                                    if hit.msg.msg_type.contains("video") {
+                                                        let u = if !hit.msg.file_url.is_empty() {
+                                                            &hit.msg.file_url
+                                                        } else {
+                                                            &hit.msg.thumb_url
+                                                        };
+                                                        if u.starts_with("http") {
+                                                            let _ = webbrowser::open(u);
+                                                        }
+                                                    } else {
+                                                        open_lightbox_global = Some((
+                                                            hit.msg.thumb_url.clone(),
+                                                            hit.msg.file_url.clone(),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            ui.vertical(|ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(&hit.conv_name)
+                                                            .size(13.0)
+                                                            .strong()
+                                                            .color(t.accent),
+                                                    );
+                                                    if hit.is_group {
+                                                        ui.label(
+                                                            RichText::new("[Nhóm]")
+                                                                .size(11.0)
+                                                                .color(t.text_muted),
+                                                        );
+                                                    }
+                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                        if hit.msg.msg_id.is_empty() {
+                                                            if ui.small_button("Mở chat").clicked() {
+                                                                jump_hit = Some(hit.clone());
+                                                            }
+                                                        } else if ui.small_button("Nhảy tới tin").clicked() {
+                                                            jump_hit = Some(hit.clone());
+                                                        }
+                                                        if hit.msg.timestamp_ms > 0 {
+                                                            ui.label(
+                                                                RichText::new(format_search_ts(
+                                                                    hit.msg.timestamp_ms,
+                                                                ))
+                                                                .size(10.5)
+                                                                .color(t.text_muted),
+                                                            );
+                                                        }
+                                                    });
+                                                });
+                                                let body = if !hit.msg.content.is_empty() {
+                                                    clamp_ui_text(&hit.msg.content.replace('\n', " "), 110)
+                                                } else {
+                                                    hit.msg.file_url.clone()
+                                                };
+                                                if !body.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(body)
+                                                            .size(12.0)
+                                                            .color(t.text_primary),
+                                                    );
+                                                }
+                                            });
+                                        });
+                                    });
+                                ui.add_space(4.0);
+                            }
                         }
                     });
             });
 
         self.show_global_search = open;
+        for u in queue_media {
+            self.request_image_once(&u, false);
+        }
+        if let Some((thumb_u, file_u)) = open_lightbox_global {
+            let items: Vec<ChatMessage> = self.global_search_hits.iter().map(|h| h.msg.clone()).collect();
+            self.open_image_lightbox(&items, &thumb_u, &file_u);
+        }
         if trigger_search {
             self.trigger_global_search();
         }
@@ -6009,6 +6238,243 @@ fn install_system_fonts(ctx: &egui::Context, load_cjk: bool, load_hangul: bool) 
     ctx.set_fonts(fonts);
 }
 
+fn format_search_ts(ts_ms: i64) -> String {
+    if ts_ms <= 0 {
+        return String::new();
+    }
+    let secs = if ts_ms > 10_000_000_000 {
+        ts_ms / 1000
+    } else {
+        ts_ms
+    };
+    let Some(dt) = Local.timestamp_opt(secs, 0).single() else {
+        return String::new();
+    };
+    let now = Local::now();
+    if dt.date_naive() == now.date_naive() {
+        dt.format("%H:%M").to_string()
+    } else if dt.year() == now.year() {
+        dt.format("%d/%m %H:%M").to_string()
+    } else {
+        dt.format("%d/%m/%y %H:%M").to_string()
+    }
+}
+
+fn is_visual_media_msg(m: &ChatMessage) -> bool {
+    matches!(
+        m.msg_type.as_str(),
+        "chat.photo" | "chat.doodle" | "chat.gif" | "chat.video.msg" | "chat.video.live.msg"
+    )
+}
+
+fn is_supported_preview_url(u: &str, failed: &HashSet<String>) -> bool {
+    let trimmed = u.trim();
+    if trimmed.is_empty() || failed.contains(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let base = lower.split('?').next().unwrap_or(lower.as_str());
+    !base.ends_with(".jxl") && (lower.starts_with("https://") || lower.starts_with("http://"))
+}
+
+fn best_preview_thumb_url<'a>(m: &'a ChatMessage, failed: &HashSet<String>) -> &'a str {
+    let thumb = m.thumb_url.trim();
+    if is_supported_preview_url(thumb, failed) {
+        return thumb;
+    }
+    if !m.msg_type.contains("video") {
+        let file = m.file_url.trim();
+        if is_supported_preview_url(file, failed) {
+            return file;
+        }
+    }
+    ""
+}
+
+fn cover_uv_rect(tex_size: Vec2, target_size: Vec2) -> Rect {
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || target_size.x <= 0.0 || target_size.y <= 0.0 {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    }
+    let tex_aspect = tex_size.x / tex_size.y;
+    let dst_aspect = target_size.x / target_size.y;
+    if (tex_aspect - dst_aspect).abs() < 1e-3 {
+        return Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    }
+    if tex_aspect > dst_aspect {
+        let keep_w = (dst_aspect / tex_aspect).clamp(0.05, 1.0);
+        let pad_x = (1.0 - keep_w) * 0.5;
+        Rect::from_min_max(Pos2::new(pad_x, 0.0), Pos2::new(1.0 - pad_x, 1.0))
+    } else {
+        let keep_h = (tex_aspect / dst_aspect).clamp(0.05, 1.0);
+        let pad_y = (1.0 - keep_h) * 0.5;
+        Rect::from_min_max(Pos2::new(0.0, pad_y), Pos2::new(1.0, 1.0 - pad_y))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_media_thumb_box(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    item: &ChatMessage,
+    selected_border: bool,
+    media_textures: &HashMap<String, (TextureHandle, Vec2)>,
+    failed_images: &HashSet<String>,
+    t: &ThemeSpec,
+    queue_media: &mut Vec<String>,
+) {
+    let thumb_u = best_preview_thumb_url(item, failed_images);
+    if !thumb_u.is_empty()
+        && !media_textures.contains_key(thumb_u)
+        && ui.is_rect_visible(rect.expand(180.0))
+    {
+        queue_media.push(thumb_u.to_string());
+    }
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(6), t.card_bg);
+    if let Some((tex, sz)) = media_textures.get(thumb_u) {
+        let uv = cover_uv_rect(*sz, rect.size());
+        ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
+    } else {
+        let placeholder = if item.msg_type.contains("video") {
+            "▶ Video"
+        } else if thumb_u.is_empty() {
+            "Ảnh lỗi"
+        } else {
+            "Đang tải..."
+        };
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            placeholder,
+            egui::FontId::proportional(11.0),
+            t.text_muted,
+        );
+    }
+    if item.msg_type.contains("video") {
+        let badge_r = Rect::from_min_size(rect.max - Vec2::new(24.0, 18.0), Vec2::new(20.0, 14.0));
+        ui.painter().rect_filled(
+            badge_r,
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 165),
+        );
+        ui.painter().text(
+            badge_r.center(),
+            egui::Align2::CENTER_CENTER,
+            "▶",
+            egui::FontId::proportional(10.0),
+            Color32::WHITE,
+        );
+    }
+    let stroke = if selected_border {
+        Stroke::new(2.0_f32, t.accent)
+    } else {
+        Stroke::new(1.0_f32, t.border)
+    };
+    ui.painter()
+        .rect_stroke(rect, CornerRadius::same(6), stroke, egui::StrokeKind::Inside);
+}
+
+struct MediaCardAction {
+    open_preview: bool,
+    jump_msg: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_media_search_card(
+    ui: &mut egui::Ui,
+    msg: &ChatMessage,
+    title: &str,
+    card_w: f32,
+    selected: bool,
+    media_textures: &HashMap<String, (TextureHandle, Vec2)>,
+    failed_images: &HashSet<String>,
+    t: &ThemeSpec,
+    queue_media: &mut Vec<String>,
+) -> MediaCardAction {
+    let mut act = MediaCardAction {
+        open_preview: false,
+        jump_msg: false,
+    };
+    let inner_w = (card_w - 8.0).max(60.0);
+    let card_stroke = if selected {
+        Stroke::new(1.5_f32, t.accent)
+    } else {
+        Stroke::new(1.0_f32, t.border)
+    };
+    Frame::new()
+        .fill(t.sidebar_bg)
+        .stroke(card_stroke)
+        .corner_radius(CornerRadius::same(t.widget_radius))
+        .inner_margin(Margin::same(4))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(inner_w, 82.0), Sense::click());
+            paint_media_thumb_box(
+                ui,
+                rect,
+                msg,
+                selected,
+                media_textures,
+                failed_images,
+                t,
+                queue_media,
+            );
+            resp.context_menu(|ui| {
+                if ui.button("Xem ảnh phóng to").clicked() {
+                    act.open_preview = true;
+                    ui.close_menu();
+                }
+                if !msg.msg_id.is_empty()
+                    && !msg.msg_id.starts_with("cloud-")
+                    && ui.button("Nhảy tới tin nhắn").clicked()
+                {
+                    act.jump_msg = true;
+                    ui.close_menu();
+                }
+            });
+            if resp.clicked() {
+                act.open_preview = true;
+            } else {
+                resp.on_hover_text(format!(
+                    "{}\n{} • Nhấp để phóng to, chuột phải để nhảy tới tin",
+                    title,
+                    format_search_ts(msg.timestamp_ms)
+                ));
+            }
+            ui.add_space(3.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(title)
+                        .size(10.5)
+                        .strong()
+                        .color(t.text_primary),
+                )
+                .truncate(),
+            );
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.label(
+                    RichText::new(format_search_ts(msg.timestamp_ms))
+                        .size(9.5)
+                        .color(t.text_muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !msg.msg_id.is_empty()
+                        && !msg.msg_id.starts_with("cloud-")
+                        && ui
+                            .small_button("Tới tin")
+                            .on_hover_text("Nhảy tới đúng tin nhắn này trong hội thoại")
+                            .clicked()
+                    {
+                        act.jump_msg = true;
+                    }
+                });
+            });
+        });
+    act
+}
+
 fn format_ts(ts_ms: i64) -> String {
     if ts_ms <= 0 {
         return String::new();
@@ -6971,5 +7437,70 @@ mod tests {
             last_label_rect,
             last_out_rect
         );
+    }
+
+    #[test]
+    fn best_preview_thumb_skips_failed_jxl_and_video_mp4_fallback() {
+        let mut failed = HashSet::new();
+        failed.insert("https://cdn.example/bad.jpg".to_string());
+
+        let mut photo = ChatMessage {
+            msg_id: "1".to_string(),
+            cli_msg_id: "1".to_string(),
+            conv_id: "u1".to_string(),
+            sender_id: "u1".to_string(),
+            sender_name: "A".to_string(),
+            content: "[Hình ảnh]".to_string(),
+            thumb_url: "https://cdn.example/photo.jxl?v=1".to_string(),
+            file_url: "https://cdn.example/photo_full.jpg".to_string(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1000,
+            is_self: false,
+            msg_type: "chat.photo".to_string(),
+        };
+        assert_eq!(
+            best_preview_thumb_url(&photo, &failed),
+            "https://cdn.example/photo_full.jpg"
+        );
+
+        photo.thumb_url = "https://cdn.example/bad.jpg".to_string();
+        assert_eq!(
+            best_preview_thumb_url(&photo, &failed),
+            "https://cdn.example/photo_full.jpg"
+        );
+
+        let video = ChatMessage {
+            msg_type: "chat.video.msg".to_string(),
+            thumb_url: "https://cdn.example/bad.jpg".to_string(),
+            file_url: "https://cdn.example/clip.mp4".to_string(),
+            ..photo
+        };
+        assert_eq!(best_preview_thumb_url(&video, &failed), "");
+    }
+
+    #[test]
+    fn cover_uv_rect_preserves_aspect_ratio_inside_unit_square() {
+        let uv_wide = cover_uv_rect(Vec2::new(200.0, 100.0), Vec2::new(100.0, 100.0));
+        assert!((uv_wide.min.x - 0.25).abs() < 1e-4 && (uv_wide.max.x - 0.75).abs() < 1e-4);
+        assert_eq!(uv_wide.min.y, 0.0);
+        assert_eq!(uv_wide.max.y, 1.0);
+
+        let uv_tall = cover_uv_rect(Vec2::new(100.0, 200.0), Vec2::new(100.0, 100.0));
+        assert_eq!(uv_tall.min.x, 0.0);
+        assert_eq!(uv_tall.max.x, 1.0);
+        assert!((uv_tall.min.y - 0.25).abs() < 1e-4 && (uv_tall.max.y - 0.75).abs() < 1e-4);
+
+        let uv_eq = cover_uv_rect(Vec2::new(128.0, 128.0), Vec2::new(64.0, 64.0));
+        assert_eq!(uv_eq, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)));
+    }
+
+    #[test]
+    fn format_search_ts_includes_date_for_historical_days() {
+        let old_ts_ms = 1_700_000_000_000i64;
+        let out = format_search_ts(old_ts_ms);
+        assert!(out.contains('/'), "expected date slash in historical timestamp: {out}");
+        assert!(out.contains(':'), "expected time colon in timestamp: {out}");
+        assert_eq!(format_search_ts(0), "");
     }
 }

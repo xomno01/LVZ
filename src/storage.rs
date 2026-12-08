@@ -1164,7 +1164,12 @@ impl Storage {
         if scope == GlobalSearchScope::Conversations {
             return Ok((matched_convs, Vec::new()));
         }
-        if q.is_empty() && !matches!(scope, GlobalSearchScope::Files | GlobalSearchScope::Links) {
+        if q.is_empty()
+            && !matches!(
+                scope,
+                GlobalSearchScope::Media | GlobalSearchScope::Files | GlobalSearchScope::Links
+            )
+        {
             return Ok((matched_convs, Vec::new()));
         }
 
@@ -1191,6 +1196,11 @@ impl Storage {
                 continue;
             };
             match scope {
+                GlobalSearchScope::Media => {
+                    if !msg_matches_media_kind(&msg, ConvMediaKind::PhotoVideo) {
+                        continue;
+                    }
+                }
                 GlobalSearchScope::Files => {
                     if !msg_matches_media_kind(&msg, ConvMediaKind::File) {
                         continue;
@@ -1947,6 +1957,7 @@ mod tests {
             make_msg("2", "u1", "share.file", "[File] Đề án 2026.pdf (1.2 MB)", "https://cdn.example/dean.pdf", 2000),
             make_msg("3", "g2", "chat.recommended", "Bài viết hay\n──\nGitHub", "https://github.com/xomno01/LVZ", 3000),
             make_msg("4", "g2", "chat.location.new", "[Vị trí] Đầm Sen", "https://maps.google.com/?q=10.768,106.636", 4000),
+            make_msg("5", "u1", "chat.photo", "[Hình ảnh]", "https://cdn.example/photo.jpg", 5000),
         ])
         .unwrap();
 
@@ -1975,6 +1986,10 @@ mod tests {
         let (_, link_hits) = st.search_global("", GlobalSearchScope::Links, 50).unwrap();
         assert_eq!(link_hits.len(), 1);
         assert_eq!(link_hits[0].msg.msg_id, "3");
+
+        let (_, media_hits) = st.search_global("", GlobalSearchScope::Media, 50).unwrap();
+        assert_eq!(media_hits.len(), 1);
+        assert_eq!(media_hits[0].msg.msg_id, "5");
     }
 
     #[test]

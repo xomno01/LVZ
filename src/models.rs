@@ -95,6 +95,7 @@ pub enum GlobalSearchScope {
     All,
     Conversations,
     Messages,
+    Media,
     Files,
     Links,
 }
