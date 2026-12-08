@@ -5,7 +5,7 @@
 //!   Unread marks (`/api/conv/getUnreadMark`), Preload Last Messages (`/api/preloadconvers/get-last-msgs`),
 //!   Unknown profile resolution (`/api/social/friend/getprofiles/v2`),
 //!   Cloud recent history (`/api/cm/getrecentv2`)
-//! - Send text, photo (`/api/message/photo`, `/api/group/sendpt`), file (`/api/message/sharefile_full`),
+//! - Send text, photo (`/api/message/photo`, `/api/group/sendpt`), file (`/api/message/asyncfile/upload`, `/api/message/asyncfile/msg`),
 //!   quote/reply, reaction, undo/recall, typing, and seen status
 //! - WebSocket realtime + `qCmds` & `ctrl_qCmds` offline queue pull + OS notification events
 
@@ -38,7 +38,7 @@ use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use qrcode::{Color as QrColor, QrCode};
 use reqwest::cookie::CookieStore;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -840,6 +840,64 @@ struct SyncMsgInfo {
     data_keys: Vec<String>,
 }
 
+#[derive(Default)]
+struct AsyncFileWaiterState {
+    completed: HashMap<String, String>,
+    completed_order: VecDeque<String>,
+    waiters: HashMap<String, Vec<oneshot::Sender<String>>>,
+}
+
+#[derive(Default)]
+struct AsyncFileWaiterHub {
+    inner: Mutex<AsyncFileWaiterState>,
+}
+
+impl AsyncFileWaiterHub {
+    fn complete(&self, file_id: &str, url: &str) {
+        let fid = file_id.trim();
+        let url_clean = url.trim();
+        if fid.is_empty() || url_clean.is_empty() {
+            return;
+        }
+        let waiters = {
+            let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if !st.completed.contains_key(fid) {
+                st.completed_order.push_back(fid.to_string());
+            }
+            st.completed.insert(fid.to_string(), url_clean.to_string());
+            while st.completed_order.len() > 256 {
+                if let Some(old) = st.completed_order.pop_front() {
+                    st.completed.remove(&old);
+                }
+            }
+            st.waiters.remove(fid).unwrap_or_default()
+        };
+        for tx in waiters {
+            let _ = tx.send(url_clean.to_string());
+        }
+    }
+
+    fn subscribe(&self, file_id: &str) -> Result<String, oneshot::Receiver<String>> {
+        let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(url) = st.completed.get(file_id) {
+            return Ok(url.clone());
+        }
+        let (tx, rx) = oneshot::channel();
+        st.waiters.entry(file_id.to_string()).or_default().push(tx);
+        Err(rx)
+    }
+
+    fn cleanup_closed_waiters(&self, file_id: &str) {
+        let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(list) = st.waiters.get_mut(file_id) {
+            list.retain(|tx| !tx.is_closed());
+            if list.is_empty() {
+                st.waiters.remove(file_id);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct WorkerDeps {
     http: reqwest::Client,
@@ -848,6 +906,7 @@ struct WorkerDeps {
     repaint: Arc<dyn Fn() + Send + Sync>,
     img_sem: Arc<Semaphore>,
     img_inflight: Arc<Mutex<HashSet<String>>>,
+    async_files: Arc<AsyncFileWaiterHub>,
 }
 
 impl WorkerDeps {
@@ -878,6 +937,7 @@ struct WorkerCtx {
     mobile_sync: Option<ActiveMobileSync>,
     last_auto_transfer_ts: i64,
     hist_cooldown: HashMap<String, std::time::Instant>,
+    async_files: Arc<AsyncFileWaiterHub>,
 }
 
 enum WsControlCmd {
@@ -894,6 +954,7 @@ impl WorkerCtx {
             repaint: self.repaint.clone(),
             img_sem: self.img_sem.clone(),
             img_inflight: self.img_inflight.clone(),
+            async_files: self.async_files.clone(),
         }
     }
 
@@ -986,6 +1047,7 @@ async fn worker_main(
         mobile_sync: None,
         last_auto_transfer_ts: 0,
         hist_cooldown: HashMap::new(),
+        async_files: Arc::new(AsyncFileWaiterHub::default()),
     };
 
     ctx.log(format!("[BOOT] LVZ initialized (imei={})", ctx.imei));
@@ -2232,9 +2294,20 @@ async fn activate_session(
     let ws_event_tx = ctx.event_tx.clone();
     let ws_repaint = ctx.repaint.clone();
     let ws_itx = internal_tx.clone();
+    let ws_async_files = ctx.async_files.clone();
 
     tokio::spawn(async move {
-        run_ws_loop(ws_session, ws_storage, ws_event_tx, ws_repaint, ws_itx, ws_cancel_rx, ws_repull_rx).await;
+        run_ws_loop(
+            ws_session,
+            ws_storage,
+            ws_event_tx,
+            ws_repaint,
+            ws_itx,
+            ws_async_files,
+            ws_cancel_rx,
+            ws_repull_rx,
+        )
+        .await;
     });
 }
 
@@ -4809,6 +4882,233 @@ async fn handle_send_photo(
     deps.emit(AppEvent::MessageSent(msg));
 }
 
+const ASYNC_FILE_CHUNK_SIZE: usize = 256_000;
+const ASYNC_FILE_MAX_BYTES: u64 = 100 * 1024 * 1024;
+
+struct ParsedAsyncChunkResp {
+    is_duplicate: bool,
+    #[allow(dead_code)]
+    finished: bool,
+    file_id_val: Option<Value>,
+    file_id_str: String,
+    url: String,
+}
+
+fn zalo_file_extension(filename: &str) -> String {
+    let Some(dot_idx) = filename.rfind('.') else {
+        return String::new();
+    };
+    let ext = &filename[dot_idx + 1..];
+    if ext.chars().count() >= 7 {
+        String::new()
+    } else {
+        ext.to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_asyncfile_upload_params(
+    peer_id: &str,
+    is_group: bool,
+    filename: &str,
+    client_id: i64,
+    total_size: u64,
+    total_chunk: usize,
+    chunk_id: usize,
+    imei: &str,
+) -> Value {
+    let mut obj = json!({
+        "totalChunk": total_chunk,
+        "fileName": filename,
+        "clientId": client_id,
+        "totalSize": total_size,
+        "imei": imei,
+        "chunkId": chunk_id,
+    });
+    if let Some(map) = obj.as_object_mut() {
+        if is_group {
+            map.insert(
+                "grid".to_string(),
+                Value::String(peer_id.trim_start_matches('g').to_string()),
+            );
+        } else {
+            map.insert("toid".to_string(), Value::String(peer_id.to_string()));
+        }
+    }
+    obj
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_asyncfile_msg_params(
+    peer_id: &str,
+    is_group: bool,
+    file_id_val: &Value,
+    file_url: &str,
+    checksum: &str,
+    filename: &str,
+    total_size: u64,
+    client_id: i64,
+    imei: &str,
+) -> Value {
+    let ext = zalo_file_extension(filename);
+    let mut obj = json!({
+        "fileId": file_id_val,
+        "fileUrl": file_url,
+        "checksum": checksum,
+        "checksumSha": "",
+        "extension": ext,
+        "totalSize": total_size,
+        "fileName": filename,
+        "clientId": client_id,
+        "fType": 1,
+        "ttl": 0,
+        "zsource": -1,
+    });
+    if let Some(map) = obj.as_object_mut() {
+        if is_group {
+            map.insert(
+                "grid".to_string(),
+                Value::String(peer_id.trim_start_matches('g').to_string()),
+            );
+        } else {
+            map.insert("toid".to_string(), Value::String(peer_id.to_string()));
+            map.insert("imei".to_string(), Value::String(imei.to_string()));
+        }
+    }
+    obj
+}
+
+fn parse_asyncfile_chunk_response(
+    session: &SessionInfo,
+    body: &str,
+) -> Result<ParsedAsyncChunkResp, String> {
+    let root: Value =
+        serde_json::from_str(body).map_err(|e| format!("Phản hồi tải chunk không phải JSON ({e}): {body}"))?;
+    let outer_ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
+    if outer_ec != 0 {
+        let em = root
+            .get("error_message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Upload failed");
+        return Err(format!("Tải chunk thất bại error_code={outer_ec}: {em}"));
+    }
+
+    let inner = decode_inner_envelope(session, &root);
+    if inner.is_null() {
+        return Err("Giải mã dữ liệu phản hồi tải chunk thất bại.".to_string());
+    }
+    let inner_ec = inner.get("error_code").and_then(val_to_i64);
+    if let Some(ec) = inner_ec {
+        if ec != 0 && ec != 1 {
+            let em = inner
+                .get("error_message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Chunk upload failed");
+            return Err(format!("Tải chunk thất bại (inner error_code={ec}): {em}"));
+        }
+    } else if inner.get("data").is_none()
+        && inner.get("fileId").is_none()
+        && inner.get("clientFileId").is_none()
+    {
+        return Err("Phản hồi tải chunk thiếu error_code nội bộ.".to_string());
+    }
+
+    let d = inner.get("data").filter(|v| !v.is_null()).unwrap_or(&inner);
+    let finished = d
+        .get("finished")
+        .or_else(|| d.get("isFinish"))
+        .map(|v| match v {
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_i64().unwrap_or(0) != 0,
+            Value::String(s) => s == "1" || s.eq_ignore_ascii_case("true"),
+            _ => false,
+        })
+        .unwrap_or(false);
+    let file_id_val = d
+        .get("fileId")
+        .or_else(|| d.get("clientFileId"))
+        .filter(|v| !v.is_null())
+        .cloned();
+    let file_id_str = file_id_val
+        .as_ref()
+        .map(val_to_str)
+        .filter(|s| !s.is_empty() && s != "0")
+        .unwrap_or_default();
+    let url = first_valid_url(d, &["url", "fileUrl"]);
+
+    Ok(ParsedAsyncChunkResp {
+        is_duplicate: inner_ec == Some(1),
+        finished,
+        file_id_val,
+        file_id_str,
+        url,
+    })
+}
+
+fn extract_file_done_event(
+    ctrl_item: &Value,
+    content_val: &Value,
+    data_obj: &Value,
+) -> Option<(String, String)> {
+    let act_type = content_val
+        .get("act_type")
+        .or_else(|| ctrl_item.get("act_type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if act_type != "file_done" {
+        return None;
+    }
+    let file_id = content_val
+        .get("fileId")
+        .or_else(|| data_obj.get("fileId"))
+        .or_else(|| ctrl_item.get("fileId"))
+        .map(val_to_str)
+        .filter(|s| !s.is_empty() && s != "0")?;
+    let url = {
+        let primary = first_valid_url(data_obj, &["url", "fileUrl"]);
+        if primary.is_empty() {
+            first_valid_url(content_val, &["url", "fileUrl"])
+        } else {
+            primary
+        }
+    };
+    if url.is_empty() {
+        return None;
+    }
+    Some((file_id, url))
+}
+
+fn safe_url_diag_str(raw: &str) -> String {
+    url::Url::parse(raw)
+        .map(|u| safe_url_diag(&u))
+        .unwrap_or_else(|_| "<invalid-url>".to_string())
+}
+
+async fn post_asyncfile_chunk(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    url: &str,
+    filename: &str,
+    chunk: &[u8],
+) -> Result<ParsedAsyncChunkResp, String> {
+    let (content_type_hdr, body_bytes) =
+        build_multipart_file_body("chunkContent", filename, "application/octet-stream", chunk);
+    let resp = http
+        .post(url)
+        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+        .header(reqwest::header::CONTENT_TYPE, content_type_hdr)
+        .body(body_bytes)
+        .send()
+        .await
+        .map_err(|e| format!("Lỗi mạng khi tải tệp: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("Tải tệp HTTP {status}: {body}"));
+    }
+    parse_asyncfile_chunk_response(session, &body)
+}
+
 async fn handle_send_file(
     deps: WorkerDeps,
     session: SessionInfo,
@@ -4817,121 +5117,243 @@ async fn handle_send_file(
     is_group: bool,
     path: PathBuf,
 ) {
+    let fail = |error: String| {
+        deps.log(format!("[FILE] Send failed ({conv_id}): {error}"));
+        deps.emit(AppEvent::UploadStatus {
+            conv_id: conv_id.clone(),
+            message: None,
+        });
+        deps.emit(AppEvent::SendFailed {
+            conv_id: conv_id.clone(),
+            error,
+        });
+    };
+
     let filename = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "file.bin".to_string());
+
     let read_res = tokio::task::spawn_blocking(move || {
-        let meta = std::fs::metadata(&path).map_err(|e| format!("Không đọc được file: {e}"))?;
-        if meta.len() > 100 * 1024 * 1024 {
-            return Err("File vượt giới hạn 100 MB cho sharefile_full".to_string());
+        let meta = std::fs::metadata(&path).map_err(|e| format!("Không đọc được tệp: {e}"))?;
+        if !meta.is_file() {
+            return Err("Đường dẫn được chọn không phải tệp hợp lệ.".to_string());
         }
-        std::fs::read(&path).map_err(|e| format!("Không đọc được file: {e}"))
+        if meta.len() == 0 {
+            return Err("Không thể gửi tệp rỗng (0 byte).".to_string());
+        }
+        if meta.len() > ASYNC_FILE_MAX_BYTES {
+            return Err("Tệp vượt giới hạn 100 MB của asyncfile.".to_string());
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("Không đọc được tệp: {e}"))?;
+        if bytes.is_empty() {
+            return Err("Không thể gửi tệp rỗng (0 byte).".to_string());
+        }
+        let checksum = hex::encode(Md5::digest(&bytes));
+        Ok::<(Vec<u8>, String), String>((bytes, checksum))
     })
     .await
-    .unwrap_or_else(|e| Err(format!("Lỗi tác vụ đọc file: {e}")));
-    let bytes = match read_res {
-        Ok(b) => b,
-        Err(error) => {
-            deps.emit(AppEvent::SendFailed { conv_id, error });
+    .unwrap_or_else(|e| Err(format!("Lỗi tác vụ đọc tệp: {e}")));
+
+    let (bytes, checksum) = match read_res {
+        Ok(res) => res,
+        Err(err) => {
+            fail(err);
             return;
         }
     };
 
+    let total_size = bytes.len() as u64;
+    let total_chunk = bytes.len().div_ceil(ASYNC_FILE_CHUNK_SIZE).max(1);
     let client_id = now_ms();
     let domain = session.domain_for("file", DEFAULT_FILE_DOMAIN);
-    let (path_ep, msg_type_num, payload) = if is_group {
-        (
-            "/api/group/sharefile_full",
-            11,
-            json!({ "grid": peer_id, "clientId": client_id.to_string() }),
-        )
+    let (upload_ep, msg_ep, msg_type_num) = if is_group {
+        ("/api/group/asyncfile/upload", "/api/group/asyncfile/msg", 11u8)
     } else {
-        (
-            "/api/message/sharefile_full",
-            2,
-            json!({ "toid": peer_id, "clientId": client_id.to_string() }),
+        ("/api/message/asyncfile/upload", "/api/message/asyncfile/msg", 2u8)
+    };
+
+    deps.log(format!(
+        "[FILE] Uploading '{filename}' ({total_size} bytes, {total_chunk} chunk(s)) to {conv_id}"
+    ));
+    deps.emit(AppEvent::UploadStatus {
+        conv_id: conv_id.clone(),
+        message: Some(format!("Đang tải tệp '{filename}'...")),
+    });
+
+    let mut final_url = String::new();
+    let mut final_file_id_val: Option<Value> = None;
+    let mut final_file_id_str = String::new();
+    let mut last_chunk_url = String::new();
+    let mut last_chunk_range: (usize, usize) = (0, bytes.len());
+
+    for chunk_id in 1..=total_chunk {
+        if total_chunk > 1 && (chunk_id == 1 || chunk_id % 4 == 0 || chunk_id == total_chunk) {
+            deps.emit(AppEvent::UploadStatus {
+                conv_id: conv_id.clone(),
+                message: Some(format!("Đang tải '{filename}' ({chunk_id}/{total_chunk})...")),
+            });
+        }
+        let start = (chunk_id - 1) * ASYNC_FILE_CHUNK_SIZE;
+        let end = (start + ASYNC_FILE_CHUNK_SIZE).min(bytes.len());
+        let upload_params = build_asyncfile_upload_params(
+            &peer_id,
+            is_group,
+            &filename,
+            client_id,
+            total_size,
+            total_chunk,
+            chunk_id,
+            &session.imei,
+        );
+        let enc = match session_encode_aes(&session.zpw_enk, &upload_params.to_string()) {
+            Ok(s) => s,
+            Err(err) => {
+                fail(err);
+                return;
+            }
+        };
+        let enc_q = utf8_percent_encode(&enc, NON_ALPHANUMERIC).to_string();
+        let chunk_url = format!(
+            "{domain}{upload_ep}?zpw_ver={API_VERSION}&zpw_type={API_TYPE}&params={enc_q}&type={msg_type_num}"
+        );
+        last_chunk_url = chunk_url.clone();
+        last_chunk_range = (start, end);
+
+        let parsed = match post_asyncfile_chunk(
+            &deps.http,
+            &session,
+            &chunk_url,
+            &filename,
+            &bytes[start..end],
         )
-    };
-
-    let enc = match session_encode_aes(&session.zpw_enk, &payload.to_string()) {
-        Ok(s) => s,
-        Err(error) => {
-            deps.emit(AppEvent::SendFailed { conv_id, error });
-            return;
-        }
-    };
-    let enc_q = utf8_percent_encode(&enc, NON_ALPHANUMERIC).to_string();
-    let url = format!(
-        "{domain}{path_ep}?zpw_ver={API_VERSION}&zpw_type={API_TYPE}&params={enc_q}&type={msg_type_num}"
-    );
-    let mime = mime_for_filename(&filename);
-    let (content_type_hdr, body_bytes) =
-        build_multipart_file_body("fileContent", &filename, mime, &bytes);
-
-    let resp = match deps
-        .http
-        .post(&url)
-        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
-        .header(reqwest::header::CONTENT_TYPE, content_type_hdr)
-        .body(body_bytes)
-        .send()
         .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            deps.emit(AppEvent::SendFailed {
-                conv_id,
-                error: format!("File upload HTTP err: {e}"),
-            });
-            return;
+        {
+            Ok(p) => p,
+            Err(err) => {
+                fail(format!("Chunk {chunk_id}/{total_chunk}: {err}"));
+                return;
+            }
+        };
+
+        if let Some(fid) = parsed.file_id_val {
+            final_file_id_val = Some(fid);
         }
-    };
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body_err = resp.text().await.unwrap_or_default();
-        deps.emit(AppEvent::SendFailed {
-            conv_id,
-            error: format!("File upload HTTP {status}: {body_err}"),
-        });
-        return;
+        if !parsed.file_id_str.is_empty() {
+            final_file_id_str = parsed.file_id_str;
+        }
+        if !parsed.url.is_empty() {
+            final_url = parsed.url;
+        }
+        if parsed.is_duplicate && !final_file_id_str.is_empty() {
+            deps.log(format!(
+                "[FILE] Duplicate shortcut on chunk {chunk_id}/{total_chunk} for fileId={final_file_id_str}"
+            ));
+            break;
+        }
     }
-    let body = resp.text().await.unwrap_or_default();
-    let root: Value = match serde_json::from_str(&body) {
-        Ok(v) => v,
-        Err(e) => {
-            deps.emit(AppEvent::SendFailed {
-                conv_id,
-                error: format!("File resp JSON err ({e}): {body}"),
-            });
-            return;
-        }
+
+    let Some(file_id_val) = final_file_id_val.filter(|_| !final_file_id_str.is_empty()) else {
+        fail("Máy chủ không trả về fileId sau khi tải đủ các phần tệp.".to_string());
+        return;
     };
-    let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
-    if ec != 0 {
-        let em = root.get("error_message").and_then(|v| v.as_str()).unwrap_or("Upload failed");
-        deps.emit(AppEvent::SendFailed {
-            conv_id,
-            error: format!("File upload error_code={ec}: {em}"),
+
+    if final_url.is_empty() {
+        deps.emit(AppEvent::UploadStatus {
+            conv_id: conv_id.clone(),
+            message: Some("Đang chờ máy chủ hoàn tất xử lý tệp...".to_string()),
         });
+        match deps.async_files.subscribe(&final_file_id_str) {
+            Ok(url) => {
+                final_url = url;
+            }
+            Err(mut rx) => {
+                let schedule = [8u64, 12, 15, 10];
+                for (attempt_idx, wait_secs) in schedule.iter().enumerate() {
+                    let received_url = tokio::select! {
+                        res = &mut rx => res.ok(),
+                        _ = tokio::time::sleep(Duration::from_secs(*wait_secs)) => None,
+                    };
+                    if let Some(url) = received_url.filter(|s| !s.is_empty()) {
+                        final_url = url;
+                        break;
+                    }
+                    if attempt_idx + 1 < schedule.len() && !last_chunk_url.is_empty() {
+                        deps.log(format!(
+                            "[FILE] Replaying final chunk for fileId={final_file_id_str} (attempt {}/3)",
+                            attempt_idx + 1
+                        ));
+                        if let Ok(replayed) = post_asyncfile_chunk(
+                            &deps.http,
+                            &session,
+                            &last_chunk_url,
+                            &filename,
+                            &bytes[last_chunk_range.0..last_chunk_range.1],
+                        )
+                        .await
+                        {
+                            if !replayed.url.is_empty() {
+                                final_url = replayed.url;
+                                break;
+                            }
+                        }
+                    }
+                }
+                deps.async_files.cleanup_closed_waiters(&final_file_id_str);
+            }
+        }
+    }
+
+    if final_url.is_empty() {
+        fail("Hết thời gian chờ máy chủ hoàn tất tệp (file_done timeout). Vui lòng thử gửi lại.".to_string());
         return;
     }
 
-    let dec = decode_inner_envelope(&session, &root);
-    let d = dec.get("data").unwrap_or(&dec);
+    let msg_url = format!("{domain}{msg_ep}?zpw_ver={API_VERSION}&zpw_type={API_TYPE}");
+    let msg_payload = build_asyncfile_msg_params(
+        &peer_id,
+        is_group,
+        &file_id_val,
+        &final_url,
+        &checksum,
+        &filename,
+        total_size,
+        client_id,
+        &session.imei,
+    );
+
+    let dec = match post_form_encrypted(&deps.http, &session, &msg_url, &msg_payload).await {
+        Ok(v) => v,
+        Err(err) => {
+            fail(format!("Gửi tệp thất bại ({msg_ep}): {err}"));
+            return;
+        }
+    };
+    if let Some(ec) = dec.get("error_code").and_then(val_to_i64) {
+        if ec != 0 {
+            let em = dec
+                .get("error_message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Send failed");
+            fail(format!("Gửi tệp thất bại (error_code={ec}: {em})"));
+            return;
+        }
+    }
+
+    let d = dec.get("data").filter(|v| v.is_object()).unwrap_or(&dec);
     let msg_id = d
         .get("msgId")
-        .or_else(|| d.get("fileId"))
+        .or_else(|| d.get("globalMsgId"))
         .map(val_to_str)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("local-file-{client_id}"));
-    let file_url = first_valid_url(d, &["url", "href"]);
 
-    let size_kb = (bytes.len() as f64) / 1024.0;
-    let content = if size_kb >= 1024.0 {
-        format!("[File] {filename} ({:.1} MB)", size_kb / 1024.0)
+    let size_label = format_file_size(total_size);
+    let content = if size_label.is_empty() {
+        format!("[File] {filename}")
     } else {
-        format!("[File] {filename} ({:.0} KB)", size_kb.max(1.0))
+        format!("[File] {filename} ({size_label})")
     };
 
     let msg = ChatMessage {
@@ -4942,7 +5364,7 @@ async fn handle_send_file(
         sender_name: session.display_name.clone(),
         content: content.clone(),
         thumb_url: String::new(),
-        file_url,
+        file_url: final_url,
         quote_preview: String::new(),
         reactions: String::new(),
         timestamp_ms: client_id,
@@ -4961,7 +5383,14 @@ async fn handle_send_file(
             0,
         );
     }
-    deps.log(format!("[MEDIA] File '{filename}' sent to {conv_id} (msg_id={})", msg.msg_id));
+    deps.log(format!(
+        "[MEDIA] File '{filename}' sent via asyncfile to {conv_id} (msg_id={}, chunks={total_chunk})",
+        msg.msg_id
+    ));
+    deps.emit(AppEvent::UploadStatus {
+        conv_id,
+        message: None,
+    });
     deps.emit(AppEvent::MessageSent(msg));
 }
 
@@ -5491,6 +5920,7 @@ async fn run_ws_loop(
     event_tx: mpsc::UnboundedSender<AppEvent>,
     repaint: Arc<dyn Fn() + Send + Sync>,
     internal_tx: mpsc::UnboundedSender<InternalMsg>,
+    async_files: Arc<AsyncFileWaiterHub>,
     mut cancel_rx: oneshot::Receiver<()>,
     mut repull_rx: mpsc::UnboundedReceiver<WsControlCmd>,
 ) {
@@ -5816,6 +6246,7 @@ async fn run_ws_loop(
                                             &event_tx,
                                             &repaint,
                                             &internal_tx,
+                                            &async_files,
                                         );
                                         if !NONE_IDS_QUEUES.contains(&cmd) {
                                             if let Some(last_id) = &meta.last_action_id {
@@ -5973,6 +6404,7 @@ fn process_control_frame(
     event_tx: &mpsc::UnboundedSender<AppEvent>,
     repaint: &Arc<dyn Fn() + Send + Sync>,
     internal_tx: &mpsc::UnboundedSender<InternalMsg>,
+    async_files: &Arc<AsyncFileWaiterHub>,
 ) -> PushMeta {
     let inner = decode_inner_envelope(session, outer);
     let root = inner.get("data").unwrap_or(&inner);
@@ -6157,6 +6589,15 @@ fn process_control_frame(
                     status,
                     error_code,
                 });
+                continue;
+            }
+            if let Some((file_id, url)) = extract_file_done_event(c, &content_val, &data_obj) {
+                async_files.complete(&file_id, &url);
+                emit_log(
+                    event_tx,
+                    repaint,
+                    format!("[FILE] WS file_done fileId={file_id} ({})", safe_url_diag_str(&url)),
+                );
                 continue;
             }
             if act == "syncmsg_info" {
@@ -8189,5 +8630,179 @@ mod tests {
         assert_eq!(title, "OpenGraph \"Title\"");
         assert_eq!(desc, "Summary text <beta>");
         assert_eq!(img, "https://example.com/assets/preview.png");
+    }
+
+    #[test]
+    fn asyncfile_upload_and_msg_payloads_match_zalo_26_11_20() {
+        let dm_up = build_asyncfile_upload_params(
+            "1000000000000000002",
+            false,
+            "report.pdf",
+            1_796_637_301_000,
+            512_001,
+            3,
+            2,
+            "test-imei-1",
+        );
+        assert_eq!(dm_up["toid"], "1000000000000000002");
+        assert!(dm_up.get("grid").is_none());
+        assert_eq!(dm_up["clientId"], 1_796_637_301_000i64);
+        assert_eq!(dm_up["totalSize"], 512_001u64);
+        assert_eq!(dm_up["totalChunk"], 3);
+        assert_eq!(dm_up["chunkId"], 2);
+        assert_eq!(dm_up["fileName"], "report.pdf");
+        assert_eq!(dm_up["imei"], "test-imei-1");
+
+        let grp_up = build_asyncfile_upload_params(
+            "g9876543210",
+            true,
+            "archive.tar.gz",
+            1_796_637_302_000,
+            1024,
+            1,
+            1,
+            "test-imei-1",
+        );
+        assert_eq!(grp_up["grid"], "9876543210");
+        assert!(grp_up.get("toid").is_none());
+
+        assert_eq!(zalo_file_extension("report.pdf"), "pdf");
+        assert_eq!(zalo_file_extension("archive.tar.gz"), "gz");
+        assert_eq!(zalo_file_extension("noext"), "");
+        assert_eq!(zalo_file_extension("foo.1234567"), "");
+
+        let file_id_num = json!(44556677i64);
+        let dm_msg = build_asyncfile_msg_params(
+            "1000000000000000002",
+            false,
+            &file_id_num,
+            "https://f21-zpc.zdn.vn/doc/44556677/report.pdf",
+            "0123456789abcdef0123456789abcdef",
+            "report.pdf",
+            512_001,
+            1_796_637_301_000,
+            "test-imei-1",
+        );
+        assert_eq!(dm_msg["fileId"], 44556677i64);
+        assert_eq!(dm_msg["fileUrl"], "https://f21-zpc.zdn.vn/doc/44556677/report.pdf");
+        assert_eq!(dm_msg["checksum"], "0123456789abcdef0123456789abcdef");
+        assert_eq!(dm_msg["checksumSha"], "");
+        assert_eq!(dm_msg["extension"], "pdf");
+        assert_eq!(dm_msg["totalSize"], 512_001u64);
+        assert_eq!(dm_msg["fileName"], "report.pdf");
+        assert_eq!(dm_msg["clientId"], 1_796_637_301_000i64);
+        assert_eq!(dm_msg["fType"], 1);
+        assert_eq!(dm_msg["ttl"], 0);
+        assert_eq!(dm_msg["zsource"], -1);
+        assert_eq!(dm_msg["toid"], "1000000000000000002");
+        assert_eq!(dm_msg["imei"], "test-imei-1");
+        assert!(dm_msg.get("grid").is_none());
+
+        let grp_msg = build_asyncfile_msg_params(
+            "g9876543210",
+            true,
+            &file_id_num,
+            "https://f21-zpc.zdn.vn/doc/44556677/report.pdf",
+            "0123456789abcdef0123456789abcdef",
+            "report.pdf",
+            512_001,
+            1_796_637_301_000,
+            "test-imei-1",
+        );
+        assert_eq!(grp_msg["grid"], "9876543210");
+        assert!(grp_msg.get("toid").is_none());
+        assert!(grp_msg.get("imei").is_none());
+        assert!(grp_msg.get("visibility").is_none());
+    }
+
+    #[test]
+    fn parse_asyncfile_chunk_response_handles_ok_finished_duplicate_and_errors() {
+        let enk = B64.encode([7u8; 32]);
+        let session = SessionInfo {
+            uid: "1".to_string(),
+            dkey: String::new(),
+            display_name: "U".to_string(),
+            phone_number: String::new(),
+            self_avatar_url: String::new(),
+            send2me_id: String::new(),
+            imei: "imei-x".to_string(),
+            zpw_sek: "sek".to_string(),
+            zpw_enk: enk.clone(),
+            zpw_ws: Vec::new(),
+            service_map: HashMap::new(),
+        };
+
+        let ok_inner = json!({
+            "error_code": 0,
+            "error_message": "Successful.",
+            "data": {"fileId": 99887766i64, "finished": 1}
+        });
+        let ok_outer = json!({
+            "error_code": 0,
+            "data": session_encode_aes(&enk, &ok_inner.to_string()).unwrap()
+        });
+        let parsed_ok = parse_asyncfile_chunk_response(&session, &ok_outer.to_string()).unwrap();
+        assert!(!parsed_ok.is_duplicate);
+        assert!(parsed_ok.finished);
+        assert_eq!(parsed_ok.file_id_str, "99887766");
+        assert_eq!(parsed_ok.url, "");
+
+        let dup_inner = json!({
+            "error_code": 1,
+            "error_message": "Duplicate",
+            "data": {"fileId": "99887766", "url": "https://f21-zpc.zdn.vn/doc/a/report.pdf"}
+        });
+        let dup_outer = json!({
+            "error_code": 0,
+            "data": session_encode_aes(&enk, &dup_inner.to_string()).unwrap()
+        });
+        let parsed_dup = parse_asyncfile_chunk_response(&session, &dup_outer.to_string()).unwrap();
+        assert!(parsed_dup.is_duplicate);
+        assert_eq!(parsed_dup.file_id_str, "99887766");
+        assert_eq!(parsed_dup.url, "https://f21-zpc.zdn.vn/doc/a/report.pdf");
+
+        let bad_inner = json!({
+            "error_code": 212,
+            "error_message": "File size exceed"
+        });
+        let bad_outer = json!({
+            "error_code": 0,
+            "data": session_encode_aes(&enk, &bad_inner.to_string()).unwrap()
+        });
+        let err = parse_asyncfile_chunk_response(&session, &bad_outer.to_string())
+            .err()
+            .expect("must reject non-0/1 inner error_code");
+        assert!(err.contains("212"));
+    }
+
+    #[test]
+    fn extract_file_done_event_and_waiter_hub_work_in_both_orders() {
+        let ctrl_item = json!({"controlId": "1"});
+        let content_val = json!({
+            "act_type": "file_done",
+            "fileId": 55443322i64,
+            "data": r#"{"url":"https://f22-zpc.zdn.vn/gr/55443322/note.txt"}"#
+        });
+        let data_obj = json!({"url": "https://f22-zpc.zdn.vn/gr/55443322/note.txt"});
+        let (fid, url) = extract_file_done_event(&ctrl_item, &content_val, &data_obj)
+            .expect("file_done must extract fileId and url");
+        assert_eq!(fid, "55443322");
+        assert_eq!(url, "https://f22-zpc.zdn.vn/gr/55443322/note.txt");
+
+        let hub = AsyncFileWaiterHub::default();
+        // Order 1: complete arrives BEFORE subscribe
+        hub.complete("early-id", "https://cdn.example/early.bin");
+        assert_eq!(
+            hub.subscribe("early-id").expect("already completed"),
+            "https://cdn.example/early.bin"
+        );
+
+        // Order 2: subscribe registers BEFORE complete arrives
+        let mut rx = hub.subscribe("late-id").expect_err("must wait for completion");
+        hub.complete("late-id", "https://cdn.example/late.bin");
+        assert_eq!(
+            rx.try_recv().expect("oneshot woke immediately"),
+            "https://cdn.example/late.bin"
+        );
     }
 }

@@ -251,6 +251,11 @@ pub enum AppEvent {
         conv_id: String,
         error: String,
     },
+    UploadStatus {
+        #[allow(dead_code)]
+        conv_id: String,
+        message: Option<String>,
+    },
     ImageReady {
         url: String,
         width: usize,

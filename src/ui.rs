@@ -390,6 +390,7 @@ pub struct ZaloNativeApp {
     reply_target: Option<ChatMessage>,
     staged_photo: Option<StagedPhoto>,
     send_error: Option<String>,
+    upload_status: Option<(String, String)>,
     last_typing_sent: Instant,
     seen_sent: HashSet<String>,
 
@@ -478,6 +479,7 @@ impl ZaloNativeApp {
             reply_target: None,
             staged_photo: None,
             send_error: None,
+            upload_status: None,
             last_typing_sent: Instant::now() - std::time::Duration::from_secs(10),
             seen_sent: HashSet::new(),
             theme: ThemePreset::load_saved(),
@@ -760,6 +762,9 @@ impl ZaloNativeApp {
                 }
                 AppEvent::MessageSent(msg) => {
                     self.send_error = None;
+                    if self.upload_status.as_ref().is_some_and(|(cid, _)| cid == &msg.conv_id) {
+                        self.upload_status = None;
+                    }
                     self.bump_conversation_with_msg(&msg, false);
                     self.upsert_conv_message(msg);
                 }
@@ -778,8 +783,14 @@ impl ZaloNativeApp {
                         self.notifier.notify(&title, &body, true);
                     }
                 }
-                AppEvent::SendFailed { error, .. } => {
+                AppEvent::SendFailed { conv_id, error } => {
+                    if self.upload_status.as_ref().is_some_and(|(cid, _)| cid == &conv_id) {
+                        self.upload_status = None;
+                    }
                     self.send_error = Some(error);
+                }
+                AppEvent::UploadStatus { conv_id, message } => {
+                    self.upload_status = message.map(|m| (conv_id, m));
                 }
                 AppEvent::ImageReady {
                     url,
@@ -1057,8 +1068,9 @@ impl ZaloNativeApp {
         false
     }
 
-    fn trigger_photo_picker(&self, conv: &Conversation) {
+    fn trigger_photo_picker(&self, ctx: &egui::Context, conv: &Conversation) {
         let tx = self.picker_tx.clone();
+        let ctx_clone = ctx.clone();
         let cid = conv.id.clone();
         let pid = conv.peer_id.clone();
         let is_group = conv.is_group;
@@ -1069,12 +1081,14 @@ impl ZaloNativeApp {
                         let _ = tx.send(PickerResult::Error(
                             "Ảnh vượt giới hạn 25 MB.".to_string(),
                         ));
+                        ctx_clone.request_repaint();
                         return;
                     }
                     Err(e) => {
                         let _ = tx.send(PickerResult::Error(format!(
                             "Không đọc được thông tin ảnh: {e}"
                         )));
+                        ctx_clone.request_repaint();
                         return;
                     }
                     Ok(_) => {}
@@ -1104,12 +1118,14 @@ impl ZaloNativeApp {
                         )));
                     }
                 }
+                ctx_clone.request_repaint();
             }
         });
     }
 
-    fn trigger_file_picker(&self, conv: &Conversation) {
+    fn trigger_file_picker(&self, ctx: &egui::Context, conv: &Conversation) {
         let tx = self.picker_tx.clone();
+        let ctx_clone = ctx.clone();
         let cid = conv.id.clone();
         let pid = conv.peer_id.clone();
         let is_group = conv.is_group;
@@ -1121,6 +1137,7 @@ impl ZaloNativeApp {
                     is_group,
                     path,
                 });
+                ctx_clone.request_repaint();
             }
         });
     }
@@ -1635,6 +1652,26 @@ impl ZaloNativeApp {
                     return;
                 };
 
+                let dropped_paths: Vec<std::path::PathBuf> = ctx.input(|i| {
+                    i.raw
+                        .dropped_files
+                        .iter()
+                        .filter_map(|df| df.path.clone())
+                        .filter(|p| p.is_file())
+                        .collect()
+                });
+                if !dropped_paths.is_empty() {
+                    self.send_error = None;
+                    for path in dropped_paths {
+                        let _ = self.worker.tx.send(UiCommand::SendFilePath {
+                            conv_id: conv.id.clone(),
+                            peer_id: conv.peer_id.clone(),
+                            is_group: conv.is_group,
+                            path,
+                        });
+                    }
+                }
+
                 let extra_draft_lines =
                     self.draft_text.lines().count().saturating_sub(2).min(4) as f32;
                 let extra_composer_h = if self.reply_target.is_some() { 36.0 } else { 0.0 }
@@ -1642,6 +1679,7 @@ impl ZaloNativeApp {
                     + if self.show_sticker_picker { 215.0 } else { 0.0 }
                     + if self.show_emoji_picker { 215.0 } else { 0.0 }
                     + if self.send_error.is_some() { 20.0 } else { 0.0 }
+                    + if self.upload_status.as_ref().is_some_and(|(cid, _)| cid == &conv.id) { 20.0 } else { 0.0 }
                     + extra_draft_lines * 16.0;
                 let search_bar_h = if self.show_chat_search { 38.0 } else { 0.0 };
                 let composer_height = 104.0 + extra_composer_h;
@@ -1840,6 +1878,20 @@ impl ZaloNativeApp {
                                     .color(t.error_fg),
                             );
                         }
+                        if let Some((_, status_msg)) = self
+                            .upload_status
+                            .as_ref()
+                            .filter(|(cid, _)| cid == &conv.id)
+                        {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(status_msg)
+                                        .size(11.5)
+                                        .color(t.accent),
+                                );
+                            });
+                        }
 
                         // Toolbar strip: Ảnh, File, Dán ảnh clipboard
                         ui.horizontal(|ui| {
@@ -1848,14 +1900,14 @@ impl ZaloNativeApp {
                                 .on_hover_text("Chọn hình ảnh từ máy tính để gửi")
                                 .clicked()
                             {
-                                self.trigger_photo_picker(&conv);
+                                self.trigger_photo_picker(ctx, &conv);
                             }
                             if ui
                                 .button("Gửi file")
                                 .on_hover_text("Chọn tệp đính kèm từ máy tính để gửi")
                                 .clicked()
                             {
-                                self.trigger_file_picker(&conv);
+                                self.trigger_file_picker(ctx, &conv);
                             }
                             if ui
                                 .button("Dán ảnh (Ctrl+V)")

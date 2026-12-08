@@ -12,8 +12,8 @@ use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
-    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -250,7 +250,7 @@ pub fn pick_file_dialog(title: &str, filter_pairs: &[(&str, &str)]) -> Option<Pa
     filter_utf16.push(0);
 
     let title_w = to_wide_null(title);
-    let mut file_buf = vec![0u16; 2048];
+    let mut file_buf = vec![0u16; 4096];
 
     unsafe {
         let mut ofn: OPENFILENAMEW = std::mem::zeroed();
@@ -261,7 +261,7 @@ pub fn pick_file_dialog(title: &str, filter_pairs: &[(&str, &str)]) -> Option<Pa
         ofn.lpstrFile = file_buf.as_mut_ptr();
         ofn.nMaxFile = file_buf.len() as u32;
         ofn.lpstrTitle = title_w.as_ptr();
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
         if GetOpenFileNameW(&mut ofn) != 0 {
             let end = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
