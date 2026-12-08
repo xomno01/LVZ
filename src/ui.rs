@@ -1,8 +1,13 @@
 //! Native GPU-accelerated 3-pane Zalo PC UI (`eframe` / `egui`).
 
 use crate::config::ZALO_BUILD_PROVENANCE;
+use crate::map_view::{
+    extract_map_coords, google_maps_url, lat_lon_to_tile_xy, osm_tile_url, osm_web_url,
+    parse_lat_lon_pair, tile_xy_to_lat_lon, MapCoords,
+};
 use crate::models::{
-    AppEvent, AuthPhase, ChatMessage, Conversation, StickerItem, UiCommand, WsStatus,
+    AppEvent, AuthPhase, ChatMessage, ConvMediaKind, Conversation, GlobalSearchScope,
+    GroupMemberItem, PhoneLookupUser, PlaceHit, SearchHit, StickerItem, UiCommand, WsStatus,
 };
 use crate::protocol::{
     format_link_sidebar_preview, parse_sprite_meta, resize_media_rgba, spawn_worker, WorkerHandle,
@@ -48,6 +53,40 @@ enum ConvFilter {
     All,
     Friends,
     Groups,
+    Unread,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConvInfoTab {
+    PhotoVideo,
+    File,
+    Link,
+    Location,
+    Members,
+}
+
+struct MapModalState {
+    center_lat: f64,
+    center_lon: f64,
+    zoom: u8,
+    marker_lat: f64,
+    marker_lon: f64,
+    label: String,
+    pick_mode: bool,
+    target_conv_id: Option<String>,
+    target_peer_id: Option<String>,
+    target_is_group: bool,
+    search_query: String,
+    coord_input: String,
+    place_results: Vec<PlaceHit>,
+    searching: bool,
+    error: Option<String>,
+}
+
+struct ForwardModalState {
+    msg: ChatMessage,
+    filter: String,
+    selected_conv_ids: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +124,7 @@ fn classify_mobile_sync_banner(active: bool, message: &str) -> MobileSyncBannerK
 
 #[derive(Debug, Clone, Copy)]
 enum RailIcon {
+    Search,
     Chat,
     Friends,
     Groups,
@@ -376,6 +416,41 @@ pub struct ZaloNativeApp {
     expanded_links: HashSet<String>,
     show_chat_search: bool,
     chat_search_query: String,
+    chat_search_kind: Option<ConvMediaKind>,
+    chat_search_hits: Vec<ChatMessage>,
+    chat_search_index: usize,
+    chat_search_loading: bool,
+    chat_search_req_id: u64,
+    viewing_history_window_conv: Option<String>,
+    jump_target_msg_id: Option<String>,
+    highlighted_msg: Option<(String, Instant)>,
+
+    show_global_search: bool,
+    global_search_query: String,
+    global_search_scope: GlobalSearchScope,
+    global_search_convs: Vec<Conversation>,
+    global_search_hits: Vec<SearchHit>,
+    global_search_loading: bool,
+    global_search_req_id: u64,
+    phone_lookup_input: String,
+    phone_lookup_loading: bool,
+    phone_lookup_result: Option<PhoneLookupUser>,
+    phone_lookup_error: Option<String>,
+
+    show_info_panel: bool,
+    info_tab: ConvInfoTab,
+    conv_media_cache: HashMap<(String, ConvMediaKind), Vec<ChatMessage>>,
+    conv_media_loading: HashSet<(String, ConvMediaKind)>,
+    conv_media_notes: HashMap<(String, ConvMediaKind), String>,
+    group_members_cache: HashMap<String, (usize, Vec<GroupMemberItem>)>,
+    group_members_loading: HashSet<String>,
+    group_members_error: HashMap<String, String>,
+    group_member_filter: String,
+
+    map_modal: Option<MapModalState>,
+    forward_modal: Option<ForwardModalState>,
+    toast: Option<(String, bool, Instant)>,
+
     lightbox: Option<ImageLightboxState>,
     scroll_to_bottom_once: bool,
 
@@ -467,6 +542,37 @@ impl ZaloNativeApp {
             expanded_links: HashSet::new(),
             show_chat_search: false,
             chat_search_query: String::new(),
+            chat_search_kind: None,
+            chat_search_hits: Vec::new(),
+            chat_search_index: 0,
+            chat_search_loading: false,
+            chat_search_req_id: 0,
+            viewing_history_window_conv: None,
+            jump_target_msg_id: None,
+            highlighted_msg: None,
+            show_global_search: false,
+            global_search_query: String::new(),
+            global_search_scope: GlobalSearchScope::All,
+            global_search_convs: Vec::new(),
+            global_search_hits: Vec::new(),
+            global_search_loading: false,
+            global_search_req_id: 0,
+            phone_lookup_input: String::new(),
+            phone_lookup_loading: false,
+            phone_lookup_result: None,
+            phone_lookup_error: None,
+            show_info_panel: false,
+            info_tab: ConvInfoTab::PhotoVideo,
+            conv_media_cache: HashMap::new(),
+            conv_media_loading: HashSet::new(),
+            conv_media_notes: HashMap::new(),
+            group_members_cache: HashMap::new(),
+            group_members_loading: HashSet::new(),
+            group_members_error: HashMap::new(),
+            group_member_filter: String::new(),
+            map_modal: None,
+            forward_modal: None,
+            toast: None,
             lightbox: None,
             scroll_to_bottom_once: false,
             show_sticker_picker: false,
@@ -721,7 +827,9 @@ impl ZaloNativeApp {
                     }
                 }
                 AppEvent::MessagesLoaded { conv_id, messages } => {
-                    self.messages_by_conv.insert(conv_id, messages);
+                    if self.viewing_history_window_conv.as_deref() != Some(conv_id.as_str()) {
+                        self.messages_by_conv.insert(conv_id, messages);
+                    }
                 }
                 AppEvent::HistoryLoadDone { conv_id, added: _, note } => {
                     if self.history_loading_conv.as_deref() == Some(conv_id.as_str()) {
@@ -882,6 +990,130 @@ impl ZaloNativeApp {
                     }
                     self.sticker_packs.insert(cate_id, items);
                 }
+                AppEvent::InChatSearchResults {
+                    conv_id,
+                    query,
+                    hits,
+                } => {
+                    if self.selected_conv_id.as_deref() == Some(conv_id.as_str())
+                        && query == self.chat_search_query.trim()
+                    {
+                        self.chat_search_loading = false;
+                        self.chat_search_hits = hits;
+                        self.chat_search_index = 0;
+                    }
+                }
+                AppEvent::GlobalSearchResults { query, convs, hits } => {
+                    if query == self.global_search_query.trim() {
+                        self.global_search_loading = false;
+                        self.global_search_convs = convs;
+                        self.global_search_hits = hits;
+                    }
+                }
+                AppEvent::MessagesLoadedAround {
+                    conv_id,
+                    messages,
+                    target_msg_id,
+                } => {
+                    self.messages_by_conv.insert(conv_id.clone(), messages);
+                    self.jump_target_msg_id = Some(target_msg_id.clone());
+                    self.highlighted_msg = Some((target_msg_id, Instant::now()));
+                    self.scroll_to_bottom_once = false;
+                    self.viewing_history_window_conv = Some(conv_id);
+                }
+                AppEvent::ConversationMediaLoaded {
+                    conv_id,
+                    kind,
+                    items,
+                    total_in_conv,
+                } => {
+                    self.conv_media_loading.remove(&(conv_id.clone(), kind));
+                    if kind == ConvMediaKind::PhotoVideo {
+                        for it in items.iter().take(36) {
+                            let thumb = if !it.thumb_url.is_empty() {
+                                &it.thumb_url
+                            } else {
+                                &it.file_url
+                            };
+                            if !thumb.is_empty() {
+                                self.request_image_once(thumb, false);
+                            }
+                        }
+                    }
+                    let shown = items.len();
+                    self.conv_media_cache.insert((conv_id.clone(), kind), items);
+                    if total_in_conv > shown {
+                        self.conv_media_notes.insert(
+                            (conv_id, kind),
+                            format!("Hiển thị {shown}/{total_in_conv} mục cục bộ"),
+                        );
+                    } else {
+                        self.conv_media_notes.remove(&(conv_id, kind));
+                    }
+                }
+                AppEvent::GroupMembersLoaded {
+                    conv_id,
+                    total_members,
+                    members,
+                } => {
+                    self.group_members_loading.remove(&conv_id);
+                    for m in members.iter().take(40) {
+                        if !m.avatar_url.is_empty() {
+                            self.request_image_once(&m.avatar_url, true);
+                        }
+                    }
+                    self.group_members_error.remove(&conv_id);
+                    if !members.is_empty() || !self.group_members_cache.contains_key(&conv_id) {
+                        self.group_members_cache
+                            .insert(conv_id, (total_members, members));
+                    }
+                }
+                AppEvent::PhoneLookupResult { phone: _, result } => {
+                    self.phone_lookup_loading = false;
+                    match result {
+                        Ok(u) => {
+                            if !u.avatar_url.is_empty() {
+                                self.request_image_once(&u.avatar_url, true);
+                            }
+                            self.phone_lookup_result = Some(u);
+                            self.phone_lookup_error = None;
+                        }
+                        Err(err) => {
+                            self.phone_lookup_result = None;
+                            self.phone_lookup_error = Some(err);
+                        }
+                    }
+                }
+                AppEvent::MapPlacesLoaded { query: _, places } => {
+                    if let Some(mm) = &mut self.map_modal {
+                        mm.searching = false;
+                        match places {
+                            Ok(hits) => {
+                                mm.place_results = hits;
+                                mm.error = None;
+                            }
+                            Err(err) => {
+                                mm.place_results.clear();
+                                mm.error = Some(err);
+                            }
+                        }
+                    }
+                }
+                AppEvent::MessageRemoved { conv_id, msg_id } => {
+                    let matches_id = |m: &ChatMessage| !msg_id.is_empty() && m.msg_id == msg_id;
+                    if let Some(list) = self.messages_by_conv.get_mut(&conv_id) {
+                        list.retain(|m| !matches_id(m));
+                    }
+                    self.chat_search_hits.retain(|m| !matches_id(m));
+                    for ((cid, _), items) in &mut self.conv_media_cache {
+                        if cid == &conv_id {
+                            items.retain(|m| !matches_id(m));
+                        }
+                    }
+                }
+                AppEvent::ToastNotice { message, is_error } => {
+                    self.toast = Some((message, is_error, Instant::now()));
+                }
                 AppEvent::WsStatusChanged(st) => {
                     self.ws_status = st;
                 }
@@ -908,6 +1140,33 @@ impl ZaloNativeApp {
                     self.show_emoji_picker = false;
                     self.show_chat_search = false;
                     self.chat_search_query.clear();
+                    self.chat_search_kind = None;
+                    self.chat_search_hits.clear();
+                    self.chat_search_index = 0;
+                    self.chat_search_loading = false;
+                    self.viewing_history_window_conv = None;
+                    self.jump_target_msg_id = None;
+                    self.highlighted_msg = None;
+                    self.show_global_search = false;
+                    self.global_search_query.clear();
+                    self.global_search_convs.clear();
+                    self.global_search_hits.clear();
+                    self.global_search_loading = false;
+                    self.phone_lookup_input.clear();
+                    self.phone_lookup_loading = false;
+                    self.phone_lookup_result = None;
+                    self.phone_lookup_error = None;
+                    self.show_info_panel = false;
+                    self.conv_media_cache.clear();
+                    self.conv_media_loading.clear();
+                    self.conv_media_notes.clear();
+                    self.group_members_cache.clear();
+                    self.group_members_loading.clear();
+                    self.group_members_error.clear();
+                    self.group_member_filter.clear();
+                    self.map_modal = None;
+                    self.forward_modal = None;
+                    self.toast = None;
                     self.expanded_links.clear();
                 }
             }
@@ -985,20 +1244,185 @@ impl ZaloNativeApp {
         self.open_reaction_menu_id = None;
         self.show_chat_search = false;
         self.chat_search_query.clear();
+        self.chat_search_kind = None;
+        self.chat_search_hits.clear();
+        self.chat_search_index = 0;
+        self.chat_search_loading = false;
+        self.viewing_history_window_conv = None;
+        self.jump_target_msg_id = None;
+        self.highlighted_msg = None;
         self.lightbox = None;
         self.scroll_to_bottom_once = true;
-        let mut peer_info = None;
+        let mut selected_conv = None;
         if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
             c.unread_count = 0;
-            peer_info = Some((c.peer_id.clone(), c.is_group));
+            selected_conv = Some(c.clone());
         }
-        if let Some((peer_id, is_group)) = peer_info {
+        if let Some(conv) = selected_conv {
             let _ = self.worker.tx.send(UiCommand::LoadConversationHistory {
-                conv_id,
-                peer_id,
-                is_group,
+                conv_id: conv_id.clone(),
+                peer_id: conv.peer_id.clone(),
+                is_group: conv.is_group,
             });
+            if self.show_info_panel {
+                self.load_active_info_tab(&conv, false);
+            }
         }
+    }
+
+    fn trigger_in_chat_search(&mut self) {
+        let Some(conv_id) = self.selected_conv_id.clone() else {
+            return;
+        };
+        let q = self.chat_search_query.trim().to_string();
+        if q.is_empty() && self.chat_search_kind.is_none() {
+            self.chat_search_hits.clear();
+            self.chat_search_index = 0;
+            self.chat_search_loading = false;
+            return;
+        }
+        self.chat_search_req_id = self.chat_search_req_id.wrapping_add(1);
+        self.chat_search_loading = true;
+        let _ = self.worker.tx.send(UiCommand::SearchInConversation {
+            conv_id,
+            query: q,
+            media_filter: self.chat_search_kind,
+        });
+    }
+
+    fn trigger_global_search(&mut self) {
+        let q = self.global_search_query.trim().to_string();
+        if q.is_empty() {
+            self.global_search_convs.clear();
+            self.global_search_hits.clear();
+            self.global_search_loading = false;
+            return;
+        }
+        self.global_search_req_id = self.global_search_req_id.wrapping_add(1);
+        self.global_search_loading = true;
+        let _ = self.worker.tx.send(UiCommand::SearchGlobal {
+            query: q,
+            scope: self.global_search_scope,
+        });
+    }
+
+    fn request_conv_media(&mut self, conv: &Conversation, kind: ConvMediaKind, sync_server: bool) {
+        let key = (conv.id.clone(), kind);
+        if self.conv_media_loading.contains(&key) {
+            return;
+        }
+        if !sync_server && self.conv_media_cache.contains_key(&key) {
+            return;
+        }
+        self.conv_media_loading.insert(key);
+        let _ = self.worker.tx.send(UiCommand::LoadConversationMedia {
+            conv_id: conv.id.clone(),
+            peer_id: conv.peer_id.clone(),
+            is_group: conv.is_group,
+            kind,
+            fetch_remote: sync_server,
+        });
+    }
+
+    fn request_group_members(&mut self, conv: &Conversation, force: bool) {
+        if !conv.is_group || self.group_members_loading.contains(&conv.id) {
+            return;
+        }
+        if !force && self.group_members_cache.contains_key(&conv.id) {
+            return;
+        }
+        self.group_members_loading.insert(conv.id.clone());
+        let _ = self.worker.tx.send(UiCommand::LoadGroupMembers {
+            conv_id: conv.id.clone(),
+            peer_id: conv.peer_id.clone(),
+        });
+    }
+
+    fn load_active_info_tab(&mut self, conv: &Conversation, sync_server: bool) {
+        if !conv.is_group && self.info_tab == ConvInfoTab::Members {
+            self.info_tab = ConvInfoTab::PhotoVideo;
+        }
+        match self.info_tab {
+            ConvInfoTab::PhotoVideo => {
+                self.request_conv_media(conv, ConvMediaKind::PhotoVideo, sync_server);
+            }
+            ConvInfoTab::File => {
+                self.request_conv_media(conv, ConvMediaKind::File, sync_server);
+            }
+            ConvInfoTab::Link => {
+                self.request_conv_media(conv, ConvMediaKind::Link, sync_server);
+            }
+            ConvInfoTab::Location => {
+                self.request_conv_media(conv, ConvMediaKind::Location, sync_server);
+            }
+            ConvInfoTab::Members => {
+                self.request_group_members(conv, sync_server);
+            }
+        }
+    }
+
+    fn jump_to_message(&mut self, conv_id: String, msg_id: String, timestamp_ms: i64) {
+        if self.selected_conv_id.as_deref() != Some(conv_id.as_str()) {
+            self.selected_conv_id = Some(conv_id.clone());
+            self.send_error = None;
+            self.reply_target = None;
+            self.open_reaction_menu_id = None;
+            self.lightbox = None;
+            if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
+                c.unread_count = 0;
+            }
+        }
+        self.jump_target_msg_id = Some(msg_id.clone());
+        self.highlighted_msg = Some((msg_id.clone(), Instant::now()));
+        self.viewing_history_window_conv = Some(conv_id.clone());
+        self.scroll_to_bottom_once = false;
+        let _ = self.worker.tx.send(UiCommand::LoadMessagesAround {
+            conv_id,
+            target_msg_id: msg_id,
+            target_ts: timestamp_ms,
+        });
+    }
+
+    fn open_map_viewer(&mut self, coords: MapCoords) {
+        self.map_modal = Some(MapModalState {
+            center_lat: coords.lat,
+            center_lon: coords.lon,
+            zoom: 15,
+            marker_lat: coords.lat,
+            marker_lon: coords.lon,
+            label: coords.label,
+            pick_mode: false,
+            target_conv_id: None,
+            target_peer_id: None,
+            target_is_group: false,
+            search_query: String::new(),
+            coord_input: format!("{:.6}, {:.6}", coords.lat, coords.lon),
+            place_results: Vec::new(),
+            searching: false,
+            error: None,
+        });
+    }
+
+    fn open_map_picker(&mut self, conv: &Conversation) {
+        let default_lat = 10.7769_f64;
+        let default_lon = 106.7009_f64;
+        self.map_modal = Some(MapModalState {
+            center_lat: default_lat,
+            center_lon: default_lon,
+            zoom: 14,
+            marker_lat: default_lat,
+            marker_lon: default_lon,
+            label: "TP. Hồ Chí Minh".to_string(),
+            pick_mode: true,
+            target_conv_id: Some(conv.id.clone()),
+            target_peer_id: Some(conv.peer_id.clone()),
+            target_is_group: conv.is_group,
+            search_query: String::new(),
+            coord_input: format!("{default_lat:.6}, {default_lon:.6}"),
+            place_results: Vec::new(),
+            searching: false,
+            error: None,
+        });
     }
 
     fn submit_draft(&mut self) {
@@ -1402,6 +1826,16 @@ impl ZaloNativeApp {
 
                     if paint_rail_icon_btn(
                         ui,
+                        RailIcon::Search,
+                        "Tìm kiếm toàn bộ & tra SĐT (Ctrl+K)",
+                        self.show_global_search,
+                        &t,
+                    ) {
+                        self.show_global_search = !self.show_global_search;
+                    }
+                    ui.add_space(8.0);
+                    if paint_rail_icon_btn(
+                        ui,
                         RailIcon::Chat,
                         "Tất cả tin nhắn",
                         self.conv_filter == ConvFilter::All,
@@ -1502,6 +1936,10 @@ impl ZaloNativeApp {
             panel_rect: _,
             to_fetch_avatars,
             clicked_conv,
+            open_global_search,
+            toggle_pin,
+            toggle_unread,
+            open_info,
         } = render_conv_list_side_panel(
             ctx,
             &mut self.search_query,
@@ -1516,6 +1954,38 @@ impl ZaloNativeApp {
         for u in to_fetch_avatars {
             self.request_image_once(&u, true);
         }
+        if open_global_search {
+            self.show_global_search = true;
+        }
+        if let Some((cid, pinned)) = toggle_pin {
+            if let Some(conv) = self.conversations.iter().find(|c| c.id == cid).cloned() {
+                let _ = self.worker.tx.send(UiCommand::TogglePinConversation {
+                    conv_id: conv.id,
+                    peer_id: conv.peer_id,
+                    is_group: conv.is_group,
+                    pin: pinned,
+                });
+            }
+        }
+        if let Some((cid, unread)) = toggle_unread {
+            if let Some(conv) = self.conversations.iter().find(|c| c.id == cid).cloned() {
+                let _ = self.worker.tx.send(UiCommand::ToggleMarkUnread {
+                    conv_id: conv.id,
+                    peer_id: conv.peer_id,
+                    is_group: conv.is_group,
+                    mark_unread: unread,
+                });
+            }
+        }
+        if let Some(cid) = open_info {
+            if self.selected_conv_id.as_deref() != Some(cid.as_str()) {
+                self.select_conversation(cid.clone());
+            }
+            self.show_info_panel = true;
+            if let Some(conv) = self.conversations.iter().find(|c| c.id == cid).cloned() {
+                self.load_active_info_tab(&conv, false);
+            }
+        }
         if let Some(cid) = clicked_conv {
             self.select_conversation(cid);
         }
@@ -1525,11 +1995,19 @@ impl ZaloNativeApp {
             self.render_log_drawer(ctx);
         }
 
+        // 3.5 Right Conversation Info / Media Drawer (must precede CentralPanel)
+        if self.show_info_panel {
+            self.render_conv_info_panel(ctx, t);
+        }
+
         // 4. Right Active Chat Pane
         let mut to_fetch_media: Vec<String> = Vec::new();
         let mut pending_reply: Option<ChatMessage> = None;
         let mut pending_reaction: Option<(ChatMessage, &'static str, i32)> = None;
         let mut pending_undo: Option<ChatMessage> = None;
+        let mut pending_forward: Option<ChatMessage> = None;
+        let mut pending_delete: Option<ChatMessage> = None;
+        let mut open_map_target: Option<MapCoords> = None;
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(t.chat_bg))
@@ -1549,6 +2027,7 @@ impl ZaloNativeApp {
                     &self.ws_status,
                     &self.sync_status,
                     self.show_chat_search,
+                    self.show_info_panel,
                     t,
                 );
                 if header_actions.mobile_sync {
@@ -1568,6 +2047,18 @@ impl ZaloNativeApp {
                     self.show_chat_search = !self.show_chat_search;
                     if !self.show_chat_search {
                         self.chat_search_query.clear();
+                        self.chat_search_kind = None;
+                        self.chat_search_hits.clear();
+                        self.chat_search_index = 0;
+                        self.chat_search_loading = false;
+                    }
+                }
+                if header_actions.toggle_info {
+                    self.show_info_panel = !self.show_info_panel;
+                    if self.show_info_panel {
+                        if let Some(conv) = selected.as_ref() {
+                            self.load_active_info_tab(conv, false);
+                        }
                     }
                 }
 
@@ -1672,6 +2163,12 @@ impl ZaloNativeApp {
                     }
                 }
 
+                let search_match_count = self.chat_search_hits.len();
+                let search_list_h = if self.show_chat_search && search_match_count > 0 {
+                    112.0
+                } else {
+                    0.0
+                };
                 let extra_draft_lines =
                     self.draft_text.lines().count().saturating_sub(2).min(4) as f32;
                 let extra_composer_h = if self.reply_target.is_some() { 36.0 } else { 0.0 }
@@ -1681,9 +2178,19 @@ impl ZaloNativeApp {
                     + if self.send_error.is_some() { 20.0 } else { 0.0 }
                     + if self.upload_status.as_ref().is_some_and(|(cid, _)| cid == &conv.id) { 20.0 } else { 0.0 }
                     + extra_draft_lines * 16.0;
-                let search_bar_h = if self.show_chat_search { 38.0 } else { 0.0 };
+                let search_bar_h = if self.show_chat_search {
+                    62.0 + search_list_h
+                } else {
+                    0.0
+                };
+                let hist_banner_h = if self.viewing_history_window_conv.as_deref() == Some(conv.id.as_str()) {
+                    34.0
+                } else {
+                    0.0
+                };
                 let composer_height = 104.0 + extra_composer_h;
-                let avail_h = (ui.available_height() - composer_height - search_bar_h).max(120.0);
+                let avail_h =
+                    (ui.available_height() - composer_height - search_bar_h - hist_banner_h).max(120.0);
 
                 let msgs = self
                     .messages_by_conv
@@ -1692,51 +2199,189 @@ impl ZaloNativeApp {
                     .unwrap_or_default();
                 self.ensure_unicode_fonts_for_ui(ctx, &msgs);
 
+                if self.viewing_history_window_conv.as_deref() == Some(conv.id.as_str()) {
+                    let mut jump_latest = false;
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            t.accent.r(),
+                            t.accent.g(),
+                            t.accent.b(),
+                            28,
+                        ))
+                        .stroke(Stroke::new(1.0_f32, t.accent))
+                        .inner_margin(Margin::symmetric(14, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Đang xem ngữ cảnh lịch sử cũ (đã tải quanh kết quả tìm kiếm)")
+                                        .size(12.0)
+                                        .color(t.text_primary),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Về tin nhắn mới nhất").clicked() {
+                                        jump_latest = true;
+                                    }
+                                });
+                            });
+                        });
+                    if jump_latest {
+                        self.viewing_history_window_conv = None;
+                        self.jump_target_msg_id = None;
+                        self.scroll_to_bottom_once = true;
+                        let _ = self.worker.tx.send(UiCommand::LoadLatestMessages {
+                            conv_id: conv.id.clone(),
+                        });
+                    }
+                }
+
                 if self.show_chat_search {
+                    let mut trigger_search = false;
+                    let mut step_delta: Option<isize> = None;
+                    let mut jump_hit: Option<(usize, ChatMessage)> = None;
+                    let mut close_search = false;
+                    let cur_hit_count = self.chat_search_hits.len();
+                    let cur_idx = if cur_hit_count == 0 {
+                        0
+                    } else {
+                        self.chat_search_index.min(cur_hit_count - 1)
+                    };
+
                     Frame::new()
                         .fill(t.card_bg)
                         .stroke(Stroke::new(1.0_f32, t.border))
                         .inner_margin(Margin::symmetric(14, 6))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Tìm trong hội thoại:").size(12.0).color(t.text_muted));
+                                ui.label(RichText::new("Tìm lịch sử:").size(12.0).color(t.text_muted));
                                 let search_te = egui::TextEdit::singleline(&mut self.chat_search_query)
-                                    .hint_text("Nhập từ khóa tin nhắn...")
-                                    .desired_width((ui.available_width() - 170.0).max(120.0));
-                                ui.add(search_te);
-                                let q = self.chat_search_query.trim().to_lowercase();
-                                if !q.is_empty() {
-                                    let count = msgs
-                                        .iter()
-                                        .filter(|m| m.content.to_lowercase().contains(&q) || m.sender_name.to_lowercase().contains(&q))
-                                        .count();
+                                    .hint_text("Nhập từ khóa trong toàn bộ cuộc trò chuyện...")
+                                    .desired_width((ui.available_width() - 250.0).max(110.0));
+                                let resp = ui.add(search_te);
+                                if resp.changed()
+                                    || (resp.has_focus()
+                                        && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+                                {
+                                    trigger_search = true;
+                                }
+                                if self.chat_search_loading {
+                                    ui.spinner();
+                                } else if !self.chat_search_query.trim().is_empty()
+                                    || self.chat_search_kind.is_some()
+                                {
+                                    let shown_pos = if cur_hit_count == 0 { 0 } else { cur_idx + 1 };
                                     ui.label(
-                                        RichText::new(format!("{count} kết quả"))
+                                        RichText::new(format!("{shown_pos}/{cur_hit_count}"))
                                             .size(11.5)
+                                            .strong()
                                             .color(t.accent),
                                     );
+                                    if cur_hit_count > 0 {
+                                        if ui
+                                            .small_button("▲")
+                                            .on_hover_text("Kết quả cũ hơn")
+                                            .clicked()
+                                        {
+                                            step_delta = Some(1);
+                                        }
+                                        if ui
+                                            .small_button("▼")
+                                            .on_hover_text("Kết quả mới hơn")
+                                            .clicked()
+                                        {
+                                            step_delta = Some(-1);
+                                        }
+                                    }
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui.small_button("Đóng").clicked() {
-                                        self.show_chat_search = false;
-                                        self.chat_search_query.clear();
+                                        close_search = true;
                                     }
                                 });
                             });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let filters: &[(Option<ConvMediaKind>, &str)] = &[
+                                    (None, "Tất cả"),
+                                    (Some(ConvMediaKind::PhotoVideo), "Ảnh/Video"),
+                                    (Some(ConvMediaKind::File), "File"),
+                                    (Some(ConvMediaKind::Link), "Link"),
+                                    (Some(ConvMediaKind::Location), "Vị trí"),
+                                ];
+                                for &(kind, label) in filters {
+                                    if ui.selectable_label(self.chat_search_kind == kind, label).clicked() {
+                                        self.chat_search_kind = kind;
+                                        trigger_search = true;
+                                    }
+                                }
+                            });
+                            if !self.chat_search_hits.is_empty() {
+                                ui.add_space(4.0);
+                                ScrollArea::vertical()
+                                    .id_salt(("in-chat-search-hits", &conv.id))
+                                    .max_height(100.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        for (idx, hit) in self.chat_search_hits.iter().enumerate() {
+                                            let selected_hit = idx == cur_idx;
+                                            let who = if hit.is_self {
+                                                "Bạn"
+                                            } else if !hit.sender_name.is_empty() {
+                                                hit.sender_name.as_str()
+                                            } else {
+                                                conv.name.as_str()
+                                            };
+                                            let snippet = clamp_ui_text(
+                                                &hit.content.replace('\n', " "),
+                                                72,
+                                            );
+                                            let line = format!(
+                                                "[{}] {}: {}",
+                                                format_ts(hit.timestamp_ms),
+                                                who,
+                                                snippet
+                                            );
+                                            if ui.selectable_label(selected_hit, line).clicked() {
+                                                jump_hit = Some((idx, hit.clone()));
+                                            }
+                                        }
+                                    });
+                            }
                         });
+
+                    if close_search {
+                        self.show_chat_search = false;
+                        self.chat_search_query.clear();
+                        self.chat_search_kind = None;
+                        self.chat_search_hits.clear();
+                        self.chat_search_index = 0;
+                        self.chat_search_loading = false;
+                    } else {
+                        if trigger_search {
+                            self.trigger_in_chat_search();
+                        }
+                        if let Some((idx, hit)) = jump_hit {
+                            self.chat_search_index = idx;
+                            self.jump_to_message(conv.id.clone(), hit.msg_id, hit.timestamp_ms);
+                        } else if let Some(delta) = step_delta {
+                            let len = self.chat_search_hits.len();
+                            if len > 0 {
+                                let next_idx = if delta > 0 {
+                                    (cur_idx + 1) % len
+                                } else if cur_idx == 0 {
+                                    len - 1
+                                } else {
+                                    cur_idx - 1
+                                };
+                                self.chat_search_index = next_idx;
+                                let hit = self.chat_search_hits[next_idx].clone();
+                                self.jump_to_message(conv.id.clone(), hit.msg_id, hit.timestamp_ms);
+                            }
+                        }
+                    }
                 }
 
-                let chat_q = self.chat_search_query.trim().to_lowercase();
-                let visible_msgs: Vec<&ChatMessage> = if self.show_chat_search && !chat_q.is_empty() {
-                    msgs.iter()
-                        .filter(|m| {
-                            m.content.to_lowercase().contains(&chat_q)
-                                || m.sender_name.to_lowercase().contains(&chat_q)
-                        })
-                        .collect()
-                } else {
-                    msgs.iter().collect()
-                };
+                let visible_msgs: Vec<&ChatMessage> = msgs.iter().collect();
 
                 let is_hist_loading = self.history_loading_conv.as_deref() == Some(conv.id.as_str());
                 let hist_note = self.history_notes.get(&conv.id).cloned();
@@ -1748,7 +2393,10 @@ impl ZaloNativeApp {
                 let msg_scroll = ScrollArea::vertical()
                     .id_salt(("msg-scroll", &conv.id))
                     .max_height(avail_h)
-                    .stick_to_bottom(true)
+                    .stick_to_bottom(
+                        self.viewing_history_window_conv.is_none()
+                            && self.jump_target_msg_id.is_none(),
+                    )
                     .animated(false)
                     .auto_shrink([false, false]);
                 msg_scroll.show(ui, |ui| {
@@ -1818,17 +2466,30 @@ impl ZaloNativeApp {
                         {
                             to_fetch_media.push(m.thumb_url.clone());
                         }
-                        self.render_message_bubble(
+                        let is_highlighted = self
+                            .highlighted_msg
+                            .as_ref()
+                            .is_some_and(|(id, ts)| id == &m.msg_id && ts.elapsed().as_secs() < 6);
+                        let bubble_rect = self.render_message_bubble(
                             ctx,
                             ui,
                             m,
                             conv.is_group,
                             t,
+                            is_highlighted,
                             &mut pending_reply,
                             &mut pending_reaction,
                             &mut pending_undo,
+                            &mut pending_forward,
+                            &mut pending_delete,
                             &mut open_lightbox_target,
+                            &mut open_map_target,
+                            &mut to_fetch_media,
                         );
+                        if self.jump_target_msg_id.as_deref() == Some(m.msg_id.as_str()) {
+                            ui.scroll_to_rect(bubble_rect, Some(Align::Center));
+                            self.jump_target_msg_id = None;
+                        }
                     }
                     ui.add_space(10.0);
                     if self.scroll_to_bottom_once {
@@ -1842,6 +2503,9 @@ impl ZaloNativeApp {
 
                 if let Some((thumb_u, file_u)) = open_lightbox_target {
                     self.open_image_lightbox(&msgs, &thumb_u, &file_u);
+                }
+                if let Some(coords) = open_map_target {
+                    self.open_map_viewer(coords);
                 }
 
                 if trigger_older_history {
@@ -1945,6 +2609,13 @@ impl ZaloNativeApp {
                                         cate_id: self.active_sticker_cate,
                                     });
                                 }
+                            }
+                            if ui
+                                .button("Bản đồ")
+                                .on_hover_text("Tìm kiếm, chọn ghim trên bản đồ OpenStreetMap và gửi vị trí")
+                                .clicked()
+                            {
+                                self.open_map_picker(&conv);
                             }
                             if ui.button("Đồng bộ lại").clicked() {
                                 let _ = self.worker.tx.send(UiCommand::RefreshConversations);
@@ -2222,6 +2893,21 @@ impl ZaloNativeApp {
                         is_group: conv.is_group,
                         msg_id: m.msg_id,
                         cli_msg_id: m.cli_msg_id,
+                    });
+                }
+                if let Some(m) = pending_forward {
+                    self.forward_modal = Some(ForwardModalState {
+                        msg: m,
+                        filter: String::new(),
+                        selected_conv_ids: HashSet::new(),
+                    });
+                }
+                if let Some(m) = pending_delete {
+                    let _ = self.worker.tx.send(UiCommand::DeleteMessageOnlyMe {
+                        conv_id: conv.id.clone(),
+                        peer_id: conv.peer_id.clone(),
+                        is_group: conv.is_group,
+                        msg: Box::new(m),
                     });
                 }
             });
@@ -2862,11 +3548,16 @@ impl ZaloNativeApp {
         m: &ChatMessage,
         is_group: bool,
         t: ThemeSpec,
+        is_highlighted: bool,
         pending_reply: &mut Option<ChatMessage>,
         pending_reaction: &mut Option<(ChatMessage, &'static str, i32)>,
         pending_undo: &mut Option<ChatMessage>,
+        pending_forward: &mut Option<ChatMessage>,
+        pending_delete: &mut Option<ChatMessage>,
         open_lightbox: &mut Option<(String, String)>,
-    ) {
+        open_map: &mut Option<MapCoords>,
+        to_fetch_media: &mut Vec<String>,
+    ) -> Rect {
         let (bubble_bg, bubble_border, content_color, meta_color) = if m.is_self {
             (
                 t.self_bubble_bg,
@@ -2882,6 +3573,11 @@ impl ZaloNativeApp {
                 t.peer_bubble_meta,
             )
         };
+        let frame_stroke = if is_highlighted {
+            Stroke::new(2.2_f32, t.accent)
+        } else {
+            Stroke::new(1.0_f32, bubble_border)
+        };
         let link_color = t.accent;
 
         let layout = if m.is_self {
@@ -2890,11 +3586,11 @@ impl ZaloNativeApp {
             Layout::left_to_right(Align::TOP)
         };
 
-        ui.with_layout(layout, |ui| {
+        let outer = ui.with_layout(layout, |ui| {
             ui.add_space(14.0);
-            Frame::new()
+            let frame_resp = Frame::new()
                 .fill(bubble_bg)
-                .stroke(Stroke::new(1.0_f32, bubble_border))
+                .stroke(frame_stroke)
                 .corner_radius(CornerRadius::same(t.bubble_radius))
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
@@ -2988,6 +3684,126 @@ impl ZaloNativeApp {
                             } else {
                                 ui.label(RichText::new(&m.content).size(13.5).color(content_color));
                             }
+                        } else if let Some(coords) =
+                            extract_map_coords(&m.msg_type, &m.content, &m.file_url)
+                        {
+                            let map_card_resp = Frame::new()
+                                .fill(t.card_bg)
+                                .stroke(Stroke::new(1.0_f32, t.border))
+                                .corner_radius(CornerRadius::same(t.widget_radius))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(276.0);
+                                    ui.label(
+                                        RichText::new(format!("📍 {}", coords.label))
+                                            .size(13.0)
+                                            .strong()
+                                            .color(content_color),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.5}, {:.5}",
+                                            coords.lat, coords.lon
+                                        ))
+                                        .size(11.0)
+                                        .color(meta_color),
+                                    );
+                                    ui.add_space(4.0);
+                                    let (map_rect, map_resp) = ui.allocate_exact_size(
+                                        Vec2::new(256.0, 160.0),
+                                        Sense::click(),
+                                    );
+                                    let vc = map_rect.center();
+                                    let (tx, ty, px, py) =
+                                        lat_lon_to_tile_xy(coords.lat, coords.lon, 15);
+                                    let base_min = Pos2::new(vc.x - px, vc.y - py);
+                                    ui.painter().rect_filled(
+                                        map_rect,
+                                        CornerRadius::same(6),
+                                        t.input_bg,
+                                    );
+                                    let clip_p = ui.painter().with_clip_rect(map_rect);
+                                    let limit = 1i32 << 15;
+                                    for dy in -1..=1 {
+                                        let nty = ty + dy;
+                                        if nty < 0 || nty >= limit {
+                                            continue;
+                                        }
+                                        for dx in -1..=1 {
+                                            let tile_rect = Rect::from_min_size(
+                                                Pos2::new(
+                                                    base_min.x + dx as f32 * 256.0,
+                                                    base_min.y + dy as f32 * 256.0,
+                                                ),
+                                                Vec2::splat(256.0),
+                                            );
+                                            if !tile_rect.intersects(map_rect) {
+                                                continue;
+                                            }
+                                            let url = osm_tile_url(15, tx + dx, nty);
+                                            if let Some((tex, _)) = self.media_textures.get(&url) {
+                                                clip_p.image(
+                                                    tex.id(),
+                                                    tile_rect,
+                                                    Rect::from_min_max(
+                                                        Pos2::ZERO,
+                                                        Pos2::new(1.0, 1.0),
+                                                    ),
+                                                    Color32::WHITE,
+                                                );
+                                            } else if !self.failed_images.contains(&url) {
+                                                to_fetch_media.push(url);
+                                            }
+                                        }
+                                    }
+                                    clip_p.circle_filled(
+                                        vc,
+                                        8.0,
+                                        Color32::from_rgb(225, 45, 57),
+                                    );
+                                    clip_p.circle_stroke(
+                                        vc,
+                                        8.0,
+                                        Stroke::new(2.0_f32, Color32::WHITE),
+                                    );
+                                    clip_p.circle_filled(vc, 2.5, Color32::WHITE);
+                                    clip_p.text(
+                                        map_rect.max - Vec2::new(4.0, 3.0),
+                                        egui::Align2::RIGHT_BOTTOM,
+                                        "© OpenStreetMap",
+                                        egui::FontId::proportional(9.5),
+                                        Color32::from_rgb(40, 48, 60),
+                                    );
+                                    if map_resp.clicked() {
+                                        *open_map = Some(coords.clone());
+                                    } else {
+                                        map_resp.on_hover_text("Nhấp để mở bản đồ tương tác");
+                                    }
+                                    ui.add_space(5.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Xem bản đồ").clicked() {
+                                            *open_map = Some(coords.clone());
+                                        }
+                                        if ui.small_button("Google Maps").clicked() {
+                                            let _ = webbrowser::open(&google_maps_url(
+                                                coords.lat,
+                                                coords.lon,
+                                            ));
+                                        }
+                                        if ui.small_button("Chép tọa độ").clicked() {
+                                            ctx.copy_text(format!(
+                                                "{:.6}, {:.6}",
+                                                coords.lat, coords.lon
+                                            ));
+                                        }
+                                    });
+                                });
+                            let mr = map_card_resp.response.rect;
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(mr.min, Pos2::new(mr.left() + 3.0, mr.bottom())),
+                                CornerRadius::same(1),
+                                t.accent,
+                            );
                         } else if let Some(card) = parse_link_card_view(m) {
                             if !card.caption.is_empty() {
                                 self.render_rich_text_block(
@@ -3169,7 +3985,10 @@ impl ZaloNativeApp {
                         }
 
                         if !m.file_url.is_empty()
-                            && !matches!(m.msg_type.as_str(), "chat.sticker" | "chat.recommended")
+                            && !matches!(
+                                m.msg_type.as_str(),
+                                "chat.sticker" | "chat.recommended" | "chat.location.new"
+                            )
                         {
                             let is_photo_msg = matches!(
                                 m.msg_type.as_str(),
@@ -3283,6 +4102,21 @@ impl ZaloNativeApp {
                                 {
                                     *pending_undo = Some(m.clone());
                                 }
+                                if ui
+                                    .small_button("Chuyển tiếp")
+                                    .on_hover_text("Chuyển tiếp tin nhắn này tới hội thoại khác")
+                                    .clicked()
+                                {
+                                    *pending_forward = Some(m.clone());
+                                }
+                                if !m.msg_id.starts_with("local-")
+                                    && ui
+                                        .small_button("Xóa")
+                                        .on_hover_text("Xóa tin nhắn này chỉ ở phía bạn")
+                                        .clicked()
+                                {
+                                    *pending_delete = Some(m.clone());
+                                }
                             }
                         });
 
@@ -3324,8 +4158,1198 @@ impl ZaloNativeApp {
                         }
                     });
                 });
+            frame_resp.response.rect
         });
         ui.add_space(6.0);
+        outer.inner
+    }
+
+    fn render_conv_info_panel(&mut self, ctx: &egui::Context, t: ThemeSpec) {
+        let Some(conv) = self
+            .selected_conv_id
+            .as_ref()
+            .and_then(|id| self.conversations.iter().find(|c| &c.id == id))
+            .cloned()
+        else {
+            self.show_info_panel = false;
+            return;
+        };
+
+        if !conv.is_group && self.info_tab == ConvInfoTab::Members {
+            self.info_tab = ConvInfoTab::PhotoVideo;
+        }
+
+        let mut close_panel = false;
+        let mut queue_avatars: Vec<String> = Vec::new();
+        let mut queue_media: Vec<String> = Vec::new();
+        let mut open_lightbox_items: Option<(Vec<ChatMessage>, String, String)> = None;
+        let mut open_map_coords: Option<MapCoords> = None;
+        let mut jump_target: Option<(String, String, i64)> = None;
+        let mut sync_current_tab = false;
+        let mut open_dm_user: Option<(String, String, String)> = None;
+
+        egui::SidePanel::right("zalo-conv-info")
+            .default_width(300.0)
+            .width_range(260.0..=380.0)
+            .resizable(true)
+            .show_separator_line(true)
+            .frame(Frame::new().fill(t.sidebar_bg).inner_margin(Margin::same(10)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Thông tin hội thoại")
+                            .size(14.0)
+                            .strong()
+                            .color(t.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Đóng (Ctrl+I)").clicked() {
+                            close_panel = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    render_avatar_with_cache(
+                        ui,
+                        &self.avatar_textures,
+                        &conv.avatar_url,
+                        &conv.name,
+                        conv.is_group,
+                        40.0,
+                        false,
+                        t.accent,
+                    );
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&conv.name)
+                                    .size(14.0)
+                                    .strong()
+                                    .color(t.text_primary),
+                            )
+                            .truncate(),
+                        );
+                        ui.label(
+                            RichText::new(if conv.is_group {
+                                format!("Nhóm • {}", conv.peer_id)
+                            } else {
+                                format!("1-1 • {}", conv.peer_id)
+                            })
+                            .size(11.0)
+                            .color(t.text_muted),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui
+                        .small_button(if conv.is_pinned { "Bỏ ghim" } else { "Ghim" })
+                        .clicked()
+                    {
+                        let _ = self.worker.tx.send(UiCommand::TogglePinConversation {
+                            conv_id: conv.id.clone(),
+                            peer_id: conv.peer_id.clone(),
+                            is_group: conv.is_group,
+                            pin: !conv.is_pinned,
+                        });
+                    }
+                    if ui
+                        .small_button(if conv.unread_count > 0 {
+                            "Đã đọc"
+                        } else {
+                            "Chưa đọc"
+                        })
+                        .clicked()
+                    {
+                        let _ = self.worker.tx.send(UiCommand::ToggleMarkUnread {
+                            conv_id: conv.id.clone(),
+                            peer_id: conv.peer_id.clone(),
+                            is_group: conv.is_group,
+                            mark_unread: conv.unread_count == 0,
+                        });
+                    }
+                    if ui.small_button("Tìm tin").clicked() {
+                        self.show_chat_search = true;
+                    }
+                    if ui.small_button("Đồng bộ kho").clicked() {
+                        sync_current_tab = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                let prev_tab = self.info_tab;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.selectable_value(&mut self.info_tab, ConvInfoTab::PhotoVideo, "Ảnh/Video");
+                    ui.selectable_value(&mut self.info_tab, ConvInfoTab::File, "File");
+                    ui.selectable_value(&mut self.info_tab, ConvInfoTab::Link, "Link");
+                    ui.selectable_value(&mut self.info_tab, ConvInfoTab::Location, "Vị trí");
+                    if conv.is_group {
+                        ui.selectable_value(&mut self.info_tab, ConvInfoTab::Members, "Thành viên");
+                    }
+                });
+                if self.info_tab != prev_tab {
+                    self.load_active_info_tab(&conv, false);
+                }
+                ui.add_space(6.0);
+
+                match self.info_tab {
+                    ConvInfoTab::Members => {
+                        let is_loading = self.group_members_loading.contains(&conv.id);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.group_member_filter)
+                                    .hint_text("Lọc thành viên...")
+                                    .desired_width((ui.available_width() - 62.0).max(90.0)),
+                            );
+                            if ui.small_button("Tải lại").clicked() {
+                                sync_current_tab = true;
+                            }
+                        });
+                        if let Some(err) = self.group_members_error.get(&conv.id) {
+                            ui.label(RichText::new(err).size(11.0).color(t.error_fg));
+                        }
+                        if is_loading {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Đang tải danh sách thành viên...").size(12.0));
+                            });
+                        }
+                        let (total_count, members) = self
+                            .group_members_cache
+                            .get(&conv.id)
+                            .cloned()
+                            .unwrap_or((0, Vec::new()));
+                        if total_count > 0 {
+                            ui.label(
+                                RichText::new(format!("Tổng: {total_count} thành viên"))
+                                    .size(11.5)
+                                    .color(t.text_muted),
+                            );
+                        }
+                        let mf = self.group_member_filter.trim().to_lowercase();
+                        ScrollArea::vertical()
+                            .id_salt(("info-members-scroll", &conv.id))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for m in members.iter().filter(|m| {
+                                    mf.is_empty()
+                                        || m.name.to_lowercase().contains(&mf)
+                                        || m.uid.to_lowercase().contains(&mf)
+                                }) {
+                                    if !m.avatar_url.is_empty()
+                                        && !self.avatar_textures.contains_key(&m.avatar_url)
+                                        && !self.failed_images.contains(&m.avatar_url)
+                                    {
+                                        queue_avatars.push(m.avatar_url.clone());
+                                    }
+                                    ui.horizontal(|ui| {
+                                        render_avatar_with_cache(
+                                            ui,
+                                            &self.avatar_textures,
+                                            &m.avatar_url,
+                                            &m.name,
+                                            false,
+                                            28.0,
+                                            false,
+                                            t.accent,
+                                        );
+                                        ui.vertical(|ui| {
+                                            ui.set_max_width((ui.available_width() - 68.0).max(80.0));
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&m.name)
+                                                        .size(12.5)
+                                                        .color(t.text_primary),
+                                                )
+                                                .truncate(),
+                                            );
+                                            if !m.role.is_empty() {
+                                                ui.label(
+                                                    RichText::new(&m.role)
+                                                        .size(10.5)
+                                                        .color(t.accent),
+                                                );
+                                            }
+                                        });
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if m.uid != self.logged_uid
+                                                && !m.uid.is_empty()
+                                                && ui.small_button("Nhắn").clicked()
+                                            {
+                                                open_dm_user = Some((
+                                                    m.uid.clone(),
+                                                    m.name.clone(),
+                                                    m.avatar_url.clone(),
+                                                ));
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                            });
+                    }
+                    _ => {
+                        let kind = match self.info_tab {
+                            ConvInfoTab::PhotoVideo => ConvMediaKind::PhotoVideo,
+                            ConvInfoTab::File => ConvMediaKind::File,
+                            ConvInfoTab::Link => ConvMediaKind::Link,
+                            ConvInfoTab::Location | ConvInfoTab::Members => ConvMediaKind::Location,
+                        };
+                        let key = (conv.id.clone(), kind);
+                        let is_loading = self.conv_media_loading.contains(&key);
+                        if is_loading {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Đang tải dữ liệu...").size(12.0));
+                            });
+                        }
+                        if let Some(note) = self.conv_media_notes.get(&key) {
+                            ui.label(RichText::new(note).size(11.0).color(t.text_muted));
+                        }
+                        let items = self
+                            .conv_media_cache
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_default();
+
+                        ScrollArea::vertical()
+                            .id_salt(("info-media-scroll", &conv.id, kind))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if items.is_empty() && !is_loading {
+                                    ui.add_space(16.0);
+                                    ui.label(
+                                        RichText::new("Chưa có dữ liệu cục bộ. Bấm 'Đồng bộ kho' để tải thêm từ máy chủ.")
+                                            .size(12.0)
+                                            .color(t.text_muted),
+                                    );
+                                    return;
+                                }
+
+                                if kind == ConvMediaKind::PhotoVideo {
+                                    let thumb_sz = ((ui.available_width() - 16.0) / 3.0).clamp(64.0, 92.0);
+                                    for chunk in items.chunks(3) {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::splat(5.0);
+                                            for item in chunk {
+                                                let thumb_u = if !item.thumb_url.is_empty() {
+                                                    &item.thumb_url
+                                                } else {
+                                                    &item.file_url
+                                                };
+                                                if !thumb_u.is_empty()
+                                                    && !self.media_textures.contains_key(thumb_u)
+                                                    && !self.failed_images.contains(thumb_u)
+                                                {
+                                                    queue_media.push(thumb_u.clone());
+                                                }
+                                                let (rect, resp) = ui.allocate_exact_size(
+                                                    Vec2::splat(thumb_sz),
+                                                    Sense::click(),
+                                                );
+                                                if let Some((tex, _)) = self.media_textures.get(thumb_u) {
+                                                    ui.painter().image(
+                                                        tex.id(),
+                                                        rect,
+                                                        Rect::from_min_max(
+                                                            Pos2::ZERO,
+                                                            Pos2::new(1.0, 1.0),
+                                                        ),
+                                                        Color32::WHITE,
+                                                    );
+                                                } else {
+                                                    ui.painter().rect_filled(
+                                                        rect,
+                                                        CornerRadius::same(4),
+                                                        t.card_bg,
+                                                    );
+                                                    ui.painter().text(
+                                                        rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        if item.msg_type.contains("video") {
+                                                            "▶"
+                                                        } else {
+                                                            "IMG"
+                                                        },
+                                                        egui::FontId::proportional(13.0),
+                                                        t.text_muted,
+                                                    );
+                                                }
+                                                if item.msg_type.contains("video") {
+                                                    ui.painter().text(
+                                                        rect.max - Vec2::new(4.0, 4.0),
+                                                        egui::Align2::RIGHT_BOTTOM,
+                                                        "▶",
+                                                        egui::FontId::proportional(12.0),
+                                                        Color32::WHITE,
+                                                    );
+                                                }
+                                                if resp.clicked() {
+                                                    if item.msg_type.contains("video") {
+                                                        let u = if !item.file_url.is_empty() {
+                                                            &item.file_url
+                                                        } else {
+                                                            &item.thumb_url
+                                                        };
+                                                        if u.starts_with("http") {
+                                                            let _ = webbrowser::open(u);
+                                                        }
+                                                    } else {
+                                                        open_lightbox_items = Some((
+                                                            items.clone(),
+                                                            item.thumb_url.clone(),
+                                                            item.file_url.clone(),
+                                                        ));
+                                                    }
+                                                } else {
+                                                    resp.on_hover_text(format!(
+                                                        "{} • {}",
+                                                        format_ts(item.timestamp_ms),
+                                                        item.content
+                                                    ));
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(5.0);
+                                    }
+                                } else {
+                                    for item in &items {
+                                        Frame::new()
+                                            .fill(t.card_bg)
+                                            .stroke(Stroke::new(1.0_f32, t.border))
+                                            .corner_radius(CornerRadius::same(t.widget_radius))
+                                            .inner_margin(Margin::symmetric(8, 6))
+                                            .show(ui, |ui| {
+                                                let title = match kind {
+                                                    ConvMediaKind::Link => {
+                                                        if let Some(card) = parse_link_card_view(item) {
+                                                            if !card.title.is_empty() {
+                                                                card.title
+                                                            } else {
+                                                                card.url
+                                                            }
+                                                        } else {
+                                                            item.content.clone()
+                                                        }
+                                                    }
+                                                    ConvMediaKind::Location => {
+                                                        if let Some(c) = extract_map_coords(
+                                                            &item.msg_type,
+                                                            &item.content,
+                                                            &item.file_url,
+                                                        ) {
+                                                            format!(
+                                                                "{} ({:.4}, {:.4})",
+                                                                c.label, c.lat, c.lon
+                                                            )
+                                                        } else {
+                                                            item.content.clone()
+                                                        }
+                                                    }
+                                                    _ => item.content.clone(),
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(clamp_ui_text(&title, 70))
+                                                            .size(12.0)
+                                                            .strong()
+                                                            .color(t.text_primary),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format_ts(item.timestamp_ms))
+                                                        .size(10.5)
+                                                        .color(t.text_muted),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    if kind == ConvMediaKind::Location {
+                                                        if let Some(c) = extract_map_coords(
+                                                            &item.msg_type,
+                                                            &item.content,
+                                                            &item.file_url,
+                                                        ) {
+                                                            if ui.small_button("Xem bản đồ").clicked() {
+                                                                open_map_coords = Some(c);
+                                                            }
+                                                        }
+                                                    } else if item.file_url.starts_with("http")
+                                                        && ui.small_button("Mở").clicked()
+                                                    {
+                                                        let _ = webbrowser::open(&item.file_url);
+                                                    }
+                                                    if kind == ConvMediaKind::Link
+                                                        && !item.file_url.is_empty()
+                                                        && ui.small_button("Chép").clicked()
+                                                    {
+                                                        ctx.copy_text(item.file_url.clone());
+                                                    }
+                                                    if !item.msg_id.is_empty()
+                                                        && !item.msg_id.starts_with("cloud-")
+                                                        && ui.small_button("Nhảy tới tin").clicked()
+                                                    {
+                                                        jump_target = Some((
+                                                            conv.id.clone(),
+                                                            item.msg_id.clone(),
+                                                            item.timestamp_ms,
+                                                        ));
+                                                    }
+                                                });
+                                            });
+                                        ui.add_space(4.0);
+                                    }
+                                }
+                            });
+                    }
+                }
+            });
+
+        for u in queue_avatars {
+            self.request_image_once(&u, true);
+        }
+        for u in queue_media {
+            self.request_image_once(&u, false);
+        }
+        if close_panel {
+            self.show_info_panel = false;
+        }
+        if sync_current_tab {
+            self.load_active_info_tab(&conv, true);
+        }
+        if let Some((items, thumb_u, file_u)) = open_lightbox_items {
+            self.open_image_lightbox(&items, &thumb_u, &file_u);
+        }
+        if let Some(c) = open_map_coords {
+            self.open_map_viewer(c);
+        }
+        if let Some((cid, mid, ts)) = jump_target {
+            self.jump_to_message(cid, mid, ts);
+        }
+        if let Some((uid, display_name, avatar_url)) = open_dm_user {
+            let _ = self.worker.tx.send(UiCommand::OpenDirectChatWithUser {
+                uid: uid.clone(),
+                display_name,
+                avatar_url,
+            });
+            self.selected_conv_id = Some(uid);
+        }
+    }
+
+    fn render_global_search_modal(&mut self, ctx: &egui::Context) {
+        let t = self.theme.spec();
+        let mut open = self.show_global_search;
+        let mut trigger_search = false;
+        let mut lookup_phone = false;
+        let mut jump_hit: Option<SearchHit> = None;
+        let mut open_conv_id: Option<String> = None;
+        let mut open_dm: Option<PhoneLookupUser> = None;
+
+        egui::Window::new("Tìm kiếm chung & tra số điện thoại")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(Vec2::new(680.0, 520.0))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let te = ui.add(
+                        egui::TextEdit::singleline(&mut self.global_search_query)
+                            .hint_text("Tìm hội thoại, tin nhắn, file, link trên toàn bộ lịch sử...")
+                            .desired_width((ui.available_width() - 80.0).max(180.0)),
+                    );
+                    if te.changed()
+                        || (te.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+                    {
+                        trigger_search = true;
+                    }
+                    if ui.button("Tìm").clicked() {
+                        trigger_search = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let scopes = [
+                        (GlobalSearchScope::All, "Tất cả"),
+                        (GlobalSearchScope::Conversations, "Hội thoại"),
+                        (GlobalSearchScope::Messages, "Tin nhắn"),
+                        (GlobalSearchScope::Files, "File"),
+                        (GlobalSearchScope::Links, "Link"),
+                    ];
+                    for (sc, label) in scopes {
+                        if ui.selectable_label(self.global_search_scope == sc, label).clicked() {
+                            self.global_search_scope = sc;
+                            trigger_search = true;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(t.card_bg)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .corner_radius(CornerRadius::same(t.widget_radius))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Tìm bạn qua SĐT:")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(t.text_primary),
+                            );
+                            let pe = ui.add(
+                                egui::TextEdit::singleline(&mut self.phone_lookup_input)
+                                    .hint_text("Ví dụ: 0912345678 hoặc +84...")
+                                    .desired_width(180.0),
+                            );
+                            if pe.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                lookup_phone = true;
+                            }
+                            if ui.button("Tra SĐT").clicked() {
+                                lookup_phone = true;
+                            }
+                            if self.phone_lookup_loading {
+                                ui.spinner();
+                            }
+                        });
+                        if let Some(err) = &self.phone_lookup_error {
+                            ui.label(RichText::new(err).size(11.5).color(t.error_fg));
+                        }
+                        if let Some(u) = &self.phone_lookup_result {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                render_avatar_with_cache(
+                                    ui,
+                                    &self.avatar_textures,
+                                    &u.avatar_url,
+                                    &u.display_name,
+                                    false,
+                                    34.0,
+                                    false,
+                                    t.accent,
+                                );
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(&u.display_name)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(t.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{} • UID {}", u.phone, u.uid))
+                                            .size(11.0)
+                                            .color(t.text_muted),
+                                    );
+                                    if !u.status.is_empty() {
+                                        ui.label(
+                                            RichText::new(clamp_ui_text(&u.status, 65))
+                                                .size(11.0)
+                                                .color(t.text_muted),
+                                        );
+                                    }
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Nhắn tin ngay")
+                                                    .color(t.accent_fg)
+                                                    .strong(),
+                                            )
+                                            .fill(t.accent),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_dm = Some(u.clone());
+                                    }
+                                });
+                            });
+                        }
+                    });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                if self.global_search_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Đang tìm trong SQLite...").size(12.0));
+                    });
+                }
+
+                ScrollArea::vertical()
+                    .id_salt("global-search-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.global_search_query.trim().is_empty() {
+                            ui.label(
+                                RichText::new("Nhập từ khóa để tìm across toàn bộ tin nhắn, tên hội thoại, file và link.")
+                                    .size(12.5)
+                                    .color(t.text_muted),
+                            );
+                            return;
+                        }
+                        if self.global_search_convs.is_empty()
+                            && self.global_search_hits.is_empty()
+                            && !self.global_search_loading
+                        {
+                            ui.label(
+                                RichText::new("Không tìm thấy kết quả phù hợp.")
+                                    .size(12.5)
+                                    .color(t.text_muted),
+                            );
+                            return;
+                        }
+                        for c in &self.global_search_convs {
+                            Frame::new()
+                                .fill(t.card_bg)
+                                .stroke(Stroke::new(1.0_f32, t.border))
+                                .corner_radius(CornerRadius::same(t.widget_radius))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&c.name)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(t.text_primary),
+                                        );
+                                        ui.label(
+                                            RichText::new(if c.is_group {
+                                                "[Hội thoại nhóm]"
+                                            } else {
+                                                "[Hội thoại 1-1]"
+                                            })
+                                            .size(11.0)
+                                            .color(t.text_muted),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.small_button("Mở chat").clicked() {
+                                                open_conv_id = Some(c.id.clone());
+                                            }
+                                        });
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+                        for hit in &self.global_search_hits {
+                            Frame::new()
+                                .fill(t.card_bg)
+                                .stroke(Stroke::new(1.0_f32, t.border))
+                                .corner_radius(CornerRadius::same(t.widget_radius))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&hit.conv_name)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(t.accent),
+                                        );
+                                        if hit.is_group {
+                                            ui.label(
+                                                RichText::new("[Nhóm]")
+                                                    .size(11.0)
+                                                    .color(t.text_muted),
+                                            );
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if hit.msg.msg_id.is_empty() {
+                                                if ui.small_button("Mở chat").clicked() {
+                                                    jump_hit = Some(hit.clone());
+                                                }
+                                            } else if ui.small_button("Nhảy tới tin").clicked() {
+                                                jump_hit = Some(hit.clone());
+                                            }
+                                            if hit.msg.timestamp_ms > 0 {
+                                                ui.label(
+                                                    RichText::new(format_ts(hit.msg.timestamp_ms))
+                                                        .size(10.5)
+                                                        .color(t.text_muted),
+                                                );
+                                            }
+                                        });
+                                    });
+                                    let body = if !hit.msg.content.is_empty() {
+                                        clamp_ui_text(&hit.msg.content.replace('\n', " "), 110)
+                                    } else {
+                                        hit.msg.file_url.clone()
+                                    };
+                                    if !body.is_empty() {
+                                        ui.label(
+                                            RichText::new(body)
+                                                .size(12.0)
+                                                .color(t.text_primary),
+                                        );
+                                    }
+                                });
+                            ui.add_space(4.0);
+                        }
+                    });
+            });
+
+        self.show_global_search = open;
+        if trigger_search {
+            self.trigger_global_search();
+        }
+        if lookup_phone {
+            let p = self.phone_lookup_input.trim().to_string();
+            if !p.is_empty() {
+                self.phone_lookup_loading = true;
+                self.phone_lookup_error = None;
+                let _ = self.worker.tx.send(UiCommand::LookupUserByPhone { phone: p });
+            }
+        }
+        if let Some(u) = open_dm {
+            self.show_global_search = false;
+            let _ = self.worker.tx.send(UiCommand::OpenDirectChatWithUser {
+                uid: u.uid.clone(),
+                display_name: u.display_name,
+                avatar_url: u.avatar_url,
+            });
+            self.selected_conv_id = Some(u.uid);
+        }
+        if let Some(cid) = open_conv_id {
+            self.show_global_search = false;
+            self.select_conversation(cid);
+        }
+        if let Some(hit) = jump_hit {
+            self.show_global_search = false;
+            if hit.msg.msg_id.is_empty() {
+                self.select_conversation(hit.conv_id);
+            } else {
+                self.jump_to_message(hit.conv_id, hit.msg.msg_id, hit.msg.timestamp_ms);
+            }
+        }
+    }
+
+    fn render_map_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut mm) = self.map_modal.take() else {
+            return;
+        };
+        let t = self.theme.spec();
+        let mut open = true;
+        let mut trigger_place_search = false;
+        let mut trigger_send = false;
+        let mut queue_tiles: Vec<String> = Vec::new();
+        let title = if mm.pick_mode {
+            "Chọn và gửi vị trí trên bản đồ (OpenStreetMap)"
+        } else {
+            "Xem vị trí trên bản đồ (OpenStreetMap)"
+        };
+
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(Vec2::new(660.0, 560.0))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let se = ui.add(
+                        egui::TextEdit::singleline(&mut mm.search_query)
+                            .hint_text("Tìm địa điểm (Nominatim OSM)...")
+                            .desired_width((ui.available_width() - 230.0).max(130.0)),
+                    );
+                    if se.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        trigger_place_search = true;
+                    }
+                    if ui.button("Tìm điểm").clicked() {
+                        trigger_place_search = true;
+                    }
+                    if ui.small_button("−").on_hover_text("Thu nhỏ").clicked() {
+                        mm.zoom = mm.zoom.saturating_sub(1).max(4);
+                    }
+                    ui.label(RichText::new(format!("Z{}", mm.zoom)).size(12.0).strong());
+                    if ui.small_button("+").on_hover_text("Phóng to").clicked() {
+                        mm.zoom = (mm.zoom + 1).min(18);
+                    }
+                    if ui.small_button("Về ghim").clicked() {
+                        mm.center_lat = mm.marker_lat;
+                        mm.center_lon = mm.marker_lon;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Tọa độ:").size(11.5).color(t.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut mm.coord_input)
+                            .hint_text("lat, lon (VD: 10.7769, 106.7009)")
+                            .desired_width(185.0),
+                    );
+                    if ui.small_button("Đi tới tọa độ").clicked() {
+                        if let Some((lat, lon)) = parse_lat_lon_pair(&mm.coord_input) {
+                            mm.center_lat = lat;
+                            mm.center_lon = lon;
+                            mm.marker_lat = lat;
+                            mm.marker_lon = lon;
+                            mm.error = None;
+                        } else {
+                            mm.error = Some("Tọa độ không hợp lệ (dùng dạng lat, lon)".to_string());
+                        }
+                    }
+                    if mm.searching {
+                        ui.spinner();
+                    }
+                });
+                if let Some(err) = &mm.error {
+                    ui.label(RichText::new(err).size(11.5).color(t.error_fg));
+                }
+                if !mm.place_results.is_empty() {
+                    ui.add_space(4.0);
+                    ScrollArea::vertical()
+                        .id_salt("map-place-hits")
+                        .max_height(88.0)
+                        .show(ui, |ui| {
+                            let mut picked: Option<PlaceHit> = None;
+                            for hit in &mm.place_results {
+                                if ui.selectable_label(false, &hit.display_name).clicked() {
+                                    picked = Some(hit.clone());
+                                }
+                            }
+                            if let Some(p) = picked {
+                                mm.center_lat = p.lat;
+                                mm.center_lon = p.lon;
+                                mm.marker_lat = p.lat;
+                                mm.marker_lon = p.lon;
+                                mm.zoom = 15;
+                                mm.coord_input = format!("{:.6}, {:.6}", p.lat, p.lon);
+                                mm.label = p
+                                    .display_name
+                                    .split(',')
+                                    .next()
+                                    .unwrap_or(&p.display_name)
+                                    .trim()
+                                    .to_string();
+                                mm.place_results.clear();
+                            }
+                        });
+                }
+
+                ui.add_space(6.0);
+                let map_size = Vec2::new(ui.available_width().max(320.0), 330.0);
+                let (map_rect, resp) = ui.allocate_exact_size(map_size, Sense::click_and_drag());
+                let vc = map_rect.center();
+
+                if resp.dragged() {
+                    let delta = resp.drag_delta();
+                    let n = (1u32 << mm.zoom) as f64;
+                    let (cx, cy, cpx, cpy) = lat_lon_to_tile_xy(mm.center_lat, mm.center_lon, mm.zoom);
+                    let cur_x = cx as f64 + cpx as f64 / 256.0;
+                    let cur_y = cy as f64 + cpy as f64 / 256.0;
+                    let next_x = (cur_x - delta.x as f64 / 256.0).rem_euclid(n);
+                    let next_y = (cur_y - delta.y as f64 / 256.0).clamp(0.0, n - 1e-6);
+                    let (nlat, nlon) = tile_xy_to_lat_lon(next_x, next_y, mm.zoom);
+                    mm.center_lat = nlat;
+                    mm.center_lon = nlon;
+                }
+                if resp.hovered() {
+                    let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                    if scroll_y > 1.0 {
+                        mm.zoom = (mm.zoom + 1).min(18);
+                    } else if scroll_y < -1.0 {
+                        mm.zoom = mm.zoom.saturating_sub(1).max(4);
+                    }
+                }
+                if mm.pick_mode && resp.clicked() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let offset = pos - vc;
+                        let n = (1u32 << mm.zoom) as f64;
+                        let (cx, cy, cpx, cpy) =
+                            lat_lon_to_tile_xy(mm.center_lat, mm.center_lon, mm.zoom);
+                        let cur_x = cx as f64 + cpx as f64 / 256.0;
+                        let cur_y = cy as f64 + cpy as f64 / 256.0;
+                        let pick_x = (cur_x + offset.x as f64 / 256.0).rem_euclid(n);
+                        let pick_y = (cur_y + offset.y as f64 / 256.0).clamp(0.0, n - 1e-6);
+                        let (plat, plon) = tile_xy_to_lat_lon(pick_x, pick_y, mm.zoom);
+                        mm.marker_lat = plat;
+                        mm.marker_lon = plon;
+                        mm.coord_input = format!("{plat:.6}, {plon:.6}");
+                    }
+                }
+
+                ui.painter().rect_filled(map_rect, CornerRadius::same(6), t.input_bg);
+                let clip_p = ui.painter().with_clip_rect(map_rect);
+                let (cx, cy, cpx, cpy) = lat_lon_to_tile_xy(mm.center_lat, mm.center_lon, mm.zoom);
+                let base_min = Pos2::new(vc.x - cpx, vc.y - cpy);
+                let limit = 1i32 << mm.zoom;
+                for dy in -1..=1 {
+                    let nty = cy + dy;
+                    if nty < 0 || nty >= limit {
+                        continue;
+                    }
+                    for dx in -2..=2 {
+                        let tile_rect = Rect::from_min_size(
+                            Pos2::new(
+                                base_min.x + dx as f32 * 256.0,
+                                base_min.y + dy as f32 * 256.0,
+                            ),
+                            Vec2::splat(256.0),
+                        );
+                        if !tile_rect.intersects(map_rect) {
+                            continue;
+                        }
+                        let url = osm_tile_url(mm.zoom, cx + dx, nty);
+                        if let Some((tex, _)) = self.media_textures.get(&url) {
+                            clip_p.image(
+                                tex.id(),
+                                tile_rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else if !self.failed_images.contains(&url) {
+                            queue_tiles.push(url);
+                        }
+                    }
+                }
+
+                let (mx, my, mpx, mpy) = lat_lon_to_tile_xy(mm.marker_lat, mm.marker_lon, mm.zoom);
+                let ctx_f = cx as f64 + cpx as f64 / 256.0;
+                let cty_f = cy as f64 + cpy as f64 / 256.0;
+                let mtx_f = mx as f64 + mpx as f64 / 256.0;
+                let mty_f = my as f64 + mpy as f64 / 256.0;
+                let pin_pos = vc
+                    + Vec2::new(
+                        ((mtx_f - ctx_f) * 256.0) as f32,
+                        ((mty_f - cty_f) * 256.0) as f32,
+                    );
+                if map_rect.expand(20.0).contains(pin_pos) {
+                    clip_p.circle_filled(pin_pos, 10.0, Color32::from_rgb(225, 45, 57));
+                    clip_p.circle_stroke(pin_pos, 10.0, Stroke::new(2.2_f32, Color32::WHITE));
+                    clip_p.circle_filled(pin_pos, 3.0, Color32::WHITE);
+                }
+                clip_p.text(
+                    map_rect.max - Vec2::new(6.0, 4.0),
+                    egui::Align2::RIGHT_BOTTOM,
+                    "© OpenStreetMap",
+                    egui::FontId::proportional(10.0),
+                    Color32::from_rgb(35, 42, 52),
+                );
+                ui.painter().rect_stroke(
+                    map_rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0_f32, t.border),
+                    egui::StrokeKind::Inside,
+                );
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.small_button("Google Maps").clicked() {
+                        let _ = webbrowser::open(&google_maps_url(mm.marker_lat, mm.marker_lon));
+                    }
+                    if ui.small_button("OpenStreetMap").clicked() {
+                        let _ = webbrowser::open(&osm_web_url(
+                            mm.marker_lat,
+                            mm.marker_lon,
+                            mm.zoom,
+                        ));
+                    }
+                    if ui.small_button("Chép tọa độ").clicked() {
+                        ctx.copy_text(format!("{:.6}, {:.6}", mm.marker_lat, mm.marker_lon));
+                    }
+                    ui.label(
+                        RichText::new(format!("{:.6}, {:.6}", mm.marker_lat, mm.marker_lon))
+                            .size(11.5)
+                            .color(t.text_muted),
+                    );
+                });
+
+                if mm.pick_mode {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Nhãn vị trí:").size(12.0).color(t.text_muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut mm.label)
+                                .hint_text("Tên địa điểm...")
+                                .desired_width((ui.available_width() - 110.0).max(140.0)),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Gửi vị trí")
+                                        .color(t.accent_fg)
+                                        .strong(),
+                                )
+                                .fill(t.accent),
+                            )
+                            .clicked()
+                        {
+                            trigger_send = true;
+                        }
+                    });
+                }
+            });
+
+        for u in queue_tiles {
+            self.request_image_once(&u, false);
+        }
+        if trigger_place_search {
+            let q = mm.search_query.trim().to_string();
+            if !q.is_empty() {
+                mm.searching = true;
+                mm.error = None;
+                let _ = self.worker.tx.send(UiCommand::SearchMapPlaces { query: q });
+            }
+        }
+        if trigger_send {
+            if let (Some(conv_id), Some(peer_id)) =
+                (mm.target_conv_id.clone(), mm.target_peer_id.clone())
+            {
+                let _ = self.worker.tx.send(UiCommand::SendLocation {
+                    conv_id,
+                    peer_id,
+                    is_group: mm.target_is_group,
+                    lat: mm.marker_lat,
+                    lon: mm.marker_lon,
+                    label: mm.label.clone(),
+                });
+                open = false;
+            }
+        }
+        if open {
+            self.map_modal = Some(mm);
+        }
+    }
+
+    fn render_forward_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut fm) = self.forward_modal.take() else {
+            return;
+        };
+        let t = self.theme.spec();
+        let mut open = true;
+        let mut close_clicked = false;
+        let mut do_send = false;
+        let convs = self.conversations.clone();
+
+        egui::Window::new("Chuyển tiếp tin nhắn")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(Vec2::new(430.0, 480.0))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(t.card_bg)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .corner_radius(CornerRadius::same(t.widget_radius))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        let preview = if !fm.msg.content.is_empty() {
+                            clamp_ui_text(&fm.msg.content.replace('\n', " "), 120)
+                        } else {
+                            fm.msg.file_url.clone()
+                        };
+                        ui.label(RichText::new(preview).size(12.0).color(t.text_primary));
+                    });
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut fm.filter)
+                        .hint_text("Tìm hội thoại để chuyển tiếp...")
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(6.0);
+                let q = fm.filter.trim().to_lowercase();
+                ScrollArea::vertical()
+                    .id_salt("forward-conv-list")
+                    .max_height(280.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for c in convs
+                            .iter()
+                            .filter(|c| q.is_empty() || c.name.to_lowercase().contains(&q))
+                        {
+                            let mut checked = fm.selected_conv_ids.contains(&c.id);
+                            let label = if c.is_group {
+                                format!("{} [Nhóm]", c.name)
+                            } else {
+                                c.name.clone()
+                            };
+                            if ui.checkbox(&mut checked, label).changed() {
+                                if checked {
+                                    fm.selected_conv_ids.insert(c.id.clone());
+                                } else {
+                                    fm.selected_conv_ids.remove(&c.id);
+                                }
+                            }
+                        }
+                    });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let count = fm.selected_conv_ids.len();
+                    if ui
+                        .add_enabled(
+                            count > 0,
+                            egui::Button::new(
+                                RichText::new(format!("Chuyển tiếp ({count})"))
+                                    .color(t.accent_fg)
+                                    .strong(),
+                            )
+                            .fill(t.accent),
+                        )
+                        .clicked()
+                    {
+                        do_send = true;
+                    }
+                    if ui.button("Hủy").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+
+        if close_clicked {
+            open = false;
+        }
+
+        if do_send {
+            let targets: Vec<(String, String, bool)> = convs
+                .iter()
+                .filter(|c| fm.selected_conv_ids.contains(&c.id))
+                .map(|c| (c.id.clone(), c.peer_id.clone(), c.is_group))
+                .collect();
+            for (target_conv_id, target_peer_id, target_is_group) in targets {
+                let _ = self.worker.tx.send(UiCommand::ForwardMessage {
+                    target_conv_id,
+                    target_peer_id,
+                    target_is_group,
+                    msg: Box::new(fm.msg.clone()),
+                });
+            }
+            open = false;
+        }
+        if open {
+            self.forward_modal = Some(fm);
+        }
+    }
+
+    fn render_toast_overlay(&self, ctx: &egui::Context) {
+        let Some((text, is_error, _)) = &self.toast else {
+            return;
+        };
+        let t = self.theme.spec();
+        let bg = if *is_error { t.error_fg } else { t.accent };
+        let fg = Color32::WHITE;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("lvz-toast-overlay"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))
+            .constrain_to(screen)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(bg)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(text).size(12.5).strong().color(fg));
+                    });
+            });
     }
 
     fn render_log_drawer(&self, ctx: &egui::Context) {
@@ -3566,18 +5590,73 @@ impl eframe::App for ZaloNativeApp {
         self.drain_picker_results();
         self.drain_events(ctx);
 
+        if let Some((_, _, started)) = &self.toast {
+            if started.elapsed().as_secs_f32() >= 4.0 {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+        if let Some((_, started)) = &self.highlighted_msg {
+            if started.elapsed().as_secs_f32() >= 6.0 {
+                self.highlighted_msg = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+
         if ctx.input_mut(|i| {
             i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::T)
         }) {
             let next = self.theme.next();
             self.set_theme(ctx, next);
         }
-        if self.auth_phase == AuthPhase::Authenticated
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
-        {
-            self.show_chat_search = !self.show_chat_search;
-            if !self.show_chat_search {
-                self.chat_search_query.clear();
+        if self.auth_phase == AuthPhase::Authenticated {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+                self.show_global_search = !self.show_global_search;
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+                self.show_chat_search = !self.show_chat_search;
+                if !self.show_chat_search {
+                    self.chat_search_query.clear();
+                    self.chat_search_kind = None;
+                    self.chat_search_hits.clear();
+                    self.chat_search_index = 0;
+                    self.chat_search_loading = false;
+                }
+            }
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::I)) {
+                self.show_info_panel = !self.show_info_panel;
+                if self.show_info_panel {
+                    if let Some(conv) = self
+                        .selected_conv_id
+                        .as_ref()
+                        .and_then(|id| self.conversations.iter().find(|c| &c.id == id))
+                        .cloned()
+                    {
+                        self.load_active_info_tab(&conv, false);
+                    }
+                }
+            }
+            if self.lightbox.is_none()
+                && (self.map_modal.is_some()
+                    || self.forward_modal.is_some()
+                    || self.show_global_search
+                    || self.show_chat_search)
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                if self.map_modal.is_some() {
+                    self.map_modal = None;
+                } else if self.forward_modal.is_some() {
+                    self.forward_modal = None;
+                } else if self.show_global_search {
+                    self.show_global_search = false;
+                } else {
+                    self.show_chat_search = false;
+                    self.chat_search_query.clear();
+                    self.chat_search_kind = None;
+                    self.chat_search_hits.clear();
+                }
             }
         }
 
@@ -3592,6 +5671,15 @@ impl eframe::App for ZaloNativeApp {
             self.render_login_screen(ctx);
         }
 
+        if self.show_global_search {
+            self.render_global_search_modal(ctx);
+        }
+        if self.map_modal.is_some() {
+            self.render_map_modal(ctx);
+        }
+        if self.forward_modal.is_some() {
+            self.render_forward_modal(ctx);
+        }
         if self.lightbox.is_some() {
             self.render_image_lightbox(ctx);
         }
@@ -3601,6 +5689,7 @@ impl eframe::App for ZaloNativeApp {
         if self.show_theme_modal {
             self.render_theme_modal(ctx);
         }
+        self.render_toast_overlay(ctx);
     }
 }
 
@@ -3643,6 +5732,13 @@ fn paint_rail_icon_btn(
     let p = ui.painter();
 
     match icon {
+        RailIcon::Search => {
+            p.circle_stroke(c + Vec2::new(-2.0, -2.0), 6.5, stroke);
+            p.line_segment(
+                [c + Vec2::new(2.7, 2.7), c + Vec2::new(8.0, 8.0)],
+                Stroke::new(2.1_f32, fg),
+            );
+        }
         RailIcon::Chat => {
             let box_r = Rect::from_center_size(c + Vec2::new(0.0, -1.0), Vec2::new(18.0, 14.0));
             p.rect_stroke(box_r, CornerRadius::same(4), stroke, egui::StrokeKind::Middle);
@@ -3934,6 +6030,10 @@ struct ConvListRenderOutput {
     panel_rect: Rect,
     to_fetch_avatars: Vec<String>,
     clicked_conv: Option<String>,
+    open_global_search: bool,
+    toggle_pin: Option<(String, bool)>,
+    toggle_unread: Option<(String, bool)>,
+    open_info: Option<String>,
 }
 
 struct ChatHeaderActions {
@@ -3941,6 +6041,7 @@ struct ChatHeaderActions {
     full_resync: bool,
     test_notify: bool,
     toggle_search: bool,
+    toggle_info: bool,
     left_rect: Rect,
     right_rect: Rect,
 }
@@ -4027,6 +6128,10 @@ fn render_conv_list_side_panel(
 ) -> ConvListRenderOutput {
     let mut to_fetch_avatars: Vec<String> = Vec::new();
     let mut clicked_conv: Option<String> = None;
+    let mut open_global_search = false;
+    let mut toggle_pin: Option<(String, bool)> = None;
+    let mut toggle_unread: Option<(String, bool)> = None;
+    let mut open_info: Option<String> = None;
 
     let panel_resp = egui::SidePanel::left("zalo-conv-list")
         .default_width(300.0)
@@ -4039,16 +6144,34 @@ fn render_conv_list_side_panel(
                 .fill(t.sidebar_bg)
                 .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
-                    let search_w = ui.available_width().max(120.0);
-                    let search = egui::TextEdit::singleline(search_query)
-                        .hint_text("Tìm kiếm hội thoại...")
-                        .desired_width(search_w);
-                    ui.add(search);
-                    ui.add_space(8.0);
+                    let row_w = ui.available_width().max(120.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(row_w, 24.0),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            if ui
+                                .small_button("Tìm chung")
+                                .on_hover_text("Tìm tất cả tin nhắn, file, link & tra SĐT (Ctrl+K)")
+                                .clicked()
+                            {
+                                open_global_search = true;
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let search_w = ui.available_width().max(80.0);
+                                let search = egui::TextEdit::singleline(search_query)
+                                    .hint_text("Tìm hội thoại...")
+                                    .desired_width(search_w);
+                                ui.add(search);
+                            });
+                        },
+                    );
+                    ui.add_space(7.0);
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         ui.selectable_value(conv_filter, ConvFilter::All, "Tất cả");
-                        ui.selectable_value(conv_filter, ConvFilter::Friends, "Bạn bè");
+                        ui.selectable_value(conv_filter, ConvFilter::Friends, "Bạn");
                         ui.selectable_value(conv_filter, ConvFilter::Groups, "Nhóm");
+                        ui.selectable_value(conv_filter, ConvFilter::Unread, "Chưa đọc");
                     });
                 });
             ui.separator();
@@ -4060,6 +6183,7 @@ fn render_conv_list_side_panel(
                     ConvFilter::All => true,
                     ConvFilter::Friends => !c.is_group,
                     ConvFilter::Groups => c.is_group,
+                    ConvFilter::Unread => c.unread_count > 0,
                 })
                 .filter(|c| q.is_empty() || c.name.to_lowercase().contains(&q))
                 .collect();
@@ -4209,6 +6333,34 @@ fn render_conv_list_side_panel(
                         if resp.clicked() {
                             clicked_conv = Some(c.id.clone());
                         }
+                        resp.context_menu(|ui| {
+                            if ui
+                                .button(if c.is_pinned {
+                                    "Bỏ ghim hội thoại"
+                                } else {
+                                    "Ghim hội thoại"
+                                })
+                                .clicked()
+                            {
+                                toggle_pin = Some((c.id.clone(), !c.is_pinned));
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(if c.unread_count > 0 {
+                                    "Đánh dấu đã đọc"
+                                } else {
+                                    "Đánh dấu chưa đọc"
+                                })
+                                .clicked()
+                            {
+                                toggle_unread = Some((c.id.clone(), c.unread_count == 0));
+                                ui.close_menu();
+                            }
+                            if ui.button("Kho ảnh, file & thông tin").clicked() {
+                                open_info = Some(c.id.clone());
+                                ui.close_menu();
+                            }
+                        });
                     }
                 });
         });
@@ -4217,6 +6369,10 @@ fn render_conv_list_side_panel(
         panel_rect: panel_resp.response.rect,
         to_fetch_avatars,
         clicked_conv,
+        open_global_search,
+        toggle_pin,
+        toggle_unread,
+        open_info,
     }
 }
 
@@ -4229,6 +6385,7 @@ fn render_chat_header_bar(
     ws_status: &WsStatus,
     sync_status: &str,
     search_open: bool,
+    info_open: bool,
     t: ThemeSpec,
 ) -> ChatHeaderActions {
     let mut actions = ChatHeaderActions {
@@ -4236,6 +6393,7 @@ fn render_chat_header_bar(
         full_resync: false,
         test_notify: false,
         toggle_search: false,
+        toggle_info: false,
         left_rect: Rect::NOTHING,
         right_rect: Rect::NOTHING,
     };
@@ -4294,15 +6452,24 @@ fn render_chat_header_bar(
                         actions.full_resync = true;
                     }
 
-                    let tb_btn = ui
-                        .small_button("Test TB")
-                        .on_hover_text("Kiểm tra thông báo Windows + âm báo");
-                    track_right(tb_btn.rect);
-                    if tb_btn.clicked() {
-                        actions.test_notify = true;
+                    if header_w >= 640.0 {
+                        let tb_btn = ui
+                            .small_button("Test TB")
+                            .on_hover_text("Kiểm tra thông báo Windows + âm báo");
+                        track_right(tb_btn.rect);
+                        if tb_btn.clicked() {
+                            actions.test_notify = true;
+                        }
                     }
 
                     if selected.is_some() {
+                        let info_btn = ui
+                            .small_button(if info_open { "Đóng TT" } else { "Thông tin" })
+                            .on_hover_text("Kho ảnh, file, link, vị trí & thành viên (Ctrl+I)");
+                        track_right(info_btn.rect);
+                        if info_btn.clicked() {
+                            actions.toggle_info = true;
+                        }
                         let find_btn = ui
                             .small_button(if search_open { "Đóng tìm" } else { "Tìm" })
                             .on_hover_text("Tìm tin nhắn trong hội thoại này (Ctrl+F)");
@@ -4529,6 +6696,7 @@ mod tests {
                             &WsStatus::Connected,
                             "Realtime + Đã đồng bộ",
                             false,
+                            false,
                             t,
                         );
                         header_left = actions.left_rect;
@@ -4587,6 +6755,70 @@ mod tests {
             queued = out.to_fetch_avatars;
         });
         assert!(queued.is_empty(), "failed avatar should not be re-queued: {queued:?}");
+    }
+
+    #[test]
+    fn unread_filter_and_info_header_keep_layout_clean_at_960px() {
+        let ctx = egui::Context::default();
+        let mut convs = sample_conversations();
+        convs[0].unread_count = 0;
+        convs[1].unread_count = 3;
+        let avatar_textures = HashMap::new();
+        let failed_images = HashSet::new();
+        let t = ThemePreset::ObsidianPrism.spec();
+        let mut search = String::new();
+        let mut filter = ConvFilter::Unread;
+        let mut conv_rect = Rect::NOTHING;
+        let mut header_left = Rect::NOTHING;
+        let mut header_right = Rect::NOTHING;
+
+        for _ in 0..2 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 700.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw_input, |ctx| {
+                let _ = egui::SidePanel::left("zalo-nav-rail")
+                    .exact_width(64.0)
+                    .resizable(false)
+                    .show(ctx, |ui| ui.label("LVZ"));
+                let out = render_conv_list_side_panel(
+                    ctx,
+                    &mut search,
+                    &mut filter,
+                    &convs,
+                    Some(&convs[1].id),
+                    &avatar_textures,
+                    &failed_images,
+                    t,
+                );
+                conv_rect = out.panel_rect;
+                let _ = egui::CentralPanel::default().show(ctx, |ui| {
+                    let actions = render_chat_header_bar(
+                        ui,
+                        Some(&convs[1]),
+                        &avatar_textures,
+                        68.5,
+                        &WsStatus::Connected,
+                        "Realtime + Đã đồng bộ",
+                        false,
+                        true,
+                        t,
+                    );
+                    header_left = actions.left_rect;
+                    header_right = actions.right_rect;
+                });
+            });
+        }
+
+        assert!(
+            conv_rect.width() <= 301.0,
+            "unread pill expanded sidebar past 300px: {conv_rect:?}"
+        );
+        assert!(
+            header_left.max.x <= header_right.min.x + 1.0,
+            "info-open header left ({header_left:?}) overlapped right ({header_right:?})"
+        );
     }
 
     #[test]

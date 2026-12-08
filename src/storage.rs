@@ -1,9 +1,9 @@
 //! Minimal SQLite local cache (`data/zalo_native.db`) with safe non-destructive schema migrations.
 
-use crate::models::{ChatMessage, Conversation};
+use crate::models::{ChatMessage, ConvMediaKind, Conversation, GlobalSearchScope, SearchHit};
 use rusqlite::{params, Connection};
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Compares two Zalo server message IDs numerically when possible, treating empty/`"0"` as smallest.
@@ -186,9 +186,15 @@ impl Storage {
                 );
                 CREATE INDEX IF NOT EXISTS idx_msg_conv_ts ON messages(conv_id, timestamp_ms);
                 CREATE INDEX IF NOT EXISTS idx_msg_conv_sender ON messages(conv_id, sender_id);
+                CREATE INDEX IF NOT EXISTS idx_msg_conv_type_ts ON messages(conv_id, msg_type, timestamp_ms);
                 ",
             )
             .map_err(|e| format!("init schema: {e}"))?;
+
+        let _ = self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_msg_conv_type_ts ON messages(conv_id, msg_type, timestamp_ms)",
+            [],
+        );
 
         for stmt in [
             "ALTER TABLE conversations ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0",
@@ -995,23 +1001,7 @@ impl Storage {
             )
             .map_err(|e| format!("prep load_msg: {e}"))?;
         let rows = stmt
-            .query_map(params![conv_id, limit as i64], |r| {
-                Ok(ChatMessage {
-                    msg_id: r.get(0)?,
-                    cli_msg_id: r.get(1)?,
-                    conv_id: r.get(2)?,
-                    sender_id: r.get(3)?,
-                    sender_name: r.get(4)?,
-                    content: r.get(5)?,
-                    thumb_url: r.get(6)?,
-                    file_url: r.get(7)?,
-                    quote_preview: r.get(8)?,
-                    reactions: r.get(9)?,
-                    timestamp_ms: r.get(10)?,
-                    is_self: r.get::<_, i32>(11)? != 0,
-                    msg_type: r.get(12)?,
-                })
-            })
+            .query_map(params![conv_id, limit as i64], read_chat_message_row)
             .map_err(|e| format!("query msg: {e}"))?;
         let mut out = Vec::new();
         for m in rows.flatten() {
@@ -1020,12 +1010,408 @@ impl Storage {
         out.reverse();
         Ok(out)
     }
+
+    pub fn set_conversation_pinned(&self, conv_id: &str, pinned: bool) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE conversations SET is_pinned = ?2 WHERE id = ?1",
+                params![conv_id.trim(), if pinned { 1 } else { 0 }],
+            )
+            .map_err(|e| format!("set_conversation_pinned: {e}"))?;
+        Ok(())
+    }
+
+    pub fn set_conversation_manual_unread(&self, conv_id: &str, unread: bool) -> Result<(), String> {
+        let flag = if unread { 1 } else { 0 };
+        self.conn
+            .execute(
+                "UPDATE conversations
+                 SET manual_unread = ?2,
+                     unread_count = CASE
+                         WHEN ?2 != 0 AND unread_count = 0 THEN 1
+                         WHEN ?2 = 0 THEN 0
+                         ELSE unread_count
+                     END
+                 WHERE id = ?1",
+                params![conv_id.trim(), flag],
+            )
+            .map_err(|e| format!("set_conversation_manual_unread: {e}"))?;
+        Ok(())
+    }
+
+    pub fn ensure_direct_conversation(
+        &self,
+        uid: &str,
+        name: &str,
+        avatar_url: &str,
+    ) -> Result<Conversation, String> {
+        let u = uid.trim();
+        if u.is_empty() {
+            return Err("UID trống".to_string());
+        }
+        let clean_name = if name.trim().is_empty() { u } else { name.trim() };
+        self.update_conversation_profile(u, u, false, clean_name, avatar_url.trim())?;
+        self.get_conversation(u)
+            .ok_or_else(|| "Không tạo được hội thoại".to_string())
+    }
+
+    pub fn delete_message_local(&self, conv_id: &str, msg_id: &str, cli_msg_id: &str) -> bool {
+        let cid = conv_id.trim();
+        let mid = msg_id.trim();
+        let cli = cli_msg_id.trim();
+        if cid.is_empty() || (mid.is_empty() && cli.is_empty()) {
+            return false;
+        }
+        let deleted = if !mid.is_empty() && !cli.is_empty() {
+            self.conn
+                .execute(
+                    "DELETE FROM messages WHERE conv_id = ?1 AND (msg_id = ?2 OR cli_msg_id = ?3)",
+                    params![cid, mid, cli],
+                )
+                .unwrap_or(0)
+        } else if !mid.is_empty() {
+            self.conn
+                .execute(
+                    "DELETE FROM messages WHERE conv_id = ?1 AND msg_id = ?2",
+                    params![cid, mid],
+                )
+                .unwrap_or(0)
+        } else {
+            self.conn
+                .execute(
+                    "DELETE FROM messages WHERE conv_id = ?1 AND cli_msg_id = ?2",
+                    params![cid, cli],
+                )
+                .unwrap_or(0)
+        };
+        if deleted > 0 {
+            self.reconcile_conversation_timestamps();
+        }
+        deleted > 0
+    }
+
+    pub fn search_messages_in_conv(
+        &self,
+        conv_id: &str,
+        query: &str,
+        media_filter: Option<ConvMediaKind>,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>, String> {
+        let q = query.trim().to_lowercase();
+        let cap = limit.max(1);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                 FROM messages
+                 WHERE conv_id = ?1
+                 ORDER BY timestamp_ms DESC,
+                          CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
+                          msg_id DESC",
+            )
+            .map_err(|e| format!("prep search_in_conv: {e}"))?;
+        let mut rows = stmt
+            .query(params![conv_id.trim()])
+            .map_err(|e| format!("query search_in_conv: {e}"))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| format!("step search_in_conv: {e}"))? {
+            let Ok(m) = read_chat_message_row(row) else {
+                continue;
+            };
+            if let Some(kind) = media_filter {
+                if !msg_matches_media_kind(&m, kind) {
+                    continue;
+                }
+            }
+            if !q.is_empty() {
+                let matched = m.content.to_lowercase().contains(&q)
+                    || m.sender_name.to_lowercase().contains(&q)
+                    || m.file_url.to_lowercase().contains(&q);
+                if !matched {
+                    continue;
+                }
+            }
+            out.push(m);
+            if out.len() >= cap {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn search_global(
+        &self,
+        query: &str,
+        scope: GlobalSearchScope,
+        limit: usize,
+    ) -> Result<(Vec<Conversation>, Vec<SearchHit>), String> {
+        let q = query.trim().to_lowercase();
+        let cap = limit.max(1);
+        let mut matched_convs = Vec::new();
+
+        if matches!(scope, GlobalSearchScope::All | GlobalSearchScope::Conversations) && !q.is_empty()
+        {
+            for conv in self.load_conversations()? {
+                if conv.name.to_lowercase().contains(&q) || conv.peer_id.to_lowercase().contains(&q) {
+                    matched_convs.push(conv);
+                    if matched_convs.len() >= cap.min(30) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if scope == GlobalSearchScope::Conversations {
+            return Ok((matched_convs, Vec::new()));
+        }
+        if q.is_empty() && !matches!(scope, GlobalSearchScope::Files | GlobalSearchScope::Links) {
+            return Ok((matched_convs, Vec::new()));
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT m.msg_id, m.cli_msg_id, m.conv_id, m.sender_id, m.sender_name, m.content,
+                        m.thumb_url, m.file_url, m.quote_preview, m.reactions, m.timestamp_ms, m.is_self, m.msg_type,
+                        COALESCE(NULLIF(c.name, ''), m.conv_id) AS conv_name,
+                        COALESCE(c.is_group, 0) AS is_group
+                 FROM messages m
+                 LEFT JOIN conversations c ON c.id = m.conv_id
+                 ORDER BY m.timestamp_ms DESC,
+                          CASE WHEN m.msg_id != '' AND m.msg_id NOT GLOB '*[^0-9]*' THEN CAST(m.msg_id AS INTEGER) ELSE 0 END DESC,
+                          m.msg_id DESC",
+            )
+            .map_err(|e| format!("prep search_global: {e}"))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| format!("query search_global: {e}"))?;
+        let mut hits = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| format!("step search_global: {e}"))? {
+            let Ok(msg) = read_chat_message_row(row) else {
+                continue;
+            };
+            match scope {
+                GlobalSearchScope::Files => {
+                    if !msg_matches_media_kind(&msg, ConvMediaKind::File) {
+                        continue;
+                    }
+                }
+                GlobalSearchScope::Links => {
+                    if !msg_matches_media_kind(&msg, ConvMediaKind::Link) {
+                        continue;
+                    }
+                }
+                GlobalSearchScope::Messages | GlobalSearchScope::All => {}
+                GlobalSearchScope::Conversations => break,
+            }
+            let conv_name: String = row.get(13).unwrap_or_else(|_| msg.conv_id.clone());
+            let is_group = row.get::<_, i32>(14).unwrap_or(0) != 0;
+            if !q.is_empty() {
+                let matched = msg.content.to_lowercase().contains(&q)
+                    || msg.sender_name.to_lowercase().contains(&q)
+                    || msg.file_url.to_lowercase().contains(&q);
+                if !matched {
+                    continue;
+                }
+            }
+            hits.push(SearchHit {
+                conv_id: msg.conv_id.clone(),
+                conv_name,
+                is_group,
+                msg,
+            });
+            if hits.len() >= cap {
+                break;
+            }
+        }
+        Ok((matched_convs, hits))
+    }
+
+    pub fn load_messages_around(
+        &self,
+        conv_id: &str,
+        target_msg_id: &str,
+        target_ts: i64,
+        half_window: usize,
+    ) -> Result<Vec<ChatMessage>, String> {
+        let cid = conv_id.trim();
+        let half = half_window.max(1) as i64;
+        let resolved_ts = if target_ts > 0 {
+            target_ts
+        } else {
+            self.get_message(cid, target_msg_id)
+                .map(|m| m.timestamp_ms)
+                .unwrap_or(0)
+        };
+
+        let mut before_stmt = self
+            .conn
+            .prepare(
+                "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                 FROM messages
+                 WHERE conv_id = ?1 AND timestamp_ms <= ?2
+                 ORDER BY timestamp_ms DESC,
+                          CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
+                          msg_id DESC
+                 LIMIT ?3",
+            )
+            .map_err(|e| format!("prep load_around_before: {e}"))?;
+        let mut combined = Vec::new();
+        let mut seen = HashSet::new();
+
+        for m in before_stmt
+            .query_map(params![cid, resolved_ts, half], read_chat_message_row)
+            .map_err(|e| format!("query load_around_before: {e}"))?
+            .flatten()
+        {
+            if seen.insert(m.msg_id.clone()) {
+                combined.push(m);
+            }
+        }
+
+        let mut after_stmt = self
+            .conn
+            .prepare(
+                "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                 FROM messages
+                 WHERE conv_id = ?1 AND timestamp_ms > ?2
+                 ORDER BY timestamp_ms ASC,
+                          CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END ASC,
+                          msg_id ASC
+                 LIMIT ?3",
+            )
+            .map_err(|e| format!("prep load_around_after: {e}"))?;
+        for m in after_stmt
+            .query_map(params![cid, resolved_ts, half], read_chat_message_row)
+            .map_err(|e| format!("query load_around_after: {e}"))?
+            .flatten()
+        {
+            if seen.insert(m.msg_id.clone()) {
+                combined.push(m);
+            }
+        }
+
+        if !target_msg_id.trim().is_empty() && !seen.contains(target_msg_id.trim()) {
+            if let Some(target_msg) = self.get_message(cid, target_msg_id) {
+                combined.push(target_msg);
+            }
+        }
+
+        combined.sort_by(|a, b| {
+            a.timestamp_ms
+                .cmp(&b.timestamp_ms)
+                .then_with(|| compare_zalo_msg_id(&a.msg_id, &b.msg_id))
+        });
+        Ok(combined)
+    }
+
+    pub fn load_conv_media(
+        &self,
+        conv_id: &str,
+        kind: ConvMediaKind,
+        limit: usize,
+    ) -> Result<Vec<ChatMessage>, String> {
+        let cap = limit.max(1);
+        let sql = match kind {
+            ConvMediaKind::PhotoVideo => {
+                "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                 FROM messages
+                 WHERE conv_id = ?1 AND msg_type IN ('chat.photo', 'chat.doodle', 'chat.gif', 'chat.video.msg', 'chat.video.live.msg')
+                 ORDER BY timestamp_ms DESC,
+                          CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
+                          msg_id DESC"
+            }
+            ConvMediaKind::File => {
+                "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                 FROM messages
+                 WHERE conv_id = ?1 AND msg_type = 'share.file'
+                 ORDER BY timestamp_ms DESC,
+                          CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
+                          msg_id DESC"
+            }
+            ConvMediaKind::Link | ConvMediaKind::Location => {
+                "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                 FROM messages
+                 WHERE conv_id = ?1
+                 ORDER BY timestamp_ms DESC,
+                          CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
+                          msg_id DESC"
+            }
+        };
+        let mut stmt = self
+            .conn
+            .prepare(sql)
+            .map_err(|e| format!("prep load_conv_media: {e}"))?;
+        let mut rows = stmt
+            .query(params![conv_id.trim()])
+            .map_err(|e| format!("query load_conv_media: {e}"))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| format!("step load_conv_media: {e}"))? {
+            let Ok(m) = read_chat_message_row(row) else {
+                continue;
+            };
+            if msg_matches_media_kind(&m, kind) {
+                out.push(m);
+                if out.len() >= cap {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn read_chat_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage> {
+    Ok(ChatMessage {
+        msg_id: r.get(0)?,
+        cli_msg_id: r.get(1)?,
+        conv_id: r.get(2)?,
+        sender_id: r.get(3)?,
+        sender_name: r.get(4)?,
+        content: r.get(5)?,
+        thumb_url: r.get(6)?,
+        file_url: r.get(7)?,
+        quote_preview: r.get(8)?,
+        reactions: r.get(9)?,
+        timestamp_ms: r.get(10)?,
+        is_self: r.get::<_, i32>(11)? != 0,
+        msg_type: r.get(12)?,
+    })
+}
+
+pub fn msg_matches_media_kind(m: &ChatMessage, kind: ConvMediaKind) -> bool {
+    match kind {
+        ConvMediaKind::PhotoVideo => matches!(
+            m.msg_type.as_str(),
+            "chat.photo" | "chat.doodle" | "chat.gif" | "chat.video.msg" | "chat.video.live.msg"
+        ),
+        ConvMediaKind::File => m.msg_type == "share.file",
+        ConvMediaKind::Location => {
+            m.msg_type == "chat.location.new"
+                || crate::map_view::extract_map_coords(&m.msg_type, &m.content, &m.file_url)
+                    .is_some()
+        }
+        ConvMediaKind::Link => {
+            let is_loc = m.msg_type == "chat.location.new"
+                || crate::map_view::extract_map_coords(&m.msg_type, &m.content, &m.file_url)
+                    .is_some();
+            if is_loc {
+                return false;
+            }
+            m.msg_type == "chat.recommended"
+                || (m.msg_type == "webchat"
+                    && (m.file_url.starts_with("https://")
+                        || m.file_url.starts_with("http://")
+                        || m.content.contains("https://")
+                        || m.content.contains("http://")))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{sanitize_profile_name, Storage};
-    use crate::models::{ChatMessage, Conversation};
+    use crate::models::{ChatMessage, ConvMediaKind, Conversation, GlobalSearchScope};
     use std::path::Path;
 
     #[test]
@@ -1509,5 +1895,190 @@ mod tests {
             .map(|m| m.msg_id)
             .collect();
         assert_eq!(loaded, vec!["9abc", "20", "100"]);
+    }
+
+    #[test]
+    fn search_in_conv_and_global_support_vietnamese_unicode_and_media_filters() {
+        let mut st = Storage::open_in_memory().expect("in-memory sqlite");
+        st.upsert_conversations(&[
+            Conversation {
+                id: "u1".to_string(),
+                peer_id: "u1".to_string(),
+                name: "Đỗ Minh Khôi".to_string(),
+                is_group: false,
+                is_pinned: false,
+                last_message: String::new(),
+                last_ts: 1000,
+                unread_count: 0,
+                avatar_url: String::new(),
+            },
+            Conversation {
+                id: "g2".to_string(),
+                peer_id: "2".to_string(),
+                name: "Nhóm Tài Liệu".to_string(),
+                is_group: true,
+                is_pinned: false,
+                last_message: String::new(),
+                last_ts: 2000,
+                unread_count: 0,
+                avatar_url: String::new(),
+            },
+        ])
+        .unwrap();
+
+        let make_msg = |mid: &str, cid: &str, mtype: &str, content: &str, file_url: &str, ts: i64| ChatMessage {
+            msg_id: mid.to_string(),
+            cli_msg_id: mid.to_string(),
+            conv_id: cid.to_string(),
+            sender_id: "1".to_string(),
+            sender_name: "Đạt".to_string(),
+            content: content.to_string(),
+            thumb_url: String::new(),
+            file_url: file_url.to_string(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: ts,
+            is_self: false,
+            msg_type: mtype.to_string(),
+        };
+
+        st.insert_messages_batch(&[
+            make_msg("1", "u1", "webchat", "Họp ĐẠI HỘI ngày mai", "", 1000),
+            make_msg("2", "u1", "share.file", "[File] Đề án 2026.pdf (1.2 MB)", "https://cdn.example/dean.pdf", 2000),
+            make_msg("3", "g2", "chat.recommended", "Bài viết hay\n──\nGitHub", "https://github.com/xomno01/LVZ", 3000),
+            make_msg("4", "g2", "chat.location.new", "[Vị trí] Đầm Sen", "https://maps.google.com/?q=10.768,106.636", 4000),
+        ])
+        .unwrap();
+
+        // Case-insensitive Vietnamese Unicode match in-conv ("đại hội" matches "ĐẠI HỘI")
+        let in_hits = st.search_messages_in_conv("u1", "đại hội", None, 50).unwrap();
+        assert_eq!(in_hits.len(), 1);
+        assert_eq!(in_hits[0].msg_id, "1");
+
+        // In-conv search with media filter
+        let in_file = st
+            .search_messages_in_conv("u1", "đề án", Some(ConvMediaKind::File), 50)
+            .unwrap();
+        assert_eq!(in_file.len(), 1);
+        assert_eq!(in_file[0].msg_id, "2");
+
+        // Global search matches convs + messages with Vietnamese Unicode without flooding hits by conv title
+        let (convs, hits) = st.search_global("đỗ minh", GlobalSearchScope::All, 50).unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].id, "u1");
+        assert!(hits.is_empty());
+
+        let (_, msg_hits) = st.search_global("đại hội", GlobalSearchScope::Messages, 50).unwrap();
+        assert_eq!(msg_hits.len(), 1);
+        assert_eq!(msg_hits[0].msg.msg_id, "1");
+
+        let (_, link_hits) = st.search_global("", GlobalSearchScope::Links, 50).unwrap();
+        assert_eq!(link_hits.len(), 1);
+        assert_eq!(link_hits[0].msg.msg_id, "3");
+    }
+
+    #[test]
+    fn load_messages_around_centers_target_in_large_history() {
+        let mut st = Storage::open_in_memory().expect("in-memory sqlite");
+        let mut batch = Vec::new();
+        for i in 1..=200i64 {
+            batch.push(ChatMessage {
+                msg_id: i.to_string(),
+                cli_msg_id: i.to_string(),
+                conv_id: "u1".to_string(),
+                sender_id: "u1".to_string(),
+                sender_name: "U".to_string(),
+                content: format!("msg {i}"),
+                thumb_url: String::new(),
+                file_url: String::new(),
+                quote_preview: String::new(),
+                reactions: String::new(),
+                timestamp_ms: i * 1000,
+                is_self: false,
+                msg_type: "webchat".to_string(),
+            });
+        }
+        st.insert_messages_batch(&batch).unwrap();
+
+        let window = st.load_messages_around("u1", "50", 50_000, 10).unwrap();
+        assert!(!window.is_empty());
+        assert_eq!(window.first().unwrap().msg_id, "41");
+        assert_eq!(window.last().unwrap().msg_id, "60");
+        assert!(window.iter().any(|m| m.msg_id == "50"));
+    }
+
+    #[test]
+    fn load_conv_media_separates_photo_video_file_link_location() {
+        let mut st = Storage::open_in_memory().expect("in-memory sqlite");
+        let mk = |mid: &str, mtype: &str, content: &str, file_url: &str, ts: i64| ChatMessage {
+            msg_id: mid.to_string(),
+            cli_msg_id: mid.to_string(),
+            conv_id: "g9".to_string(),
+            sender_id: "1".to_string(),
+            sender_name: "U".to_string(),
+            content: content.to_string(),
+            thumb_url: String::new(),
+            file_url: file_url.to_string(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: ts,
+            is_self: false,
+            msg_type: mtype.to_string(),
+        };
+        st.insert_messages_batch(&[
+            mk("1", "chat.photo", "[Hình ảnh]", "https://cdn/1.jpg", 100),
+            mk("2", "chat.video.msg", "[Video]", "https://cdn/2.mp4", 200),
+            mk("3", "share.file", "[File] spec.zip", "https://cdn/3.zip", 300),
+            mk("4", "chat.recommended", "Rust", "https://rust-lang.org", 400),
+            mk("5", "chat.location.new", "[Vị trí] Dinh Độc Lập", "https://maps.google.com/?q=10.777,106.695", 500),
+            mk("6", "chat.recommended", "Điểm hẹn\n──\nGoogle Maps", "https://maps.google.com/?q=21.028,105.854", 600),
+        ])
+        .unwrap();
+
+        assert_eq!(st.load_conv_media("g9", ConvMediaKind::PhotoVideo, 50).unwrap().len(), 2);
+        assert_eq!(st.load_conv_media("g9", ConvMediaKind::File, 50).unwrap().len(), 1);
+        // Message 6 is a Google Maps link card -> classified under Location, NOT generic Link
+        let links = st.load_conv_media("g9", ConvMediaKind::Link, 50).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].msg_id, "4");
+        let locs = st.load_conv_media("g9", ConvMediaKind::Location, 50).unwrap();
+        assert_eq!(locs.len(), 2);
+    }
+
+    #[test]
+    fn delete_pin_and_unread_mutations_persist_cleanly() {
+        let st = Storage::open_in_memory().expect("in-memory sqlite");
+        let c = st
+            .ensure_direct_conversation("u77", "Minh", "https://avt/u77.jpg")
+            .unwrap();
+        assert_eq!(c.id, "u77");
+        assert!(!c.is_pinned);
+
+        st.set_conversation_pinned("u77", true).unwrap();
+        st.set_conversation_manual_unread("u77", true).unwrap();
+        let updated = st.get_conversation("u77").unwrap();
+        assert!(updated.is_pinned);
+        assert_eq!(updated.unread_count, 1);
+
+        st.insert_message(&ChatMessage {
+            msg_id: "10".to_string(),
+            cli_msg_id: "10".to_string(),
+            conv_id: "u77".to_string(),
+            sender_id: "u77".to_string(),
+            sender_name: "Minh".to_string(),
+            content: "Hello".to_string(),
+            thumb_url: String::new(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1000,
+            is_self: false,
+            msg_type: "webchat".to_string(),
+        })
+        .unwrap();
+        st.reconcile_conversation_timestamps();
+        assert!(st.delete_message_local("u77", "10", "10"));
+        assert!(st.get_message("u77", "10").is_none());
+        assert_eq!(st.get_conversation("u77").unwrap().last_message, "");
     }
 }

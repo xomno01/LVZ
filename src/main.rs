@@ -3,6 +3,7 @@
 
 mod config;
 mod crypto;
+mod map_view;
 mod mobile_sync;
 mod models;
 mod protocol;

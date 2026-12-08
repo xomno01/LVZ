@@ -82,6 +82,55 @@ pub struct StickerItem {
     pub duration_ms: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConvMediaKind {
+    PhotoVideo,
+    File,
+    Link,
+    Location,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalSearchScope {
+    All,
+    Conversations,
+    Messages,
+    Files,
+    Links,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub conv_id: String,
+    pub conv_name: String,
+    pub is_group: bool,
+    pub msg: ChatMessage,
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupMemberItem {
+    pub uid: String,
+    pub name: String,
+    pub avatar_url: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PhoneLookupUser {
+    pub uid: String,
+    pub display_name: String,
+    pub avatar_url: String,
+    pub status: String,
+    pub phone: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlaceHit {
+    pub display_name: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WsStatus {
     Disconnected,
@@ -202,6 +251,77 @@ pub enum UiCommand {
     MarkRead {
         conv_id: String,
     },
+    SearchInConversation {
+        conv_id: String,
+        query: String,
+        media_filter: Option<ConvMediaKind>,
+    },
+    SearchGlobal {
+        query: String,
+        scope: GlobalSearchScope,
+    },
+    LoadMessagesAround {
+        conv_id: String,
+        target_msg_id: String,
+        target_ts: i64,
+    },
+    LoadLatestMessages {
+        conv_id: String,
+    },
+    LoadConversationMedia {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        kind: ConvMediaKind,
+        fetch_remote: bool,
+    },
+    LoadGroupMembers {
+        conv_id: String,
+        peer_id: String,
+    },
+    TogglePinConversation {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        pin: bool,
+    },
+    ToggleMarkUnread {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        mark_unread: bool,
+    },
+    DeleteMessageOnlyMe {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        msg: Box<ChatMessage>,
+    },
+    ForwardMessage {
+        target_conv_id: String,
+        target_peer_id: String,
+        target_is_group: bool,
+        msg: Box<ChatMessage>,
+    },
+    LookupUserByPhone {
+        phone: String,
+    },
+    OpenDirectChatWithUser {
+        uid: String,
+        display_name: String,
+        avatar_url: String,
+    },
+    SearchMapPlaces {
+        query: String,
+    },
+    SendLocation {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        lat: f64,
+        lon: f64,
+        label: String,
+    },
     Logout,
 }
 
@@ -279,6 +399,50 @@ pub enum AppEvent {
     StickerPackLoaded {
         cate_id: i64,
         items: Vec<StickerItem>,
+    },
+    InChatSearchResults {
+        conv_id: String,
+        query: String,
+        hits: Vec<ChatMessage>,
+    },
+    GlobalSearchResults {
+        query: String,
+        convs: Vec<Conversation>,
+        hits: Vec<SearchHit>,
+    },
+    MessagesLoadedAround {
+        conv_id: String,
+        messages: Vec<ChatMessage>,
+        target_msg_id: String,
+    },
+    ConversationMediaLoaded {
+        conv_id: String,
+        kind: ConvMediaKind,
+        items: Vec<ChatMessage>,
+        total_in_conv: usize,
+    },
+    GroupMembersLoaded {
+        conv_id: String,
+        total_members: usize,
+        members: Vec<GroupMemberItem>,
+    },
+    PhoneLookupResult {
+        #[allow(dead_code)]
+        phone: String,
+        result: Result<PhoneLookupUser, String>,
+    },
+    MapPlacesLoaded {
+        #[allow(dead_code)]
+        query: String,
+        places: Result<Vec<PlaceHit>, String>,
+    },
+    MessageRemoved {
+        conv_id: String,
+        msg_id: String,
+    },
+    ToastNotice {
+        message: String,
+        is_error: bool,
     },
     WsStatusChanged(WsStatus),
     LoggedOut,

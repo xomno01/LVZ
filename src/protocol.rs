@@ -12,9 +12,9 @@
 use crate::config::{
     ws_cmd::{self, NONE_IDS_QUEUES},
     ws_sub, API_TYPE, API_VERSION, AUTH_DOMAIN, DEFAULT_CHAT_DOMAIN, DEFAULT_CONVERSATION_DOMAIN,
-    DEFAULT_FILE_DOMAIN, DEFAULT_GROUP_CLOUD_DOMAIN, DEFAULT_GROUP_DOMAIN, DEFAULT_LABEL_DOMAIN,
-    DEFAULT_MEDIA_STORE_DOMAIN, DEFAULT_PROFILE_DOMAIN, DEFAULT_REACTION_DOMAIN,
-    DEFAULT_STICKER_DOMAIN, USER_AGENT,
+    DEFAULT_FILE_DOMAIN, DEFAULT_FRIEND_DOMAIN, DEFAULT_GROUP_CLOUD_DOMAIN, DEFAULT_GROUP_DOMAIN,
+    DEFAULT_LABEL_DOMAIN, DEFAULT_MEDIA_STORE_DOMAIN, DEFAULT_MEDIA_STORE_SEND2ME_DOMAIN,
+    DEFAULT_PROFILE_DOMAIN, DEFAULT_REACTION_DOMAIN, DEFAULT_STICKER_DOMAIN, USER_AGENT,
 };
 use crate::crypto::{
     random_hex, session_decode_aes, session_encode_aes, ws_build_frame,
@@ -26,8 +26,8 @@ use crate::mobile_sync::{
     ZNoiseMap,
 };
 use crate::models::{
-    AppEvent, AuthPhase, ChatMessage, Conversation, QrData, SessionInfo, StickerItem, UiCommand,
-    WsStatus,
+    AppEvent, AuthPhase, ChatMessage, ConvMediaKind, Conversation,
+    GroupMemberItem, PhoneLookupUser, QrData, SessionInfo, StickerItem, UiCommand, WsStatus,
 };
 use crate::storage::{compare_zalo_msg_id, Storage};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -901,6 +901,7 @@ impl AsyncFileWaiterHub {
 #[derive(Clone)]
 struct WorkerDeps {
     http: reqwest::Client,
+    public_http: reqwest::Client,
     storage: Arc<Mutex<Storage>>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
     repaint: Arc<dyn Fn() + Send + Sync>,
@@ -922,6 +923,7 @@ impl WorkerDeps {
 
 struct WorkerCtx {
     http: reqwest::Client,
+    public_http: reqwest::Client,
     cookie_jar: Arc<reqwest::cookie::Jar>,
     storage: Arc<Mutex<Storage>>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
@@ -949,6 +951,7 @@ impl WorkerCtx {
     fn deps(&self) -> WorkerDeps {
         WorkerDeps {
             http: self.http.clone(),
+            public_http: self.public_http.clone(),
             storage: self.storage.clone(),
             event_tx: self.event_tx.clone(),
             repaint: self.repaint.clone(),
@@ -1028,10 +1031,26 @@ async fn worker_main(
         .build()
         .expect("reqwest client build");
 
+    let mut pub_headers = reqwest::header::HeaderMap::new();
+    pub_headers.insert(
+        reqwest::header::USER_AGENT,
+        reqwest::header::HeaderValue::from_static(
+            "LVZ/0.7.0 (Native Windows Desktop Client; +https://github.com/xomno01/LVZ)",
+        ),
+    );
+    let public_http = apply_env_root_cert(
+        reqwest::Client::builder()
+            .default_headers(pub_headers)
+            .timeout(Duration::from_secs(15)),
+    )
+    .build()
+    .expect("public reqwest client build");
+
     let _ = std::fs::write(log_file_path(), "");
 
     let mut ctx = WorkerCtx {
         http,
+        public_http,
         cookie_jar,
         storage: Arc::new(Mutex::new(storage)),
         event_tx,
@@ -1310,6 +1329,200 @@ async fn worker_main(
                             }
                         }
                     }
+                    UiCommand::SearchInConversation { conv_id, query, media_filter } => {
+                        let storage = ctx.storage.clone();
+                        let event_tx = ctx.event_tx.clone();
+                        let repaint = ctx.repaint.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let hits = if let Ok(st) = storage.lock() {
+                                st.search_messages_in_conv(&conv_id, &query, media_filter, 200)
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            let _ = event_tx.send(AppEvent::InChatSearchResults {
+                                conv_id,
+                                query,
+                                hits,
+                            });
+                            (repaint)();
+                        });
+                    }
+                    UiCommand::SearchGlobal { query, scope } => {
+                        let storage = ctx.storage.clone();
+                        let event_tx = ctx.event_tx.clone();
+                        let repaint = ctx.repaint.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let (convs, hits) = if let Ok(st) = storage.lock() {
+                                st.search_global(&query, scope, 120).unwrap_or_default()
+                            } else {
+                                (Vec::new(), Vec::new())
+                            };
+                            let _ = event_tx.send(AppEvent::GlobalSearchResults {
+                                query,
+                                convs,
+                                hits,
+                            });
+                            (repaint)();
+                        });
+                    }
+                    UiCommand::LoadMessagesAround { conv_id, target_msg_id, target_ts } => {
+                        let storage = ctx.storage.clone();
+                        let event_tx = ctx.event_tx.clone();
+                        let repaint = ctx.repaint.clone();
+                        let itx = internal_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Ok(st) = storage.lock() {
+                                if let Ok(msgs) = st.load_messages_around(&conv_id, &target_msg_id, target_ts, 150) {
+                                    let mut to_resolve = Vec::new();
+                                    for m in &msgs {
+                                        if m.msg_type == "chat.sticker" && !m.thumb_url.contains("#frames=") {
+                                            if let Some(sid) = extract_sticker_id_from_url(&m.thumb_url) {
+                                                to_resolve.push((m.conv_id.clone(), m.msg_id.clone(), sid));
+                                            }
+                                        }
+                                    }
+                                    if !to_resolve.is_empty() {
+                                        let _ = itx.send(InternalMsg::StickersDiscovered(to_resolve));
+                                    }
+                                    let _ = event_tx.send(AppEvent::MessagesLoadedAround {
+                                        conv_id,
+                                        messages: msgs,
+                                        target_msg_id,
+                                    });
+                                    (repaint)();
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::LoadLatestMessages { conv_id } => {
+                        let storage = ctx.storage.clone();
+                        let event_tx = ctx.event_tx.clone();
+                        let repaint = ctx.repaint.clone();
+                        let itx = internal_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Ok(st) = storage.lock() {
+                                if let Ok(msgs) = st.load_messages(&conv_id, 500) {
+                                    let mut to_resolve = Vec::new();
+                                    for m in &msgs {
+                                        if m.msg_type == "chat.sticker" && !m.thumb_url.contains("#frames=") {
+                                            if let Some(sid) = extract_sticker_id_from_url(&m.thumb_url) {
+                                                to_resolve.push((m.conv_id.clone(), m.msg_id.clone(), sid));
+                                            }
+                                        }
+                                    }
+                                    if !to_resolve.is_empty() {
+                                        let _ = itx.send(InternalMsg::StickersDiscovered(to_resolve));
+                                    }
+                                    let _ = event_tx.send(AppEvent::MessagesLoaded {
+                                        conv_id,
+                                        messages: msgs,
+                                    });
+                                    (repaint)();
+                                }
+                            }
+                        });
+                    }
+                    UiCommand::LoadConversationMedia { conv_id, peer_id, is_group, kind, fetch_remote } => {
+                        let deps = ctx.deps();
+                        let sess = ctx.session.clone();
+                        tokio::spawn(async move {
+                            handle_load_conversation_media(deps, sess, conv_id, peer_id, is_group, kind, fetch_remote).await;
+                        });
+                    }
+                    UiCommand::LoadGroupMembers { conv_id, peer_id } => {
+                        if let Some(sess) = ctx.session.clone() {
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_load_group_members(deps, sess, conv_id, peer_id).await;
+                            });
+                        }
+                    }
+                    UiCommand::TogglePinConversation { conv_id, peer_id, is_group, pin } => {
+                        if let Some(sess) = ctx.session.clone() {
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_toggle_pin_conversation(deps, sess, conv_id, peer_id, is_group, pin).await;
+                            });
+                        }
+                    }
+                    UiCommand::ToggleMarkUnread { conv_id, peer_id, is_group, mark_unread } => {
+                        if let Some(sess) = ctx.session.clone() {
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_toggle_mark_unread(deps, sess, conv_id, peer_id, is_group, mark_unread).await;
+                            });
+                        }
+                    }
+                    UiCommand::DeleteMessageOnlyMe { conv_id, peer_id, is_group, msg } => {
+                        if let Some(sess) = ctx.session.clone() {
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_delete_message_only_me(deps, sess, conv_id, peer_id, is_group, *msg).await;
+                            });
+                        }
+                    }
+                    UiCommand::ForwardMessage { target_conv_id, target_peer_id, target_is_group, msg } => {
+                        if let Some(sess) = ctx.session.clone() {
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_forward_message(deps, sess, target_conv_id, target_peer_id, target_is_group, *msg).await;
+                            });
+                        }
+                    }
+                    UiCommand::LookupUserByPhone { phone } => {
+                        if let Some(sess) = ctx.session.clone() {
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_lookup_user_by_phone(deps, sess, phone).await;
+                            });
+                        } else {
+                            ctx.emit(AppEvent::PhoneLookupResult {
+                                phone,
+                                result: Err("Cần đăng nhập để tra cứu số điện thoại.".to_string()),
+                            });
+                        }
+                    }
+                    UiCommand::OpenDirectChatWithUser { uid, display_name, avatar_url } => {
+                        if let Ok(st) = ctx.storage.lock() {
+                            match st.ensure_direct_conversation(&uid, &display_name, &avatar_url) {
+                                Ok(conv) => {
+                                    let cid = conv.id.clone();
+                                    let msgs = st.load_messages(&cid, 500).unwrap_or_default();
+                                    if let Ok(convs) = st.load_conversations() {
+                                        ctx.emit(AppEvent::ConversationsLoaded(convs));
+                                    }
+                                    ctx.emit(AppEvent::MessagesLoaded {
+                                        conv_id: cid,
+                                        messages: msgs,
+                                    });
+                                }
+                                Err(e) => {
+                                    ctx.emit(AppEvent::ToastNotice {
+                                        message: format!("Không mở được hội thoại: {e}"),
+                                        is_error: true,
+                                    });
+                                }
+                            }
+                        }
+                        if !avatar_url.is_empty() {
+                            spawn_image_fetch(&ctx.deps(), avatar_url, true);
+                        }
+                    }
+                    UiCommand::SearchMapPlaces { query } => {
+                        let deps = ctx.deps();
+                        tokio::spawn(async move {
+                            handle_search_map_places(deps, query).await;
+                        });
+                    }
+                    UiCommand::SendLocation { conv_id, peer_id, is_group, lat, lon, label } => {
+                        if let Some(sess) = ctx.session.clone() {
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_send_location(deps, sess, conv_id, peer_id, is_group, lat, lon, label).await;
+                            });
+                        }
+                    }
                     UiCommand::Logout => {
                         ctx.cancel_qr();
                         ctx.cancel_ws();
@@ -1539,7 +1752,11 @@ fn spawn_image_fetch(deps: &WorkerDeps, url: String, is_avatar: bool) {
         }
     }
 
-    let http = deps.http.clone();
+    let client = if clean.starts_with("https://tile.openstreetmap.org/") {
+        deps.public_http.clone()
+    } else {
+        deps.http.clone()
+    };
     let sem = deps.img_sem.clone();
     let event_tx = deps.event_tx.clone();
     let repaint = deps.repaint.clone();
@@ -1547,7 +1764,7 @@ fn spawn_image_fetch(deps: &WorkerDeps, url: String, is_avatar: bool) {
 
     tokio::spawn(async move {
         let _permit = sem.acquire_owned().await;
-        match load_or_fetch_image(&http, &clean, is_avatar).await {
+        match load_or_fetch_image(&client, &clean, is_avatar).await {
             Ok((w, h, rgba)) => {
                 let _ = event_tx.send(AppEvent::ImageReady {
                     url: clean.clone(),
@@ -1715,12 +1932,15 @@ async fn load_or_fetch_image(
     is_avatar: bool,
 ) -> Result<(usize, usize, Vec<u8>), String> {
     let (http_url, frames, _) = parse_sprite_meta(url);
+    let is_osm_tile = http_url.starts_with("https://tile.openstreetmap.org/");
     let cache_dir = Storage::data_dir().join("avatars");
     let hash = format!("{:x}", Md5::digest(url.as_bytes()));
     let suffix = if is_avatar {
         "a64"
     } else if frames > 1 {
         "sp"
+    } else if is_osm_tile {
+        "osm"
     } else {
         "m260"
     };
@@ -1752,6 +1972,13 @@ async fn load_or_fetch_image(
             make_circular_avatar_rgba(dyn_img, 64)
         } else if frames > 1 {
             resize_sprite_rgba(dyn_img, frames)
+        } else if is_osm_tile {
+            let rgba_img = dyn_img.to_rgba8();
+            (
+                rgba_img.width() as usize,
+                rgba_img.height() as usize,
+                rgba_img.into_raw(),
+            )
         } else {
             resize_media_rgba(dyn_img, 260)
         }
@@ -3744,27 +3971,44 @@ async fn fetch_group_mediastore_preview(
     Ok(msgs)
 }
 
-async fn fetch_group_mediastore_list_all(
+async fn fetch_mediastore_list_pages(
     http: &reqwest::Client,
     session: &SessionInfo,
     conv_id: &str,
     peer_id: &str,
+    is_send2me: bool,
     max_pages: usize,
 ) -> Result<Vec<ChatMessage>, String> {
-    let domain = session.domain_for("media_store", DEFAULT_MEDIA_STORE_DOMAIN);
-    let clean_id = peer_id.trim_start_matches('g');
-    let url = format!("{domain}/api/mediastore/list");
+    let (domain, url, clean_id) = if is_send2me {
+        let dom = session.domain_for("media_store_send2me", DEFAULT_MEDIA_STORE_SEND2ME_DOMAIN);
+        (dom.clone(), format!("{dom}/api/media/oneone/list"), String::new())
+    } else {
+        let dom = session.domain_for("media_store", DEFAULT_MEDIA_STORE_DOMAIN);
+        (
+            dom.clone(),
+            format!("{dom}/api/mediastore/list"),
+            peer_id.trim_start_matches('g').to_string(),
+        )
+    };
+    let _ = domain;
     let mut all = Vec::new();
 
     for media_type in ["media", "file", "link"] {
         let mut cursor_id: Option<String> = None;
         for _ in 0..max_pages {
-            let mut payload = json!({
-                "media_type": media_type,
-                "group_id": clean_id,
-                "imei": session.imei,
-                "limit": 50
-            });
+            let mut payload = if is_send2me {
+                json!({
+                    "media_type": media_type,
+                    "limit": 50
+                })
+            } else {
+                json!({
+                    "media_type": media_type,
+                    "group_id": clean_id,
+                    "imei": session.imei,
+                    "limit": 50
+                })
+            };
             if let Some(lid) = &cursor_id {
                 payload["last_id"] = json!(lid);
             }
@@ -3818,6 +4062,26 @@ async fn fetch_group_mediastore_list_all(
         }
     }
     Ok(all)
+}
+
+async fn fetch_group_mediastore_list_all(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    conv_id: &str,
+    peer_id: &str,
+    max_pages: usize,
+) -> Result<Vec<ChatMessage>, String> {
+    fetch_mediastore_list_pages(http, session, conv_id, peer_id, false, max_pages).await
+}
+
+async fn fetch_send2me_mediastore_list_all(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    conv_id: &str,
+    peer_id: &str,
+    max_pages: usize,
+) -> Result<Vec<ChatMessage>, String> {
+    fetch_mediastore_list_pages(http, session, conv_id, peer_id, true, max_pages).await
 }
 
 async fn resolve_unknown_profiles(deps: &WorkerDeps, session: &SessionInfo, uids: Vec<String>) {
@@ -3912,11 +4176,11 @@ async fn resolve_unknown_profiles(deps: &WorkerDeps, session: &SessionInfo, uids
     }
 }
 
-async fn fetch_group_detail_and_members(
+async fn fetch_group_info_json(
     http: &reqwest::Client,
     session: &SessionInfo,
     raw_gid: &str,
-) -> Result<(String, String, Vec<(String, String, String)>), String> {
+) -> Result<Value, String> {
     let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
     let url = format!("{domain}/api/group/getgi/v2");
     let gid = raw_gid.trim_start_matches('g');
@@ -3960,7 +4224,81 @@ async fn fetch_group_detail_and_members(
         Some(other) => other.clone(),
         None => Value::Null,
     };
-    let g = dec_val.get("data").unwrap_or(&dec_val);
+    Ok(dec_val.get("data").unwrap_or(&dec_val).clone())
+}
+
+fn parse_group_members_response(g: &Value) -> (usize, Vec<GroupMemberItem>) {
+    let creator_id = g.get("creatorId").map(val_to_str).unwrap_or_default();
+    let mut admin_ids = HashSet::new();
+    if let Some(arr) = g.get("adminIds").and_then(|v| v.as_array()) {
+        for item in arr {
+            let id = val_to_str(item);
+            if !id.is_empty() {
+                admin_ids.insert(id);
+            }
+        }
+    }
+    let mut members = Vec::new();
+    if let Some(arr) = g.get("currentMems").and_then(|v| v.as_array()) {
+        for m in arr {
+            let uid = m.get("id").map(val_to_str).unwrap_or_default();
+            if uid.is_empty() {
+                continue;
+            }
+            let name = m
+                .get("dName")
+                .or_else(|| m.get("zaloName"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&uid)
+                .to_string();
+            let avatar_url = m
+                .get("avatar")
+                .or_else(|| m.get("avatar_25"))
+                .and_then(|v| v.as_str())
+                .and_then(normalize_media_url)
+                .unwrap_or_default();
+            let role = if !creator_id.is_empty() && uid == creator_id {
+                "Trưởng nhóm".to_string()
+            } else if admin_ids.contains(&uid) {
+                "Phó nhóm".to_string()
+            } else {
+                "Thành viên".to_string()
+            };
+            members.push(GroupMemberItem {
+                uid,
+                name,
+                avatar_url,
+                role,
+            });
+        }
+    }
+    members.sort_by(|a, b| {
+        let rank = |r: &str| match r {
+            "Trưởng nhóm" => 0,
+            "Phó nhóm" => 1,
+            _ => 2,
+        };
+        rank(&a.role)
+            .cmp(&rank(&b.role))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    let total_members = g
+        .get("totalMember")
+        .and_then(val_to_i64)
+        .filter(|&n| n > 0)
+        .map(|n| n as usize)
+        .unwrap_or(members.len());
+    (total_members, members)
+}
+
+async fn fetch_group_detail_and_members(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    raw_gid: &str,
+) -> Result<(String, String, Vec<(String, String, String)>), String> {
+    let g = fetch_group_info_json(http, session, raw_gid).await?;
     let name = g
         .get("name")
         .and_then(|v| v.as_str())
@@ -3973,30 +4311,11 @@ async fn fetch_group_detail_and_members(
         .and_then(normalize_media_url)
         .unwrap_or_default();
 
-    let mut members = Vec::new();
-    if let Some(arr) = g.get("currentMems").and_then(|v| v.as_array()) {
-        for m in arr {
-            let mid = m.get("id").map(val_to_str).unwrap_or_default();
-            if mid.is_empty() {
-                continue;
-            }
-            let mname = m
-                .get("dName")
-                .or_else(|| m.get("zaloName"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let mavatar = m
-                .get("avatar")
-                .or_else(|| m.get("avatar_25"))
-                .and_then(|v| v.as_str())
-                .and_then(normalize_media_url)
-                .unwrap_or_default();
-            if !mname.is_empty() || !mavatar.is_empty() {
-                members.push((mid, mname, mavatar));
-            }
-        }
-    }
+    let (_, detailed) = parse_group_members_response(&g);
+    let members = detailed
+        .into_iter()
+        .map(|m| (m.uid, m.name, m.avatar_url))
+        .collect();
     Ok((name, avatar, members))
 }
 
@@ -4512,6 +4831,149 @@ async fn post_form_encrypted(
         }
     }
     Ok(root.get("data").cloned().unwrap_or(Value::Null))
+}
+
+async fn post_form_encrypted_checked(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    url: &str,
+    payload: &Value,
+) -> Result<Value, String> {
+    let dec = post_form_encrypted(http, session, url, payload).await?;
+    if let Some(ec) = dec.get("error_code").and_then(val_to_i64) {
+        if ec != 0 {
+            let em = dec
+                .get("error_message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("API error");
+            return Err(format!("inner error_code={ec}: {em}"));
+        }
+    }
+    Ok(dec)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_send_location(
+    deps: WorkerDeps,
+    session: SessionInfo,
+    conv_id: String,
+    peer_id: String,
+    is_group: bool,
+    lat: f64,
+    lon: f64,
+    label: String,
+) {
+    if !crate::map_view::is_valid_lat_lon(lat, lon) {
+        deps.emit(AppEvent::SendFailed {
+            conv_id,
+            error: "Tọa độ vị trí không hợp lệ.".to_string(),
+        });
+        return;
+    }
+    let client_id = now_ms();
+    let href = crate::map_view::google_maps_url(lat, lon);
+    let display_label = if label.trim().is_empty() {
+        format!("{lat:.5}, {lon:.5}")
+    } else {
+        label.trim().to_string()
+    };
+    let title = format!("[Vị trí] {display_label}");
+    let desc = format!("Tọa độ: {lat:.6}, {lon:.6}");
+    let (link_url, link_payload) = if is_group {
+        let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
+        let grid = peer_id.trim_start_matches('g');
+        (
+            format!("{domain}/api/group/sendlink?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            json!({
+                "grid": grid,
+                "msg": title,
+                "href": href,
+                "src": "maps.google.com",
+                "title": title,
+                "desc": desc,
+                "language": "vi",
+                "thumb": "",
+                "type": 0,
+                "media": "",
+                "clientId": client_id,
+                "mentionInfo": "[]",
+                "imei": session.imei,
+                "visibility": 0
+            }),
+        )
+    } else {
+        let domain = session.domain_for("chat", DEFAULT_CHAT_DOMAIN);
+        (
+            format!("{domain}/api/message/link?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            json!({
+                "toId": peer_id,
+                "msg": title,
+                "href": href,
+                "src": "maps.google.com",
+                "title": title,
+                "desc": desc,
+                "language": "vi",
+                "thumb": "",
+                "type": 0,
+                "media": "",
+                "clientId": client_id,
+                "mentionInfo": "",
+                "imei": session.imei
+            }),
+        )
+    };
+
+    match post_form_encrypted_checked(&deps.http, &session, &link_url, &link_payload).await {
+        Ok(dec) => {
+            let id_candidate = dec
+                .get("msgId")
+                .or_else(|| dec.get("data").and_then(|d| d.get("msgId")))
+                .map(val_to_str)
+                .unwrap_or_default();
+            let msg_id = if id_candidate.is_empty() {
+                format!("local-loc-{client_id}")
+            } else {
+                id_candidate
+            };
+            let msg = ChatMessage {
+                msg_id,
+                cli_msg_id: client_id.to_string(),
+                conv_id: conv_id.clone(),
+                sender_id: session.uid.clone(),
+                sender_name: session.display_name.clone(),
+                content: title.clone(),
+                thumb_url: String::new(),
+                file_url: href,
+                quote_preview: String::new(),
+                reactions: String::new(),
+                timestamp_ms: client_id,
+                is_self: true,
+                msg_type: "chat.location.new".to_string(),
+            };
+            if let Ok(st) = deps.storage.lock() {
+                let _ = st.insert_message(&msg);
+                let _ = st.update_conversation_preview(
+                    &conv_id,
+                    &peer_id,
+                    &peer_id,
+                    is_group,
+                    &title,
+                    client_id,
+                    0,
+                );
+            }
+            deps.log(format!("[MAP] Sent location '{display_label}' to {conv_id}"));
+            deps.emit(AppEvent::MessageSent(msg));
+            deps.emit(AppEvent::ToastNotice {
+                message: format!("Đã gửi vị trí: {display_label}"),
+                is_error: false,
+            });
+        }
+        Err(error) => {
+            deps.log(format!("[MAP] Send location failed ({conv_id}): {error}"));
+            deps.emit(AppEvent::SendFailed { conv_id, error });
+        }
+    }
 }
 
 async fn handle_send_message(
@@ -5163,6 +5625,41 @@ async fn handle_send_file(
             return;
         }
     };
+    handle_send_file_bytes(deps, session, conv_id, peer_id, is_group, filename, bytes, checksum)
+        .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_send_file_bytes(
+    deps: WorkerDeps,
+    session: SessionInfo,
+    conv_id: String,
+    peer_id: String,
+    is_group: bool,
+    filename: String,
+    bytes: Vec<u8>,
+    checksum: String,
+) {
+    let fail = |error: String| {
+        deps.log(format!("[FILE] Send failed ({conv_id}): {error}"));
+        deps.emit(AppEvent::UploadStatus {
+            conv_id: conv_id.clone(),
+            message: None,
+        });
+        deps.emit(AppEvent::SendFailed {
+            conv_id: conv_id.clone(),
+            error,
+        });
+    };
+
+    if bytes.is_empty() {
+        fail("Không thể gửi tệp rỗng (0 byte).".to_string());
+        return;
+    }
+    if bytes.len() as u64 > ASYNC_FILE_MAX_BYTES {
+        fail("Tệp vượt giới hạn 100 MB của asyncfile.".to_string());
+        return;
+    }
 
     let total_size = bytes.len() as u64;
     let total_chunk = bytes.len().div_ceil(ASYNC_FILE_CHUNK_SIZE).max(1);
@@ -5392,6 +5889,723 @@ async fn handle_send_file(
         message: None,
     });
     deps.emit(AppEvent::MessageSent(msg));
+}
+
+async fn handle_load_conversation_media(
+    deps: WorkerDeps,
+    session: Option<SessionInfo>,
+    conv_id: String,
+    peer_id: String,
+    is_group: bool,
+    kind: ConvMediaKind,
+    fetch_remote: bool,
+) {
+    let emit_local = |deps: &WorkerDeps, cid: &str, kind: ConvMediaKind| {
+        if let Ok(st) = deps.storage.lock() {
+            let items = st.load_conv_media(cid, kind, 400).unwrap_or_default();
+            let total_in_conv = st.count_messages_for_conv(cid);
+            deps.emit(AppEvent::ConversationMediaLoaded {
+                conv_id: cid.to_string(),
+                kind,
+                items,
+                total_in_conv,
+            });
+        }
+    };
+
+    emit_local(&deps, &conv_id, kind);
+    if !fetch_remote {
+        return;
+    }
+
+    let Some(sess) = session else { return };
+    let is_send2me = !sess.send2me_id.is_empty()
+        && (conv_id == sess.send2me_id || peer_id == sess.send2me_id);
+
+    let remote_res = if is_group {
+        fetch_group_mediastore_list_all(&deps.http, &sess, &conv_id, &peer_id, 5).await
+    } else if is_send2me {
+        fetch_send2me_mediastore_list_all(&deps.http, &sess, &conv_id, &peer_id, 5).await
+    } else {
+        let is_oa = false;
+        fetch_cloud_history(&deps.http, &sess, &conv_id, &peer_id, false, is_oa, None).await
+    };
+
+    match remote_res {
+        Ok(fetched) => {
+            let added_count = fetched.len();
+            if !fetched.is_empty() {
+                if let Ok(mut st) = deps.storage.lock() {
+                    let _ = st.insert_messages_batch(&fetched);
+                    st.backfill_missing_sender_names();
+                    st.reconcile_conversation_timestamps();
+                }
+            }
+            emit_local(&deps, &conv_id, kind);
+            deps.emit(AppEvent::ToastNotice {
+                message: format!("Đã đồng bộ kho media/file ({added_count} mục từ máy chủ)"),
+                is_error: false,
+            });
+        }
+        Err(e) => {
+            emit_local(&deps, &conv_id, kind);
+            deps.emit(AppEvent::ToastNotice {
+                message: format!("Không tải thêm được từ máy chủ: {e}"),
+                is_error: true,
+            });
+        }
+    }
+}
+
+async fn handle_load_group_members(
+    deps: WorkerDeps,
+    session: SessionInfo,
+    conv_id: String,
+    peer_id: String,
+) {
+    match fetch_group_info_json(&deps.http, &session, &peer_id).await {
+        Ok(g) => {
+            let (total_members, members) = parse_group_members_response(&g);
+            let prof_batch: Vec<(String, String, String)> = members
+                .iter()
+                .map(|m| (m.uid.clone(), m.name.clone(), m.avatar_url.clone()))
+                .collect();
+            if !prof_batch.is_empty() {
+                if let Ok(mut st) = deps.storage.lock() {
+                    let _ = st.upsert_user_profiles(&prof_batch);
+                }
+            }
+            deps.emit(AppEvent::GroupMembersLoaded {
+                conv_id,
+                total_members,
+                members,
+            });
+        }
+        Err(e) => {
+            deps.log(format!("[GROUP] Load members failed ({conv_id}): {e}"));
+            deps.emit(AppEvent::ToastNotice {
+                message: format!("Không tải được danh sách thành viên: {e}"),
+                is_error: true,
+            });
+        }
+    }
+}
+
+fn build_pin_conversation_payload(peer_id: &str, is_group: bool, pin: bool) -> Value {
+    let clean = peer_id.trim().trim_start_matches(['g', 'u']);
+    let token = if is_group {
+        format!("g{clean}")
+    } else {
+        format!("u{clean}")
+    };
+    json!({
+        "actionType": if pin { 1 } else { 2 },
+        "conversations": [token],
+    })
+}
+
+async fn handle_toggle_pin_conversation(
+    deps: WorkerDeps,
+    session: SessionInfo,
+    conv_id: String,
+    peer_id: String,
+    is_group: bool,
+    pin: bool,
+) {
+    let domain = session.domain_for("conversation", DEFAULT_CONVERSATION_DOMAIN);
+    let url = format!("{domain}/api/pinconvers/updatev2?zpw_ver={API_VERSION}&zpw_type={API_TYPE}");
+    let payload = build_pin_conversation_payload(&peer_id, is_group, pin);
+    match post_form_encrypted_checked(&deps.http, &session, &url, &payload).await {
+        Ok(_) => {
+            if let Ok(st) = deps.storage.lock() {
+                let _ = st.set_conversation_pinned(&conv_id, pin);
+                if let Ok(convs) = st.load_conversations() {
+                    deps.emit(AppEvent::ConversationsLoaded(convs));
+                }
+            }
+            deps.emit(AppEvent::ToastNotice {
+                message: if pin {
+                    "Đã ghim hội thoại".to_string()
+                } else {
+                    "Đã bỏ ghim hội thoại".to_string()
+                },
+                is_error: false,
+            });
+        }
+        Err(e) => {
+            deps.log(format!("[PIN] Failed ({conv_id}): {e}"));
+            deps.emit(AppEvent::ToastNotice {
+                message: format!("Cập nhật ghim thất bại: {e}"),
+                is_error: true,
+            });
+        }
+    }
+}
+
+fn build_unread_mark_payload(
+    peer_id: &str,
+    is_group: bool,
+    mark_unread: bool,
+    cli_msg_id: &str,
+    from_uid: &str,
+    ts_ms: i64,
+    imei: &str,
+) -> (&'static str, Value) {
+    let clean = peer_id.trim().trim_start_matches(['g', 'u']);
+    if mark_unread {
+        let item = json!({
+            "id": clean,
+            "cliMsgId": cli_msg_id,
+            "fromUid": from_uid,
+            "ts": ts_ms,
+        });
+        let inner = if is_group {
+            json!({ "convsGroup": [item], "convsUser": [], "imei": imei })
+        } else {
+            json!({ "convsGroup": [], "convsUser": [item], "imei": imei })
+        };
+        ("/api/conv/addUnreadMark", json!({ "param": inner.to_string() }))
+    } else {
+        let inner = if is_group {
+            json!({
+                "convsGroup": [clean],
+                "convsUser": [],
+                "convsGroupData": [{ "id": clean, "ts": ts_ms }],
+                "convsUserData": []
+            })
+        } else {
+            json!({
+                "convsGroup": [],
+                "convsUser": [clean],
+                "convsGroupData": [],
+                "convsUserData": [{ "id": clean, "ts": ts_ms }]
+            })
+        };
+        ("/api/conv/removeUnreadMark", json!({ "param": inner.to_string() }))
+    }
+}
+
+async fn handle_toggle_mark_unread(
+    deps: WorkerDeps,
+    session: SessionInfo,
+    conv_id: String,
+    peer_id: String,
+    is_group: bool,
+    mark_unread: bool,
+) {
+    let (cli_msg_id, from_uid, ts_ms) = if let Ok(st) = deps.storage.lock() {
+        let latest = st.load_messages(&conv_id, 1).ok().and_then(|v| v.into_iter().last());
+        if let Some(m) = latest {
+            let cli = if m.cli_msg_id.is_empty() { m.msg_id } else { m.cli_msg_id };
+            let from = if m.sender_id.is_empty() { peer_id.clone() } else { m.sender_id };
+            (cli, from, m.timestamp_ms.max(now_ms()))
+        } else {
+            ("0".to_string(), peer_id.clone(), now_ms())
+        }
+    } else {
+        ("0".to_string(), peer_id.clone(), now_ms())
+    };
+
+    let (ep, payload) = build_unread_mark_payload(
+        &peer_id,
+        is_group,
+        mark_unread,
+        &cli_msg_id,
+        &from_uid,
+        ts_ms,
+        &session.imei,
+    );
+    let domain = session.domain_for("conversation", DEFAULT_CONVERSATION_DOMAIN);
+    let url = format!("{domain}{ep}?zpw_ver={API_VERSION}&zpw_type={API_TYPE}");
+    match post_form_encrypted_checked(&deps.http, &session, &url, &payload).await {
+        Ok(_) => {
+            if let Ok(st) = deps.storage.lock() {
+                let _ = st.set_conversation_manual_unread(&conv_id, mark_unread);
+                if let Ok(convs) = st.load_conversations() {
+                    deps.emit(AppEvent::ConversationsLoaded(convs));
+                }
+            }
+            deps.emit(AppEvent::ToastNotice {
+                message: if mark_unread {
+                    "Đã đánh dấu chưa đọc".to_string()
+                } else {
+                    "Đã đánh dấu đã đọc".to_string()
+                },
+                is_error: false,
+            });
+        }
+        Err(e) => {
+            deps.log(format!("[UNREAD] Failed ({conv_id}): {e}"));
+            deps.emit(AppEvent::ToastNotice {
+                message: format!("Không cập nhật được trạng thái chưa đọc: {e}"),
+                is_error: true,
+            });
+        }
+    }
+}
+
+fn build_delete_message_payload(
+    self_uid: &str,
+    peer_id: &str,
+    is_group: bool,
+    msg: &ChatMessage,
+    client_id: i64,
+    imei: &str,
+) -> (&'static str, Value) {
+    let clean_peer = peer_id.trim().trim_start_matches('g');
+    let cli_msg_id = if msg.cli_msg_id.trim().is_empty() {
+        msg.msg_id.trim().to_string()
+    } else {
+        msg.cli_msg_id.trim().to_string()
+    };
+    let owner_id = if msg.sender_id.trim().is_empty() {
+        self_uid.to_string()
+    } else {
+        msg.sender_id.trim().to_string()
+    };
+    let dest_id = if is_group {
+        clean_peer.to_string()
+    } else if owner_id != self_uid {
+        self_uid.to_string()
+    } else {
+        clean_peer.to_string()
+    };
+    let msgs_arr = json!([{
+        "cliMsgId": cli_msg_id,
+        "globalMsgId": msg.msg_id.trim(),
+        "ownerId": owner_id,
+        "destId": dest_id,
+    }]);
+    if is_group {
+        (
+            "/api/group/deletemsg",
+            json!({
+                "grid": clean_peer,
+                "cliMsgId": client_id,
+                "msgs": msgs_arr,
+                "onlyMe": 1
+            }),
+        )
+    } else {
+        (
+            "/api/message/delete",
+            json!({
+                "toid": clean_peer,
+                "cliMsgId": client_id,
+                "msgs": msgs_arr,
+                "onlyMe": 1,
+                "imei": imei
+            }),
+        )
+    }
+}
+
+async fn handle_delete_message_only_me(
+    deps: WorkerDeps,
+    session: SessionInfo,
+    conv_id: String,
+    peer_id: String,
+    is_group: bool,
+    msg: ChatMessage,
+) {
+    let client_id = now_ms();
+    if !msg.msg_id.starts_with("local-") {
+        let (ep, payload) = build_delete_message_payload(
+            &session.uid,
+            &peer_id,
+            is_group,
+            &msg,
+            client_id,
+            &session.imei,
+        );
+        let domain = if is_group {
+            session.domain_for("group", DEFAULT_GROUP_DOMAIN)
+        } else {
+            session.domain_for("chat", DEFAULT_CHAT_DOMAIN)
+        };
+        let url = format!("{domain}{ep}?zpw_ver={API_VERSION}&zpw_type={API_TYPE}");
+        if let Err(e) = post_form_encrypted_checked(&deps.http, &session, &url, &payload).await {
+            deps.log(format!("[DELETE] Failed ({conv_id}): {e}"));
+            deps.emit(AppEvent::ToastNotice {
+                message: format!("Không xóa được tin nhắn: {e}"),
+                is_error: true,
+            });
+            return;
+        }
+    }
+
+    if let Ok(st) = deps.storage.lock() {
+        let _ = st.delete_message_local(&conv_id, &msg.msg_id, &msg.cli_msg_id);
+        if let Ok(convs) = st.load_conversations() {
+            deps.emit(AppEvent::ConversationsLoaded(convs));
+        }
+    }
+    deps.emit(AppEvent::MessageRemoved {
+        conv_id,
+        msg_id: msg.msg_id,
+    });
+    deps.emit(AppEvent::ToastNotice {
+        message: "Đã xóa tin nhắn ở phía bạn".to_string(),
+        is_error: false,
+    });
+}
+
+fn extract_forwarded_filename(msg: &ChatMessage) -> String {
+    if let Some(after) = msg.content.trim().strip_prefix("[File]") {
+        let trimmed = after.trim();
+        let before_size = trimmed
+            .rfind(" (")
+            .map(|idx| trimmed[..idx].trim())
+            .unwrap_or(trimmed);
+        if !before_size.is_empty() {
+            return before_size.to_string();
+        }
+    }
+    if let Ok(u) = url::Url::parse(&msg.file_url) {
+        if let Some(last) = u.path_segments().and_then(|mut s| s.next_back()) {
+            if !last.trim().is_empty() {
+                return last.trim().to_string();
+            }
+        }
+    }
+    "forwarded.bin".to_string()
+}
+
+async fn download_forward_media_bytes(
+    http: &reqwest::Client,
+    raw_url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let resp = http
+        .get(raw_url)
+        .timeout(Duration::from_secs(45))
+        .send()
+        .await
+        .map_err(|e| format!("Tải media chuyển tiếp thất bại: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Tải media chuyển tiếp HTTP {}", resp.status()));
+    }
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err("Tệp chuyển tiếp vượt quá kích thước cho phép.".to_string());
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Đọc media chuyển tiếp lỗi: {e}"))?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return Err("Kích thước media chuyển tiếp không hợp lệ.".to_string());
+    }
+    Ok(bytes.to_vec())
+}
+
+async fn handle_forward_message(
+    deps: WorkerDeps,
+    session: SessionInfo,
+    target_conv_id: String,
+    target_peer_id: String,
+    target_is_group: bool,
+    msg: ChatMessage,
+) {
+    if let Some(coords) = crate::map_view::extract_map_coords(&msg.msg_type, &msg.content, &msg.file_url) {
+        handle_send_location(
+            deps,
+            session,
+            target_conv_id,
+            target_peer_id,
+            target_is_group,
+            coords.lat,
+            coords.lon,
+            coords.label,
+        )
+        .await;
+        return;
+    }
+
+    if msg.msg_type == "chat.recommended" && !msg.file_url.trim().is_empty() {
+        let text = msg.file_url.trim().to_string();
+        handle_send_message(deps.clone(), session, target_conv_id, target_peer_id, target_is_group, text).await;
+        deps.emit(AppEvent::ToastNotice {
+            message: "Đã chuyển tiếp liên kết".to_string(),
+            is_error: false,
+        });
+        return;
+    }
+
+    if matches!(msg.msg_type.as_str(), "chat.photo" | "chat.doodle" | "chat.gif") {
+        let src_url = if !msg.file_url.trim().is_empty() {
+            msg.file_url.trim()
+        } else {
+            msg.thumb_url.trim()
+        };
+        if src_url.starts_with("http://") || src_url.starts_with("https://") {
+            if let Ok(bytes) = download_forward_media_bytes(&deps.http, src_url, 25 * 1024 * 1024).await {
+                let (w, h) = image::load_from_memory(&bytes)
+                    .map(|img| (img.width(), img.height()))
+                    .unwrap_or((800, 600));
+                handle_send_photo(
+                    deps.clone(),
+                    session,
+                    target_conv_id,
+                    target_peer_id,
+                    target_is_group,
+                    "forwarded_photo.png".to_string(),
+                    bytes,
+                    w,
+                    h,
+                    String::new(),
+                )
+                .await;
+                deps.emit(AppEvent::ToastNotice {
+                    message: "Đã chuyển tiếp hình ảnh".to_string(),
+                    is_error: false,
+                });
+                return;
+            }
+        }
+    }
+
+    if msg.msg_type == "share.file"
+        && (msg.file_url.starts_with("http://") || msg.file_url.starts_with("https://"))
+    {
+        if let Ok(bytes) = download_forward_media_bytes(&deps.http, msg.file_url.trim(), 50 * 1024 * 1024).await {
+            let filename = extract_forwarded_filename(&msg);
+            let checksum = hex::encode(Md5::digest(&bytes));
+            handle_send_file_bytes(
+                deps.clone(),
+                session,
+                target_conv_id,
+                target_peer_id,
+                target_is_group,
+                filename,
+                bytes,
+                checksum,
+            )
+            .await;
+            deps.emit(AppEvent::ToastNotice {
+                message: "Đã chuyển tiếp tệp đính kèm".to_string(),
+                is_error: false,
+            });
+            return;
+        }
+    }
+
+    let forward_text = if !msg.file_url.trim().is_empty() && !msg.content.contains(msg.file_url.trim()) {
+        if msg.content.trim().is_empty() {
+            msg.file_url.clone()
+        } else {
+            format!("{}\n{}", msg.content.trim(), msg.file_url.trim())
+        }
+    } else if !msg.content.trim().is_empty() {
+        msg.content.clone()
+    } else {
+        "[Tin nhắn chuyển tiếp]".to_string()
+    };
+    handle_send_message(
+        deps.clone(),
+        session,
+        target_conv_id,
+        target_peer_id,
+        target_is_group,
+        forward_text,
+    )
+    .await;
+    deps.emit(AppEvent::ToastNotice {
+        message: "Đã chuyển tiếp tin nhắn".to_string(),
+        is_error: false,
+    });
+}
+
+fn normalize_vn_phone(raw: &str) -> String {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if let Some(rest) = digits.strip_prefix('0') {
+        format!("84{rest}")
+    } else {
+        digits
+    }
+}
+
+async fn handle_lookup_user_by_phone(
+    deps: WorkerDeps,
+    session: SessionInfo,
+    phone: String,
+) {
+    let norm = normalize_vn_phone(&phone);
+    if norm.len() < 9 {
+        deps.emit(AppEvent::PhoneLookupResult {
+            phone,
+            result: Err("Vui lòng nhập số điện thoại hợp lệ.".to_string()),
+        });
+        return;
+    }
+
+    let domain = session.domain_for("friend", DEFAULT_FRIEND_DOMAIN);
+    let url = format!("{domain}/api/friend/profile/get");
+    let payload = json!({
+        "phone": norm,
+        "avatar_size": 240,
+        "language": "vi",
+        "imei": session.imei,
+    });
+    let Ok(enc) = session_encode_aes(&session.zpw_enk, &payload.to_string()) else {
+        deps.emit(AppEvent::PhoneLookupResult {
+            phone,
+            result: Err("Không mã hóa được yêu cầu tìm SĐT.".to_string()),
+        });
+        return;
+    };
+
+    let resp = match deps
+        .http
+        .get(&url)
+        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+        .query(&[
+            ("zpw_ver", API_VERSION.to_string()),
+            ("zpw_type", API_TYPE.to_string()),
+            ("params", enc),
+        ])
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            deps.emit(AppEvent::PhoneLookupResult {
+                phone,
+                result: Err(format!("Lỗi mạng tìm SĐT: {e}")),
+            });
+            return;
+        }
+    };
+    if !resp.status().is_success() {
+        deps.emit(AppEvent::PhoneLookupResult {
+            phone,
+            result: Err(format!("Tìm SĐT HTTP {}", resp.status())),
+        });
+        return;
+    }
+    let body = resp.text().await.unwrap_or_default();
+    let root: Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            deps.emit(AppEvent::PhoneLookupResult {
+                phone,
+                result: Err(format!("Phản hồi tìm SĐT không hợp lệ ({e})")),
+            });
+            return;
+        }
+    };
+    let outer_ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
+    if outer_ec != 0 {
+        let em = root.get("error_message").and_then(|v| v.as_str()).unwrap_or("Không tìm thấy");
+        deps.emit(AppEvent::PhoneLookupResult {
+            phone,
+            result: Err(format!("Tìm SĐT error_code={outer_ec}: {em}")),
+        });
+        return;
+    }
+    let dec = decode_inner_envelope(&session, &root);
+    if let Some(iec) = dec.get("error_code").and_then(val_to_i64) {
+        if iec != 0 {
+            let msg = if iec == 216 {
+                "Số điện thoại không hợp lệ hoặc chưa đăng ký Zalo.".to_string()
+            } else {
+                dec.get("error_message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Không tìm thấy tài khoản")
+                    .to_string()
+            };
+            deps.emit(AppEvent::PhoneLookupResult {
+                phone,
+                result: Err(msg),
+            });
+            return;
+        }
+    }
+    let u = dec.get("data").unwrap_or(&dec);
+    let uid = u
+        .get("uid")
+        .or_else(|| u.get("userId"))
+        .map(val_to_str)
+        .filter(|s| !s.is_empty() && s != "0")
+        .unwrap_or_default();
+    if uid.is_empty() {
+        deps.emit(AppEvent::PhoneLookupResult {
+            phone,
+            result: Err("Không tìm thấy tài khoản Zalo ứng với số này.".to_string()),
+        });
+        return;
+    }
+    let display_name = u
+        .get("display_name")
+        .or_else(|| u.get("displayName"))
+        .or_else(|| u.get("zalo_name"))
+        .or_else(|| u.get("zaloName"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&uid)
+        .to_string();
+    let avatar_url = u
+        .get("avatar")
+        .and_then(|v| v.as_str())
+        .and_then(normalize_media_url)
+        .unwrap_or_default();
+    let status = u
+        .get("status")
+        .or_else(|| u.get("statusMsg"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if !avatar_url.is_empty() {
+        spawn_image_fetch(&deps, avatar_url.clone(), true);
+    }
+    deps.emit(AppEvent::PhoneLookupResult {
+        phone: norm,
+        result: Ok(PhoneLookupUser {
+            uid,
+            display_name,
+            avatar_url,
+            status,
+            phone: phone.trim().to_string(),
+        }),
+    });
+}
+
+async fn handle_search_map_places(deps: WorkerDeps, query: String) {
+    let q = query.trim();
+    if q.is_empty() {
+        deps.emit(AppEvent::MapPlacesLoaded {
+            query,
+            places: Ok(Vec::new()),
+        });
+        return;
+    }
+    let url = format!(
+        "https://nominatim.openstreetmap.org/search?format=json&limit=8&accept-language=vi&q={}",
+        utf8_percent_encode(q, NON_ALPHANUMERIC)
+    );
+    match deps.public_http.get(&url).send().await {
+        Ok(resp) => {
+            if !resp.status().is_success() {
+                deps.emit(AppEvent::MapPlacesLoaded {
+                    query,
+                    places: Err(format!("Tìm địa điểm HTTP {}", resp.status())),
+                });
+                return;
+            }
+            let body = resp.text().await.unwrap_or_default();
+            let parsed = crate::map_view::parse_nominatim_json(&body);
+            deps.emit(AppEvent::MapPlacesLoaded {
+                query,
+                places: Ok(parsed),
+            });
+        }
+        Err(e) => {
+            deps.emit(AppEvent::MapPlacesLoaded {
+                query,
+                places: Err(format!("Lỗi tìm địa điểm: {e}")),
+            });
+        }
+    }
 }
 
 async fn handle_send_quote(
@@ -8804,5 +10018,103 @@ mod tests {
             rx.try_recv().expect("oneshot woke immediately"),
             "https://cdn.example/late.bin"
         );
+    }
+
+    #[test]
+    fn pin_unread_delete_and_phone_lookup_payloads_match_zalo_26_11_20() {
+        let pin_dm = build_pin_conversation_payload("1000000000000000002", false, true);
+        assert_eq!(pin_dm["actionType"], 1);
+        assert_eq!(pin_dm["conversations"][0], "u1000000000000000002");
+
+        let unpin_grp = build_pin_conversation_payload("g987654321", true, false);
+        assert_eq!(unpin_grp["actionType"], 2);
+        assert_eq!(unpin_grp["conversations"][0], "g987654321");
+
+        let (ep_add, add_p) = build_unread_mark_payload(
+            "g987654321",
+            true,
+            true,
+            "111",
+            "1000000000000000002",
+            1_796_637_301_000,
+            "imei-z",
+        );
+        assert_eq!(ep_add, "/api/conv/addUnreadMark");
+        let add_inner: Value = serde_json::from_str(add_p["param"].as_str().unwrap()).unwrap();
+        assert_eq!(add_inner["convsGroup"][0]["id"], "987654321");
+        assert_eq!(add_inner["convsGroup"][0]["cliMsgId"], "111");
+
+        let (ep_rem, rem_p) = build_unread_mark_payload(
+            "1000000000000000002",
+            false,
+            false,
+            "0",
+            "0",
+            1_796_637_301_000,
+            "imei-z",
+        );
+        assert_eq!(ep_rem, "/api/conv/removeUnreadMark");
+        let rem_inner: Value = serde_json::from_str(rem_p["param"].as_str().unwrap()).unwrap();
+        assert_eq!(rem_inner["convsUser"][0], "1000000000000000002");
+
+        let sample_msg = ChatMessage {
+            msg_id: "88888".to_string(),
+            cli_msg_id: "77777".to_string(),
+            conv_id: "1000000000000000002".to_string(),
+            sender_id: "1000000000000000002".to_string(),
+            sender_name: "Peer".to_string(),
+            content: "hi".to_string(),
+            thumb_url: String::new(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1000,
+            is_self: false,
+            msg_type: "webchat".to_string(),
+        };
+        let (del_ep, del_p) = build_delete_message_payload(
+            "1000000000000000001",
+            "1000000000000000002",
+            false,
+            &sample_msg,
+            99999,
+            "imei-z",
+        );
+        assert_eq!(del_ep, "/api/message/delete");
+        assert_eq!(del_p["onlyMe"], 1);
+        assert_eq!(del_p["msgs"][0]["destId"], "1000000000000000001");
+
+        let (gdel_ep, gdel_p) = build_delete_message_payload(
+            "1000000000000000001",
+            "g987654321",
+            true,
+            &sample_msg,
+            99999,
+            "imei-z",
+        );
+        assert_eq!(gdel_ep, "/api/group/deletemsg");
+        assert_eq!(gdel_p["grid"], "987654321");
+
+        assert_eq!(normalize_vn_phone("0912 345-678"), "84912345678");
+        assert_eq!(normalize_vn_phone("+84912345678"), "84912345678");
+
+        let gjson = json!({
+            "creatorId": "111",
+            "adminIds": ["222"],
+            "totalMember": 3,
+            "currentMems": [
+                {"id": "333", "dName": "Charlie"},
+                {"id": "111", "dName": "Alice"},
+                {"id": "222", "dName": "Bob"}
+            ]
+        });
+        let (total, mems) = parse_group_members_response(&gjson);
+        assert_eq!(total, 3);
+        assert_eq!(mems[0].uid, "111");
+        assert_eq!(mems[0].role, "Trưởng nhóm");
+        assert_eq!(mems[1].uid, "222");
+        assert_eq!(mems[1].role, "Phó nhóm");
+        assert_eq!(mems[2].uid, "333");
+        assert_eq!(mems[2].role, "Thành viên");
     }
 }
