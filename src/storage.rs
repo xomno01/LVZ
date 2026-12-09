@@ -1,10 +1,270 @@
 //! Minimal SQLite local cache (`data/zalo_native.db`) with safe non-destructive schema migrations.
 
 use crate::models::{ChatMessage, ConvMediaKind, Conversation, GlobalSearchScope, SearchHit};
-use rusqlite::{params, Connection};
+use rusqlite::{params, types::ValueRef, Connection};
+use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+/// Canonicalizes a conversation ID (`"u<>=6 digits>"` -> `"<>=6 digits>"` for 1-1; `"g<digits>"` for group).
+/// Preserves short synthetic test IDs like `"u1"` / `"u77"`.
+pub fn canonical_conv_id(raw: &str, is_group: bool) -> String {
+    let t = raw.trim();
+    if t.is_empty() || t == "0" {
+        return String::new();
+    }
+    if is_group {
+        let clean = t.trim_start_matches('g').trim();
+        if clean.is_empty() || clean == "0" {
+            String::new()
+        } else {
+            format!("g{clean}")
+        }
+    } else if let Some(rest) = t.strip_prefix('u') {
+        if rest.len() >= 6 && rest.chars().all(|c| c.is_ascii_digit()) {
+            rest.to_string()
+        } else {
+            t.to_string()
+        }
+    } else {
+        t.to_string()
+    }
+}
+
+fn conv_id_variants(conv_id: &str) -> (String, Option<String>) {
+    let t = conv_id.trim();
+    if t.len() >= 6 && t.chars().all(|c| c.is_ascii_digit()) {
+        return (t.to_string(), Some(format!("u{t}")));
+    }
+    if let Some(rest) = t.strip_prefix('u') {
+        if rest.len() >= 6 && rest.chars().all(|c| c.is_ascii_digit()) {
+            return (rest.to_string(), Some(t.to_string()));
+        }
+    }
+    (t.to_string(), None)
+}
+
+#[inline]
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0xFE20..=0xFE2F
+    )
+}
+
+fn fold_vn_char(c: char) -> char {
+    match c {
+        'a' | 'A' | 'à' | 'À' | 'á' | 'Á' | 'ạ' | 'Ạ' | 'ả' | 'Ả' | 'ã' | 'Ã' | 'â' | 'Â'
+        | 'ầ' | 'Ầ' | 'ấ' | 'Ấ' | 'ậ' | 'Ậ' | 'ẩ' | 'Ẩ' | 'ẫ' | 'Ẫ' | 'ă' | 'Ă' | 'ằ'
+        | 'Ằ' | 'ắ' | 'Ắ' | 'ặ' | 'Ặ' | 'ẳ' | 'Ẳ' | 'ẵ' | 'Ẵ' | 'ä' | 'Ä' | 'å' | 'Å' => 'a',
+        'e' | 'E' | 'è' | 'È' | 'é' | 'É' | 'ẹ' | 'Ẹ' | 'ẻ' | 'Ẻ' | 'ẽ' | 'Ẽ' | 'ê' | 'Ê'
+        | 'ề' | 'Ề' | 'ế' | 'Ế' | 'ệ' | 'Ệ' | 'ể' | 'Ể' | 'ễ' | 'Ễ' | 'ë' | 'Ë' => 'e',
+        'i' | 'I' | 'ì' | 'Ì' | 'í' | 'Í' | 'ị' | 'Ị' | 'ỉ' | 'Ỉ' | 'ĩ' | 'Ĩ' | 'ï' | 'Ï'
+        | 'î' | 'Î' => 'i',
+        'o' | 'O' | 'ò' | 'Ò' | 'ó' | 'Ó' | 'ọ' | 'Ọ' | 'ỏ' | 'Ỏ' | 'õ' | 'Õ' | 'ô' | 'Ô'
+        | 'ồ' | 'Ồ' | 'ố' | 'Ố' | 'ộ' | 'Ộ' | 'ổ' | 'Ổ' | 'ỗ' | 'Ỗ' | 'ơ' | 'Ơ' | 'ờ'
+        | 'Ờ' | 'ớ' | 'Ớ' | 'ợ' | 'Ợ' | 'ở' | 'Ở' | 'ỡ' | 'Ỡ' | 'ö' | 'Ö' | 'ø' | 'Ø' => 'o',
+        'u' | 'U' | 'ù' | 'Ù' | 'ú' | 'Ú' | 'ụ' | 'Ụ' | 'ủ' | 'Ủ' | 'ũ' | 'Ũ' | 'ư' | 'Ư'
+        | 'ừ' | 'Ừ' | 'ứ' | 'Ứ' | 'ự' | 'Ự' | 'ử' | 'Ử' | 'ữ' | 'Ữ' | 'ü' | 'Ü' | 'û' | 'Û' => 'u',
+        'y' | 'Y' | 'ỳ' | 'Ỳ' | 'ý' | 'Ý' | 'ỵ' | 'Ỵ' | 'ỷ' | 'Ỷ' | 'ỹ' | 'Ỹ' | 'ÿ' | 'Ÿ' => 'y',
+        'd' | 'D' | 'đ' | 'Đ' => 'd',
+        'c' | 'C' | 'ç' | 'Ç' => 'c',
+        'n' | 'N' | 'ñ' | 'Ñ' => 'n',
+        _ => c,
+    }
+}
+
+pub fn fold_vietnamese_ascii_lower(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if is_combining_mark(c) {
+            continue;
+        }
+        let f = fold_vn_char(c);
+        if f.is_ascii() {
+            out.push(f.to_ascii_lowercase());
+        } else {
+            for lc in f.to_lowercase() {
+                if !is_combining_mark(lc) {
+                    out.push(fold_vn_char(lc));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn decompose_vn_base_lower(c: char) -> Option<(char, u8, u8)> {
+    // shape: 0=plain, 1=circumflex(^), 2=breve(u), 3=horn(+); tone: 0=none, 1=grave, 2=acute, 3=hook, 4=tilde, 5=dot
+    Some(match c {
+        'a' => ('a', 0, 0), 'à' => ('a', 0, 1), 'á' => ('a', 0, 2), 'ả' => ('a', 0, 3), 'ã' => ('a', 0, 4), 'ạ' => ('a', 0, 5),
+        'â' => ('a', 1, 0), 'ầ' => ('a', 1, 1), 'ấ' => ('a', 1, 2), 'ẩ' => ('a', 1, 3), 'ẫ' => ('a', 1, 4), 'ậ' => ('a', 1, 5),
+        'ă' => ('a', 2, 0), 'ằ' => ('a', 2, 1), 'ắ' => ('a', 2, 2), 'ẳ' => ('a', 2, 3), 'ẵ' => ('a', 2, 4), 'ặ' => ('a', 2, 5),
+        'e' => ('e', 0, 0), 'è' => ('e', 0, 1), 'é' => ('e', 0, 2), 'ẻ' => ('e', 0, 3), 'ẽ' => ('e', 0, 4), 'ẹ' => ('e', 0, 5),
+        'ê' => ('e', 1, 0), 'ề' => ('e', 1, 1), 'ế' => ('e', 1, 2), 'ể' => ('e', 1, 3), 'ễ' => ('e', 1, 4), 'ệ' => ('e', 1, 5),
+        'i' => ('i', 0, 0), 'ì' => ('i', 0, 1), 'í' => ('i', 0, 2), 'ỉ' => ('i', 0, 3), 'ĩ' => ('i', 0, 4), 'ị' => ('i', 0, 5),
+        'o' => ('o', 0, 0), 'ò' => ('o', 0, 1), 'ó' => ('o', 0, 2), 'ỏ' => ('o', 0, 3), 'õ' => ('o', 0, 4), 'ọ' => ('o', 0, 5),
+        'ô' => ('o', 1, 0), 'ồ' => ('o', 1, 1), 'ố' => ('o', 1, 2), 'ổ' => ('o', 1, 3), 'ỗ' => ('o', 1, 4), 'ộ' => ('o', 1, 5),
+        'ơ' => ('o', 3, 0), 'ờ' => ('o', 3, 1), 'ớ' => ('o', 3, 2), 'ở' => ('o', 3, 3), 'ỡ' => ('o', 3, 4), 'ợ' => ('o', 3, 5),
+        'u' => ('u', 0, 0), 'ù' => ('u', 0, 1), 'ú' => ('u', 0, 2), 'ủ' => ('u', 0, 3), 'ũ' => ('u', 0, 4), 'ụ' => ('u', 0, 5),
+        'ư' => ('u', 3, 0), 'ừ' => ('u', 3, 1), 'ứ' => ('u', 3, 2), 'ử' => ('u', 3, 3), 'ữ' => ('u', 3, 4), 'ự' => ('u', 3, 5),
+        'y' => ('y', 0, 0), 'ỳ' => ('y', 0, 1), 'ý' => ('y', 0, 2), 'ỷ' => ('y', 0, 3), 'ỹ' => ('y', 0, 4), 'ỵ' => ('y', 0, 5),
+        _ => return None,
+    })
+}
+
+fn compose_vn_lower(base: char, shape: u8, tone: u8) -> Option<char> {
+    let idx = tone as usize;
+    let table: &[char; 6] = match (base, shape) {
+        ('a', 0) => &['a', 'à', 'á', 'ả', 'ã', 'ạ'],
+        ('a', 1) => &['â', 'ầ', 'ấ', 'ẩ', 'ẫ', 'ậ'],
+        ('a', 2) => &['ă', 'ằ', 'ắ', 'ẳ', 'ẵ', 'ặ'],
+        ('e', 0) => &['e', 'è', 'é', 'ẻ', 'ẽ', 'ẹ'],
+        ('e', 1) => &['ê', 'ề', 'ế', 'ể', 'ễ', 'ệ'],
+        ('i', 0) => &['i', 'ì', 'í', 'ỉ', 'ĩ', 'ị'],
+        ('o', 0) => &['o', 'ò', 'ó', 'ỏ', 'õ', 'ọ'],
+        ('o', 1) => &['ô', 'ồ', 'ố', 'ổ', 'ỗ', 'ộ'],
+        ('o', 3) => &['ơ', 'ờ', 'ớ', 'ở', 'ỡ', 'ợ'],
+        ('u', 0) => &['u', 'ù', 'ú', 'ủ', 'ũ', 'ụ'],
+        ('u', 3) => &['ư', 'ừ', 'ứ', 'ử', 'ữ', 'ự'],
+        ('y', 0) => &['y', 'ỳ', 'ý', 'ỷ', 'ỹ', 'ỳ'], // corrected below
+        _ => return None,
+    };
+    if base == 'y' && shape == 0 && idx == 5 {
+        return Some('ỵ');
+    }
+    table.get(idx).copied()
+}
+
+pub fn normalize_vietnamese_nfc_lower(s: &str) -> String {
+    let lower = s.to_lowercase();
+    let mut out = String::with_capacity(lower.len());
+    let mut chars = lower.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some((base, mut shape, mut tone)) = decompose_vn_base_lower(c) {
+            while let Some(&next) = chars.peek() {
+                match next {
+                    '\u{0302}' => { shape = 1; chars.next(); }
+                    '\u{0306}' => { shape = 2; chars.next(); }
+                    '\u{031B}' => { shape = 3; chars.next(); }
+                    '\u{0300}' => { tone = 1; chars.next(); }
+                    '\u{0301}' => { tone = 2; chars.next(); }
+                    '\u{0309}' => { tone = 3; chars.next(); }
+                    '\u{0303}' => { tone = 4; chars.next(); }
+                    '\u{0323}' => { tone = 5; chars.next(); }
+                    _ => break,
+                }
+            }
+            if let Some(comp) = compose_vn_lower(base, shape, tone) {
+                out.push(comp);
+            } else {
+                out.push(c);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle_lower_ascii: &str) -> bool {
+    let nb = needle_lower_ascii.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(nb.len())
+        .any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+struct TextQueryMatcher {
+    q_nfc: String,
+    q_fold: String,
+    has_diacritics: bool,
+}
+
+impl TextQueryMatcher {
+    fn new(raw_query: &str) -> Self {
+        let trimmed = raw_query.trim();
+        let q_nfc = normalize_vietnamese_nfc_lower(trimmed);
+        let q_fold = fold_vietnamese_ascii_lower(trimmed);
+        let has_diacritics = q_nfc != q_fold;
+        Self {
+            q_nfc,
+            q_fold,
+            has_diacritics,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.q_fold.is_empty()
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        if text.is_empty() {
+            return false;
+        }
+        if !self.has_diacritics {
+            if text.is_ascii() && self.q_fold.is_ascii() {
+                return contains_ascii_ignore_case(text, &self.q_fold);
+            }
+            fold_vietnamese_ascii_lower(text).contains(&self.q_fold)
+        } else {
+            normalize_vietnamese_nfc_lower(text).contains(&self.q_nfc)
+        }
+    }
+}
+
+fn json_value_matches(v: &Value, matcher: &TextQueryMatcher) -> bool {
+    match v {
+        Value::String(s) => {
+            if s.trim_start().starts_with('{') {
+                if let Ok(inner) = serde_json::from_str::<Value>(s.trim()) {
+                    if json_value_matches(&inner, matcher) {
+                        return true;
+                    }
+                }
+            }
+            matcher.matches(s)
+        }
+        Value::Array(arr) => arr.iter().any(|x| json_value_matches(x, matcher)),
+        Value::Object(map) => map.values().any(|x| json_value_matches(x, matcher)),
+        _ => false,
+    }
+}
+
+fn content_matches_query(content: &str, matcher: &TextQueryMatcher) -> bool {
+    if matcher.matches(content) {
+        return true;
+    }
+    if content.trim_start().starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(content.trim()) {
+            return json_value_matches(&v, matcher);
+        }
+    }
+    false
+}
+
+fn row_ref_str<'a>(row: &'a rusqlite::Row<'_>, idx: usize) -> &'a str {
+    match row.get_ref(idx) {
+        Ok(ValueRef::Text(b)) => std::str::from_utf8(b).unwrap_or(""),
+        _ => "",
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DbRepairStats {
+    pub merged_convs: usize,
+    pub merged_u_prefix_msgs: usize,
+    pub rescued_orphan_convs: usize,
+    pub repaired_payloads: usize,
+    pub backfilled_senders: usize,
+}
 
 /// Compares two Zalo server message IDs numerically when possible, treating empty/`"0"` as smallest.
 pub fn compare_zalo_msg_id(a: &str, b: &str) -> Ordering {
@@ -123,11 +383,10 @@ impl Storage {
         std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
         let db_path = data_dir.join("zalo_native.db");
         let conn = Connection::open(&db_path).map_err(|e| format!("open sqlite: {e}"))?;
-        let s = Self { conn };
+        let mut s = Self { conn };
         s.init_schema()?;
-        s.backfill_missing_sender_names();
-        s.reconcile_conversation_timestamps();
-        s.prune_ghost_conversations();
+        s.repair_and_migrate_db();
+        s.shrink_memory();
         Ok(s)
     }
 
@@ -139,6 +398,10 @@ impl Storage {
         Ok(s)
     }
 
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
     fn init_schema(&self) -> Result<(), String> {
         self.conn
             .execute_batch(
@@ -146,6 +409,8 @@ impl Storage {
                 PRAGMA journal_mode = WAL;
                 PRAGMA synchronous = NORMAL;
                 PRAGMA busy_timeout = 5000;
+                PRAGMA cache_size = -4000;
+                PRAGMA wal_autocheckpoint = 1000;
                 CREATE TABLE IF NOT EXISTS kv (
                     k TEXT PRIMARY KEY,
                     v TEXT NOT NULL
@@ -191,11 +456,6 @@ impl Storage {
             )
             .map_err(|e| format!("init schema: {e}"))?;
 
-        let _ = self.conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_msg_conv_type_ts ON messages(conv_id, msg_type, timestamp_ms)",
-            [],
-        );
-
         for stmt in [
             "ALTER TABLE conversations ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE conversations ADD COLUMN last_seen_msg_id TEXT NOT NULL DEFAULT ''",
@@ -208,6 +468,14 @@ impl Storage {
         ] {
             let _ = self.conn.execute(stmt, []);
         }
+        let _ = self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_msg_conv_type_ts ON messages(conv_id, msg_type, timestamp_ms)",
+            [],
+        );
+        let _ = self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_msg_conv_cli ON messages(conv_id, cli_msg_id)",
+            [],
+        );
         Ok(())
     }
 
@@ -412,7 +680,12 @@ impl Storage {
                 .prepare("UPDATE conversations SET is_pinned = 1 WHERE id = ?1")
                 .map_err(|e| format!("prep pin: {e}"))?;
             for id in pinned_ids {
+                let is_grp = id.trim().starts_with('g');
+                let canon = canonical_conv_id(id, is_grp);
                 let _ = stmt.execute(params![id]);
+                if !canon.is_empty() && canon != *id {
+                    let _ = stmt.execute(params![canon]);
+                }
             }
         }
         tx.commit().map_err(|e| format!("commit pin: {e}"))
@@ -491,7 +764,12 @@ impl Storage {
                 tx.prepare("UPDATE conversations SET manual_unread = 1 WHERE id = ?1")
             {
                 for id in unread_ids {
+                    let is_grp = id.trim().starts_with('g');
+                    let canon = canonical_conv_id(id, is_grp);
                     let _ = stmt.execute(params![id]);
+                    if !canon.is_empty() && canon != *id {
+                        let _ = stmt.execute(params![canon]);
+                    }
                 }
             }
             let _ = tx.commit();
@@ -919,14 +1197,21 @@ impl Storage {
     }
 
     pub fn count_messages_for_conv(&self, conv_id: &str) -> usize {
-        self.conn
-            .query_row(
-                "SELECT COUNT(*) FROM messages WHERE conv_id = ?1",
-                params![conv_id],
+        let (primary, alt) = conv_id_variants(conv_id);
+        let res = if let Some(alt_id) = alt {
+            self.conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE conv_id = ?1 OR conv_id = ?2",
+                params![primary, alt_id],
                 |r| r.get::<_, i64>(0),
             )
-            .unwrap_or(0)
-            .max(0) as usize
+        } else {
+            self.conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE conv_id = ?1",
+                params![primary],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        res.unwrap_or(0).max(0) as usize
     }
 
     pub fn total_message_count(&self) -> usize {
@@ -988,24 +1273,46 @@ impl Storage {
     }
 
     pub fn load_messages(&self, conv_id: &str, limit: usize) -> Result<Vec<ChatMessage>, String> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
-                 FROM messages
-                 WHERE conv_id = ?1
-                 ORDER BY timestamp_ms DESC,
-                          CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
-                          msg_id DESC
-                 LIMIT ?2",
-            )
-            .map_err(|e| format!("prep load_msg: {e}"))?;
-        let rows = stmt
-            .query_map(params![conv_id, limit as i64], read_chat_message_row)
-            .map_err(|e| format!("query msg: {e}"))?;
+        let (primary, alt) = conv_id_variants(conv_id);
         let mut out = Vec::new();
-        for m in rows.flatten() {
-            out.push(m);
+        if let Some(alt_id) = alt {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                     FROM messages
+                     WHERE conv_id IN (?1, ?2)
+                     ORDER BY timestamp_ms DESC,
+                              CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
+                              msg_id DESC
+                     LIMIT ?3",
+                )
+                .map_err(|e| format!("prep load_msg: {e}"))?;
+            let rows = stmt
+                .query_map(params![primary, alt_id, limit as i64], read_chat_message_row)
+                .map_err(|e| format!("query msg: {e}"))?;
+            for m in rows.flatten() {
+                out.push(m);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                     FROM messages
+                     WHERE conv_id = ?1
+                     ORDER BY timestamp_ms DESC,
+                              CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
+                              msg_id DESC
+                     LIMIT ?2",
+                )
+                .map_err(|e| format!("prep load_msg: {e}"))?;
+            let rows = stmt
+                .query_map(params![primary, limit as i64], read_chat_message_row)
+                .map_err(|e| format!("query msg: {e}"))?;
+            for m in rows.flatten() {
+                out.push(m);
+            }
         }
         out.reverse();
         Ok(out)
@@ -1045,14 +1352,338 @@ impl Storage {
         name: &str,
         avatar_url: &str,
     ) -> Result<Conversation, String> {
-        let u = uid.trim();
+        let u = canonical_conv_id(uid, false);
         if u.is_empty() {
             return Err("UID trống".to_string());
         }
-        let clean_name = if name.trim().is_empty() { u } else { name.trim() };
-        self.update_conversation_profile(u, u, false, clean_name, avatar_url.trim())?;
-        self.get_conversation(u)
+        let clean_name = if name.trim().is_empty() { u.as_str() } else { name.trim() };
+        self.update_conversation_profile(&u, &u, false, clean_name, avatar_url.trim())?;
+        self.get_conversation(&u)
             .ok_or_else(|| "Không tạo được hội thoại".to_string())
+    }
+
+    /// Idempotent startup SQLite auto-repair & migration:
+    /// 1) Canonicalizes `"u<>=6 digits>"` IDs and merges duplicate `(peer_id, is_group)` conversations losslessly.
+    /// 2) Rescues orphan messages whose `conv_id` lacks a row in `conversations`.
+    /// 3) Recovers missing `thumb_url`/`file_url`/readable `content` from raw JSON or URL payloads.
+    /// 4) Backfills missing sender names, reconciles timestamps & unread counts, and prunes empty unnamed stubs.
+    pub fn repair_and_migrate_db(&mut self) -> DbRepairStats {
+        let mut stats = DbRepairStats::default();
+
+        // Step 1: Canonicalize and merge duplicate conversations / u-prefixed conv_ids.
+        if let Ok(tx) = self.conn.transaction() {
+            #[derive(Clone)]
+            struct RawConvRow {
+                id: String,
+                peer_id: String,
+                name: String,
+                is_group: bool,
+                is_pinned: i32,
+                last_message: String,
+                last_ts: i64,
+                unread_count: i32,
+                avatar_url: String,
+                last_seen_msg_id: String,
+                manual_unread: i32,
+            }
+
+            let conv_rows: Vec<RawConvRow> = {
+                let Ok(mut st) = tx.prepare(
+                    "SELECT id, peer_id, name, is_group, is_pinned, last_message, last_ts, unread_count, avatar_url, last_seen_msg_id, manual_unread FROM conversations",
+                ) else {
+                    return stats;
+                };
+                let Ok(mapped) = st.query_map([], |r| {
+                    Ok(RawConvRow {
+                        id: r.get(0)?,
+                        peer_id: r.get(1)?,
+                        name: r.get(2)?,
+                        is_group: r.get::<_, i32>(3)? != 0,
+                        is_pinned: r.get(4)?,
+                        last_message: r.get(5)?,
+                        last_ts: r.get(6)?,
+                        unread_count: r.get(7)?,
+                        avatar_url: r.get(8)?,
+                        last_seen_msg_id: r.get(9)?,
+                        manual_unread: r.get(10)?,
+                    })
+                }) else {
+                    return stats;
+                };
+                mapped.filter_map(Result::ok).collect()
+            };
+
+            let existing_ids: HashSet<String> = conv_rows.iter().map(|c| c.id.clone()).collect();
+            let mut groups: HashMap<(String, bool), Vec<RawConvRow>> = HashMap::new();
+            for row in conv_rows {
+                let base_peer = if !row.peer_id.trim().is_empty() {
+                    canonical_conv_id(&row.peer_id, false)
+                } else {
+                    canonical_conv_id(&row.id, false)
+                };
+                let mut dst_id = canonical_conv_id(&row.id, row.is_group);
+                // Also fold short "u<digits>" if its raw "<digits>" sibling already exists as 1-1 conv.
+                if !row.is_group && dst_id == row.id {
+                    if let Some(stripped) = row.id.strip_prefix('u') {
+                        if !stripped.is_empty()
+                            && stripped.chars().all(|c| c.is_ascii_digit())
+                            && existing_ids.contains(stripped)
+                        {
+                            dst_id = stripped.to_string();
+                        }
+                    }
+                }
+                let group_key = if !base_peer.is_empty() && row.is_group {
+                    (format!("g{}", base_peer.trim_start_matches('g')), true)
+                } else if !base_peer.is_empty() && !row.is_group && dst_id == base_peer {
+                    (base_peer, false)
+                } else {
+                    (dst_id, row.is_group)
+                };
+                groups.entry(group_key).or_default().push(row);
+            }
+
+            let is_good_name = |c: &RawConvRow| -> bool {
+                let n = c.name.trim();
+                !n.is_empty() && n != c.id && n != c.peer_id
+            };
+
+            for ((canon_id, is_group), rows) in groups {
+                if canon_id.is_empty() {
+                    continue;
+                }
+                let needs_work = rows.len() > 1 || rows.iter().any(|r| r.id != canon_id);
+                if !needs_work {
+                    continue;
+                }
+                let canon_peer = if is_group {
+                    canon_id.trim_start_matches('g').to_string()
+                } else {
+                    canon_id.clone()
+                };
+                let mut best_name = String::new();
+                let mut best_name_good = false;
+                let mut best_avatar = String::new();
+                let mut best_pinned = 0i32;
+                let mut best_manual_unread = 0i32;
+                let mut best_unread = 0i32;
+                let mut best_last_seen = String::new();
+                let mut best_last_ts = 0i64;
+                let mut best_last_msg = String::new();
+
+                for r in &rows {
+                    let good = is_good_name(r);
+                    if good && (!best_name_good || r.id == canon_id) {
+                        best_name = r.name.clone();
+                        best_name_good = true;
+                    } else if best_name.is_empty() && !r.name.trim().is_empty() {
+                        best_name = r.name.clone();
+                    }
+                    if !r.avatar_url.trim().is_empty() && (best_avatar.is_empty() || r.id == canon_id) {
+                        best_avatar = r.avatar_url.clone();
+                    }
+                    best_pinned = best_pinned.max(r.is_pinned);
+                    best_manual_unread = best_manual_unread.max(r.manual_unread);
+                    best_unread = best_unread.max(r.unread_count);
+                    if compare_zalo_msg_id(&r.last_seen_msg_id, &best_last_seen) == Ordering::Greater {
+                        best_last_seen = r.last_seen_msg_id.clone();
+                    }
+                    if r.last_ts >= best_last_ts && !r.last_message.trim().is_empty() {
+                        best_last_ts = r.last_ts;
+                        best_last_msg = r.last_message.clone();
+                    } else if r.last_ts > best_last_ts {
+                        best_last_ts = r.last_ts;
+                    }
+                }
+                if best_name.is_empty() {
+                    best_name = canon_peer.clone();
+                }
+
+                let _ = tx.execute(
+                    "INSERT INTO conversations(id, peer_id, name, is_group, is_pinned, last_message, last_ts, unread_count, avatar_url, last_seen_msg_id, manual_unread)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     ON CONFLICT(id) DO UPDATE SET
+                        peer_id = excluded.peer_id,
+                        name = excluded.name,
+                        is_pinned = excluded.is_pinned,
+                        last_message = excluded.last_message,
+                        last_ts = excluded.last_ts,
+                        unread_count = excluded.unread_count,
+                        avatar_url = excluded.avatar_url,
+                        last_seen_msg_id = excluded.last_seen_msg_id,
+                        manual_unread = excluded.manual_unread",
+                    params![
+                        canon_id,
+                        canon_peer,
+                        best_name,
+                        if is_group { 1 } else { 0 },
+                        best_pinned,
+                        best_last_msg,
+                        best_last_ts,
+                        best_unread,
+                        best_avatar,
+                        best_last_seen,
+                        best_manual_unread
+                    ],
+                );
+
+                for r in &rows {
+                    if r.id != canon_id {
+                        let moved = tx.execute(
+                            "INSERT INTO messages(msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type)
+                             SELECT msg_id, cli_msg_id, ?2, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                             FROM messages WHERE conv_id = ?1
+                             ON CONFLICT(conv_id, msg_id) DO UPDATE SET
+                                cli_msg_id = CASE WHEN excluded.cli_msg_id != '' THEN excluded.cli_msg_id ELSE messages.cli_msg_id END,
+                                sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
+                                thumb_url = CASE
+                                    WHEN INSTR(messages.thumb_url, '#frames=') > 0 AND INSTR(excluded.thumb_url, '#frames=') = 0 THEN messages.thumb_url
+                                    WHEN excluded.thumb_url != '' THEN excluded.thumb_url
+                                    ELSE messages.thumb_url
+                                END,
+                                file_url = CASE WHEN excluded.file_url != '' THEN excluded.file_url ELSE messages.file_url END,
+                                quote_preview = CASE WHEN excluded.quote_preview != '' THEN excluded.quote_preview ELSE messages.quote_preview END,
+                                content = CASE
+                                    WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN excluded.content
+                                    WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN messages.content
+                                    WHEN messages.content = '' THEN excluded.content
+                                    WHEN LENGTH(excluded.content) > LENGTH(messages.content) THEN excluded.content
+                                    ELSE messages.content
+                                END",
+                            params![r.id, canon_id],
+                        ).unwrap_or(0);
+                        stats.merged_u_prefix_msgs += moved;
+                        let _ = tx.execute("DELETE FROM messages WHERE conv_id = ?1", params![r.id]);
+                        let _ = tx.execute("DELETE FROM conversations WHERE id = ?1", params![r.id]);
+                        stats.merged_convs += 1;
+                    }
+                }
+            }
+
+            // Also normalize any message conv_ids with "u<>=6 digits>" and rescue orphan message conv_ids.
+            let orphan_cids: Vec<String> = {
+                let mut out = Vec::new();
+                if let Ok(mut st) = tx.prepare(
+                    "SELECT DISTINCT m.conv_id
+                     FROM messages m
+                     LEFT JOIN conversations c ON c.id = m.conv_id
+                     WHERE c.id IS NULL OR (m.conv_id LIKE 'u%' AND LENGTH(m.conv_id) >= 7 AND SUBSTR(m.conv_id, 2) NOT GLOB '*[^0-9]*')",
+                ) {
+                    if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+                        for cid in rows.flatten() {
+                            out.push(cid);
+                        }
+                    }
+                }
+                out
+            };
+
+            for src_cid in orphan_cids {
+                let is_grp = src_cid.starts_with('g');
+                let canon_cid = canonical_conv_id(&src_cid, is_grp);
+                if canon_cid.is_empty() {
+                    continue;
+                }
+                let peer_id = if is_grp {
+                    canon_cid.trim_start_matches('g').to_string()
+                } else {
+                    canon_cid.clone()
+                };
+                let (prof_name, prof_avt) = if !is_grp {
+                    tx.query_row::<(String, String), _, _>(
+                        "SELECT name, avatar_url FROM user_profiles WHERE uid = ?1 LIMIT 1",
+                        params![peer_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap_or_else(|_| (peer_id.clone(), String::new()))
+                } else {
+                    (peer_id.clone(), String::new())
+                };
+                let conv_name = if prof_name.trim().is_empty() {
+                    peer_id.clone()
+                } else {
+                    prof_name
+                };
+                let inserted_conv = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO conversations(id, peer_id, name, is_group, is_pinned, last_message, last_ts, unread_count, avatar_url)
+                         VALUES (?1, ?2, ?3, ?4, 0, '', 0, 0, ?5)",
+                        params![canon_cid, peer_id, conv_name, if is_grp { 1 } else { 0 }, prof_avt],
+                    )
+                    .unwrap_or(0);
+                if inserted_conv > 0 {
+                    stats.rescued_orphan_convs += 1;
+                }
+                if src_cid != canon_cid {
+                    let moved = tx
+                        .execute(
+                            "INSERT INTO messages(msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type)
+                             SELECT msg_id, cli_msg_id, ?2, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                             FROM messages WHERE conv_id = ?1
+                             ON CONFLICT(conv_id, msg_id) DO UPDATE SET
+                                thumb_url = CASE WHEN excluded.thumb_url != '' THEN excluded.thumb_url ELSE messages.thumb_url END,
+                                file_url = CASE WHEN excluded.file_url != '' THEN excluded.file_url ELSE messages.file_url END,
+                                quote_preview = CASE WHEN excluded.quote_preview != '' THEN excluded.quote_preview ELSE messages.quote_preview END",
+                            params![src_cid, canon_cid],
+                        )
+                        .unwrap_or(0);
+                    stats.merged_u_prefix_msgs += moved;
+                    let _ = tx.execute("DELETE FROM messages WHERE conv_id = ?1", params![src_cid]);
+                }
+            }
+
+            let _ = tx.commit();
+        }
+
+        // Step 2: Recover missing thumb_url / file_url / readable content from raw JSON or URL payloads.
+        if let Ok(tx) = self.conn.transaction() {
+            let candidates: Vec<(String, String, String, String, String, String)> = {
+                let mut out = Vec::new();
+                if let Ok(mut st) = tx.prepare(
+                    "SELECT conv_id, msg_id, content, thumb_url, file_url, msg_type
+                     FROM messages
+                     WHERE LTRIM(content) LIKE '{%'
+                        OR (msg_type IN ('chat.recommended', 'chat.webcontent', 'chat.location.new')
+                            AND file_url = ''
+                            AND (content LIKE '%http://%' OR content LIKE '%https://%' OR msg_type = 'chat.location.new'))
+                        OR (msg_type IN ('chat.photo', 'chat.doodle', 'chat.gif', 'chat.video.msg', 'chat.video.live.msg')
+                            AND (thumb_url = '' OR file_url = '')
+                            AND (thumb_url != '' OR file_url != '' OR content LIKE '%http://%' OR content LIKE '%https://%'))",
+                ) {
+                    if let Ok(rows) = st.query_map([], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                    }) {
+                        for row in rows.flatten() {
+                            out.push(row);
+                        }
+                    }
+                }
+                out
+            };
+
+            if !candidates.is_empty() {
+                if let Ok(mut upd) = tx.prepare(
+                    "UPDATE messages SET content = ?3, thumb_url = ?4, file_url = ?5 WHERE conv_id = ?1 AND msg_id = ?2",
+                ) {
+                    for (cid, mid, content, thumb_url, file_url, msg_type) in candidates {
+                        if let Some((nc, nt, nf)) =
+                            recover_message_row_payload(&content, &thumb_url, &file_url, &msg_type)
+                        {
+                            if upd.execute(params![cid, mid, nc, nt, nf]).is_ok() {
+                                stats.repaired_payloads += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tx.commit();
+        }
+
+        stats.backfilled_senders = self.backfill_missing_sender_names();
+        self.reconcile_conversation_timestamps();
+        self.reconcile_unread_counts();
+        self.prune_ghost_conversations();
+        stats
     }
 
     pub fn delete_message_local(&self, conv_id: &str, msg_id: &str, cli_msg_id: &str) -> bool {
@@ -1097,43 +1728,63 @@ impl Storage {
         media_filter: Option<ConvMediaKind>,
         limit: usize,
     ) -> Result<Vec<ChatMessage>, String> {
-        let q = query.trim().to_lowercase();
+        let matcher = TextQueryMatcher::new(query);
         let cap = limit.max(1);
+        let (primary, alt) = conv_id_variants(conv_id);
+        let sql = if alt.is_some() {
+            "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+             FROM messages
+             WHERE conv_id IN (?1, ?2)
+             ORDER BY timestamp_ms DESC,
+                      CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
+                      msg_id DESC"
+        } else {
+            "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+             FROM messages
+             WHERE conv_id = ?1
+             ORDER BY timestamp_ms DESC,
+                      CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
+                      msg_id DESC"
+        };
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
-                 FROM messages
-                 WHERE conv_id = ?1
-                 ORDER BY timestamp_ms DESC,
-                          CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
-                          msg_id DESC",
-            )
+            .prepare(sql)
             .map_err(|e| format!("prep search_in_conv: {e}"))?;
-        let mut rows = stmt
-            .query(params![conv_id.trim()])
-            .map_err(|e| format!("query search_in_conv: {e}"))?;
+        let mut rows = if let Some(alt_id) = alt {
+            stmt.query(params![primary, alt_id])
+        } else {
+            stmt.query(params![primary])
+        }
+        .map_err(|e| format!("query search_in_conv: {e}"))?;
+
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(|e| format!("step search_in_conv: {e}"))? {
-            let Ok(m) = read_chat_message_row(row) else {
-                continue;
-            };
+            let msg_type = row_ref_str(row, 12);
+            let content = row_ref_str(row, 5);
+            let file_url = row_ref_str(row, 7);
             if let Some(kind) = media_filter {
-                if !msg_matches_media_kind(&m, kind) {
+                if !msg_matches_media_kind_fields(msg_type, content, file_url, kind) {
                     continue;
                 }
             }
-            if !q.is_empty() {
-                let matched = m.content.to_lowercase().contains(&q)
-                    || m.sender_name.to_lowercase().contains(&q)
-                    || m.file_url.to_lowercase().contains(&q);
+            if !matcher.is_empty() {
+                let sender_name = row_ref_str(row, 4);
+                let thumb_url = row_ref_str(row, 6);
+                let quote_preview = row_ref_str(row, 8);
+                let matched = content_matches_query(content, &matcher)
+                    || matcher.matches(sender_name)
+                    || matcher.matches(file_url)
+                    || matcher.matches(thumb_url)
+                    || matcher.matches(quote_preview);
                 if !matched {
                     continue;
                 }
             }
-            out.push(m);
-            if out.len() >= cap {
-                break;
+            if let Ok(m) = read_chat_message_row(row) {
+                out.push(m);
+                if out.len() >= cap {
+                    break;
+                }
             }
         }
         Ok(out)
@@ -1145,14 +1796,15 @@ impl Storage {
         scope: GlobalSearchScope,
         limit: usize,
     ) -> Result<(Vec<Conversation>, Vec<SearchHit>), String> {
-        let q = query.trim().to_lowercase();
+        let matcher = TextQueryMatcher::new(query);
         let cap = limit.max(1);
         let mut matched_convs = Vec::new();
 
-        if matches!(scope, GlobalSearchScope::All | GlobalSearchScope::Conversations) && !q.is_empty()
+        if matches!(scope, GlobalSearchScope::All | GlobalSearchScope::Conversations)
+            && !matcher.is_empty()
         {
             for conv in self.load_conversations()? {
-                if conv.name.to_lowercase().contains(&q) || conv.peer_id.to_lowercase().contains(&q) {
+                if matcher.matches(&conv.name) || matcher.matches(&conv.peer_id) {
                     matched_convs.push(conv);
                     if matched_convs.len() >= cap.min(30) {
                         break;
@@ -1164,7 +1816,7 @@ impl Storage {
         if scope == GlobalSearchScope::Conversations {
             return Ok((matched_convs, Vec::new()));
         }
-        if q.is_empty()
+        if matcher.is_empty()
             && !matches!(
                 scope,
                 GlobalSearchScope::Media | GlobalSearchScope::Files | GlobalSearchScope::Links
@@ -1173,57 +1825,78 @@ impl Storage {
             return Ok((matched_convs, Vec::new()));
         }
 
+        let scope_where = match scope {
+            GlobalSearchScope::Media => {
+                "WHERE (m.msg_type IN ('chat.photo', 'chat.doodle', 'chat.gif', 'chat.video.msg', 'chat.video.live.msg', 'chat.video', 'photo', 'video') OR m.msg_type LIKE 'chat.photo.%' OR m.msg_type LIKE 'chat.video.%')"
+            }
+            GlobalSearchScope::Files => "WHERE m.msg_type IN ('share.file', 'chat.file')",
+            GlobalSearchScope::Links => {
+                "WHERE m.msg_type IN ('chat.recommended', 'webchat', 'chat.webcontent')"
+            }
+            GlobalSearchScope::Messages | GlobalSearchScope::All => "",
+            GlobalSearchScope::Conversations => return Ok((matched_convs, Vec::new())),
+        };
+        let sql = format!(
+            "SELECT m.msg_id, m.cli_msg_id, m.conv_id, m.sender_id, m.sender_name, m.content,
+                    m.thumb_url, m.file_url, m.quote_preview, m.reactions, m.timestamp_ms, m.is_self, m.msg_type,
+                    COALESCE(NULLIF(c.name, ''), m.conv_id) AS conv_name,
+                    COALESCE(c.is_group, 0) AS is_group
+             FROM messages m
+             LEFT JOIN conversations c ON c.id = m.conv_id
+             {scope_where}
+             ORDER BY m.timestamp_ms DESC,
+                      CASE WHEN m.msg_id != '' AND m.msg_id NOT GLOB '*[^0-9]*' THEN CAST(m.msg_id AS INTEGER) ELSE 0 END DESC,
+                      m.msg_id DESC"
+        );
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT m.msg_id, m.cli_msg_id, m.conv_id, m.sender_id, m.sender_name, m.content,
-                        m.thumb_url, m.file_url, m.quote_preview, m.reactions, m.timestamp_ms, m.is_self, m.msg_type,
-                        COALESCE(NULLIF(c.name, ''), m.conv_id) AS conv_name,
-                        COALESCE(c.is_group, 0) AS is_group
-                 FROM messages m
-                 LEFT JOIN conversations c ON c.id = m.conv_id
-                 ORDER BY m.timestamp_ms DESC,
-                          CASE WHEN m.msg_id != '' AND m.msg_id NOT GLOB '*[^0-9]*' THEN CAST(m.msg_id AS INTEGER) ELSE 0 END DESC,
-                          m.msg_id DESC",
-            )
+            .prepare(&sql)
             .map_err(|e| format!("prep search_global: {e}"))?;
         let mut rows = stmt
             .query([])
             .map_err(|e| format!("query search_global: {e}"))?;
         let mut hits = Vec::new();
         while let Some(row) = rows.next().map_err(|e| format!("step search_global: {e}"))? {
-            let Ok(msg) = read_chat_message_row(row) else {
-                continue;
-            };
+            let msg_type = row_ref_str(row, 12);
+            let content = row_ref_str(row, 5);
+            let file_url = row_ref_str(row, 7);
             match scope {
                 GlobalSearchScope::Media => {
-                    if !msg_matches_media_kind(&msg, ConvMediaKind::PhotoVideo) {
+                    if !msg_matches_media_kind_fields(msg_type, content, file_url, ConvMediaKind::PhotoVideo) {
                         continue;
                     }
                 }
                 GlobalSearchScope::Files => {
-                    if !msg_matches_media_kind(&msg, ConvMediaKind::File) {
+                    if !msg_matches_media_kind_fields(msg_type, content, file_url, ConvMediaKind::File) {
                         continue;
                     }
                 }
                 GlobalSearchScope::Links => {
-                    if !msg_matches_media_kind(&msg, ConvMediaKind::Link) {
+                    if !msg_matches_media_kind_fields(msg_type, content, file_url, ConvMediaKind::Link) {
                         continue;
                     }
                 }
                 GlobalSearchScope::Messages | GlobalSearchScope::All => {}
                 GlobalSearchScope::Conversations => break,
             }
-            let conv_name: String = row.get(13).unwrap_or_else(|_| msg.conv_id.clone());
-            let is_group = row.get::<_, i32>(14).unwrap_or(0) != 0;
-            if !q.is_empty() {
-                let matched = msg.content.to_lowercase().contains(&q)
-                    || msg.sender_name.to_lowercase().contains(&q)
-                    || msg.file_url.to_lowercase().contains(&q);
+            if !matcher.is_empty() {
+                let sender_name = row_ref_str(row, 4);
+                let thumb_url = row_ref_str(row, 6);
+                let quote_preview = row_ref_str(row, 8);
+                let matched = content_matches_query(content, &matcher)
+                    || matcher.matches(sender_name)
+                    || matcher.matches(file_url)
+                    || matcher.matches(thumb_url)
+                    || matcher.matches(quote_preview);
                 if !matched {
                     continue;
                 }
             }
+            let Ok(msg) = read_chat_message_row(row) else {
+                continue;
+            };
+            let conv_name: String = row.get(13).unwrap_or_else(|_| msg.conv_id.clone());
+            let is_group = row.get::<_, i32>(14).unwrap_or(0) != 0;
             hits.push(SearchHit {
                 conv_id: msg.conv_id.clone(),
                 conv_name,
@@ -1244,65 +1917,114 @@ impl Storage {
         target_ts: i64,
         half_window: usize,
     ) -> Result<Vec<ChatMessage>, String> {
-        let cid = conv_id.trim();
+        let (primary, alt) = conv_id_variants(conv_id);
         let half = half_window.max(1) as i64;
         let resolved_ts = if target_ts > 0 {
             target_ts
         } else {
-            self.get_message(cid, target_msg_id)
+            self.get_message(&primary, target_msg_id)
+                .or_else(|| alt.as_deref().and_then(|a| self.get_message(a, target_msg_id)))
                 .map(|m| m.timestamp_ms)
                 .unwrap_or(0)
         };
 
-        let mut before_stmt = self
-            .conn
-            .prepare(
-                "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
-                 FROM messages
-                 WHERE conv_id = ?1 AND timestamp_ms <= ?2
-                 ORDER BY timestamp_ms DESC,
-                          CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
-                          msg_id DESC
-                 LIMIT ?3",
-            )
-            .map_err(|e| format!("prep load_around_before: {e}"))?;
         let mut combined = Vec::new();
         let mut seen = HashSet::new();
-
-        for m in before_stmt
-            .query_map(params![cid, resolved_ts, half], read_chat_message_row)
-            .map_err(|e| format!("query load_around_before: {e}"))?
-            .flatten()
-        {
-            if seen.insert(m.msg_id.clone()) {
-                combined.push(m);
+        if let Some(ref alt_id) = alt {
+            let mut before_stmt = self
+                .conn
+                .prepare(
+                    "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                     FROM messages
+                     WHERE conv_id IN (?1, ?2) AND timestamp_ms <= ?3
+                     ORDER BY timestamp_ms DESC,
+                              CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
+                              msg_id DESC
+                     LIMIT ?4",
+                )
+                .map_err(|e| format!("prep load_around_before: {e}"))?;
+            for m in before_stmt
+                .query_map(params![primary, alt_id, resolved_ts, half], read_chat_message_row)
+                .map_err(|e| format!("query load_around_before: {e}"))?
+                .flatten()
+            {
+                if seen.insert(m.msg_id.clone()) {
+                    combined.push(m);
+                }
             }
-        }
 
-        let mut after_stmt = self
-            .conn
-            .prepare(
-                "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
-                 FROM messages
-                 WHERE conv_id = ?1 AND timestamp_ms > ?2
-                 ORDER BY timestamp_ms ASC,
-                          CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END ASC,
-                          msg_id ASC
-                 LIMIT ?3",
-            )
-            .map_err(|e| format!("prep load_around_after: {e}"))?;
-        for m in after_stmt
-            .query_map(params![cid, resolved_ts, half], read_chat_message_row)
-            .map_err(|e| format!("query load_around_after: {e}"))?
-            .flatten()
-        {
-            if seen.insert(m.msg_id.clone()) {
-                combined.push(m);
+            let mut after_stmt = self
+                .conn
+                .prepare(
+                    "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                     FROM messages
+                     WHERE conv_id IN (?1, ?2) AND timestamp_ms > ?3
+                     ORDER BY timestamp_ms ASC,
+                              CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END ASC,
+                              msg_id ASC
+                     LIMIT ?4",
+                )
+                .map_err(|e| format!("prep load_around_after: {e}"))?;
+            for m in after_stmt
+                .query_map(params![primary, alt_id, resolved_ts, half], read_chat_message_row)
+                .map_err(|e| format!("query load_around_after: {e}"))?
+                .flatten()
+            {
+                if seen.insert(m.msg_id.clone()) {
+                    combined.push(m);
+                }
+            }
+        } else {
+            let mut before_stmt = self
+                .conn
+                .prepare(
+                    "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                     FROM messages
+                     WHERE conv_id = ?1 AND timestamp_ms <= ?2
+                     ORDER BY timestamp_ms DESC,
+                              CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
+                              msg_id DESC
+                     LIMIT ?3",
+                )
+                .map_err(|e| format!("prep load_around_before: {e}"))?;
+            for m in before_stmt
+                .query_map(params![primary, resolved_ts, half], read_chat_message_row)
+                .map_err(|e| format!("query load_around_before: {e}"))?
+                .flatten()
+            {
+                if seen.insert(m.msg_id.clone()) {
+                    combined.push(m);
+                }
+            }
+
+            let mut after_stmt = self
+                .conn
+                .prepare(
+                    "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                     FROM messages
+                     WHERE conv_id = ?1 AND timestamp_ms > ?2
+                     ORDER BY timestamp_ms ASC,
+                              CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END ASC,
+                              msg_id ASC
+                     LIMIT ?3",
+                )
+                .map_err(|e| format!("prep load_around_after: {e}"))?;
+            for m in after_stmt
+                .query_map(params![primary, resolved_ts, half], read_chat_message_row)
+                .map_err(|e| format!("query load_around_after: {e}"))?
+                .flatten()
+            {
+                if seen.insert(m.msg_id.clone()) {
+                    combined.push(m);
+                }
             }
         }
 
         if !target_msg_id.trim().is_empty() && !seen.contains(target_msg_id.trim()) {
-            if let Some(target_msg) = self.get_message(cid, target_msg_id) {
+            if let Some(target_msg) = self
+                .get_message(&primary, target_msg_id)
+                .or_else(|| alt.as_deref().and_then(|a| self.get_message(a, target_msg_id)))
+            {
                 combined.push(target_msg);
             }
         }
@@ -1322,52 +2044,252 @@ impl Storage {
         limit: usize,
     ) -> Result<Vec<ChatMessage>, String> {
         let cap = limit.max(1);
-        let sql = match kind {
-            ConvMediaKind::PhotoVideo => {
-                "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
-                 FROM messages
-                 WHERE conv_id = ?1 AND msg_type IN ('chat.photo', 'chat.doodle', 'chat.gif', 'chat.video.msg', 'chat.video.live.msg')
-                 ORDER BY timestamp_ms DESC,
-                          CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
-                          msg_id DESC"
-            }
-            ConvMediaKind::File => {
-                "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
-                 FROM messages
-                 WHERE conv_id = ?1 AND msg_type = 'share.file'
-                 ORDER BY timestamp_ms DESC,
-                          CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
-                          msg_id DESC"
-            }
-            ConvMediaKind::Link | ConvMediaKind::Location => {
-                "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
-                 FROM messages
-                 WHERE conv_id = ?1
-                 ORDER BY timestamp_ms DESC,
-                          CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
-                          msg_id DESC"
-            }
+        let (primary, alt) = conv_id_variants(conv_id);
+        let cid_cond = if alt.is_some() {
+            "conv_id IN (?1, ?2)"
+        } else {
+            "conv_id = ?1"
         };
+        let type_cond = match kind {
+            ConvMediaKind::PhotoVideo => {
+                "AND (msg_type IN ('chat.photo', 'chat.doodle', 'chat.gif', 'chat.video.msg', 'chat.video.live.msg', 'chat.video', 'photo', 'video') OR msg_type LIKE 'chat.photo.%' OR msg_type LIKE 'chat.video.%')"
+            }
+            ConvMediaKind::File => "AND msg_type IN ('share.file', 'chat.file')",
+            ConvMediaKind::Link | ConvMediaKind::Location => "",
+        };
+        let sql = format!(
+            "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+             FROM messages
+             WHERE {cid_cond} {type_cond}
+             ORDER BY timestamp_ms DESC,
+                      CASE WHEN msg_id != '' AND msg_id NOT GLOB '*[^0-9]*' THEN CAST(msg_id AS INTEGER) ELSE 0 END DESC,
+                      msg_id DESC"
+        );
         let mut stmt = self
             .conn
-            .prepare(sql)
+            .prepare(&sql)
             .map_err(|e| format!("prep load_conv_media: {e}"))?;
-        let mut rows = stmt
-            .query(params![conv_id.trim()])
-            .map_err(|e| format!("query load_conv_media: {e}"))?;
+        let mut rows = if let Some(alt_id) = alt {
+            stmt.query(params![primary, alt_id])
+        } else {
+            stmt.query(params![primary])
+        }
+        .map_err(|e| format!("query load_conv_media: {e}"))?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().map_err(|e| format!("step load_conv_media: {e}"))? {
-            let Ok(m) = read_chat_message_row(row) else {
-                continue;
-            };
-            if msg_matches_media_kind(&m, kind) {
-                out.push(m);
-                if out.len() >= cap {
-                    break;
+            let msg_type = row_ref_str(row, 12);
+            let content = row_ref_str(row, 5);
+            let file_url = row_ref_str(row, 7);
+            if msg_matches_media_kind_fields(msg_type, content, file_url, kind) {
+                if let Ok(m) = read_chat_message_row(row) {
+                    out.push(m);
+                    if out.len() >= cap {
+                        break;
+                    }
                 }
             }
         }
         Ok(out)
+    }
+}
+
+fn clean_http_url_opt(raw: &str) -> String {
+    let s = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | ',' | ';'));
+    if s.starts_with("https://") || s.starts_with("http://") {
+        s.to_string()
+    } else if s.starts_with("//") && s.len() > 2 {
+        format!("https:{s}")
+    } else {
+        String::new()
+    }
+}
+
+fn extract_first_url_from_text(raw: &str) -> String {
+    for tok in raw.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '\\')) {
+        let u = clean_http_url_opt(tok);
+        if u.starts_with("http://") || u.starts_with("https://") {
+            return u;
+        }
+    }
+    String::new()
+}
+
+fn recover_message_row_payload(
+    content: &str,
+    thumb_url: &str,
+    file_url: &str,
+    msg_type: &str,
+) -> Option<(String, String, String)> {
+    let mut new_content = content.to_string();
+    let mut new_thumb = thumb_url.to_string();
+    let mut new_file = file_url.to_string();
+
+    let trimmed = content.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+            let params_obj = match obj.get("params") {
+                Some(Value::Object(_)) => obj.get("params").cloned(),
+                Some(Value::String(s)) => serde_json::from_str::<Value>(s.trim()).ok(),
+                _ => None,
+            };
+            let get_s = |keys: &[&str]| -> String {
+                for layer in [Some(&obj), params_obj.as_ref()].into_iter().flatten() {
+                    for &k in keys {
+                        if let Some(v) = layer.get(k).and_then(|v| v.as_str()) {
+                            let t = v.trim();
+                            if !t.is_empty() {
+                                return t.to_string();
+                            }
+                        }
+                    }
+                }
+                String::new()
+            };
+            let get_u = |keys: &[&str]| -> String {
+                for layer in [Some(&obj), params_obj.as_ref()].into_iter().flatten() {
+                    for &k in keys {
+                        if let Some(v) = layer.get(k).and_then(|v| v.as_str()) {
+                            let u = clean_http_url_opt(v);
+                            if !u.is_empty() {
+                                return u;
+                            }
+                        }
+                    }
+                }
+                String::new()
+            };
+
+            if new_file.is_empty() {
+                new_file = get_u(&["hdUrl", "oriUrl", "href", "url", "src_url", "normalUrl"]);
+            }
+            if new_thumb.is_empty() {
+                new_thumb = get_u(&["thumb", "thumbUrl", "hdThumb", "normalUrl", "oriUrl"]);
+            }
+            if msg_type == "chat.sticker" && new_thumb.is_empty() {
+                if let Some(sid) = obj
+                    .get("id")
+                    .or_else(|| obj.get("stickerId"))
+                    .and_then(|v| v.as_i64())
+                    .filter(|&v| v > 0)
+                {
+                    new_thumb = format!(
+                        "https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid={sid}&size=130"
+                    );
+                }
+            }
+            if matches!(msg_type, "chat.photo" | "chat.doodle" | "chat.gif") {
+                if new_thumb.is_empty() {
+                    new_thumb = new_file.clone();
+                }
+                if new_file.is_empty() {
+                    new_file = new_thumb.clone();
+                }
+            }
+            let title = get_s(&["title", "fileName", "file_name", "mediaTitle", "msg", "text"]);
+            let desc = get_s(&["description", "desc"]);
+            new_content = match msg_type {
+                "chat.photo" | "chat.doodle" => {
+                    if title.is_empty() {
+                        "[Hình ảnh]".to_string()
+                    } else {
+                        format!("[Hình ảnh] {title}")
+                    }
+                }
+                "chat.video.msg" | "chat.video.live.msg" => {
+                    if title.is_empty() {
+                        "[Video]".to_string()
+                    } else {
+                        format!("[Video] {title}")
+                    }
+                }
+                "share.file" | "chat.file" => {
+                    if title.is_empty() {
+                        "[File đính kèm]".to_string()
+                    } else {
+                        format!("[File] {title}")
+                    }
+                }
+                "chat.recommended" | "chat.webcontent" => {
+                    crate::protocol::format_link_card_storage(&title, "", &desc, &new_file)
+                }
+                "chat.location.new" => {
+                    if new_file.is_empty() {
+                        let lat = obj
+                            .get("lat")
+                            .or_else(|| obj.get("latitude"))
+                            .and_then(|v| v.as_f64())
+                            .or_else(|| {
+                                params_obj
+                                    .as_ref()
+                                    .and_then(|p| p.get("latitude").or_else(|| p.get("lat")))
+                                    .and_then(|v| v.as_f64())
+                            });
+                        let lon = obj
+                            .get("lo")
+                            .or_else(|| obj.get("lon"))
+                            .or_else(|| obj.get("longitude"))
+                            .and_then(|v| v.as_f64())
+                            .or_else(|| {
+                                params_obj
+                                    .as_ref()
+                                    .and_then(|p| p.get("longitude").or_else(|| p.get("lo")))
+                                    .and_then(|v| v.as_f64())
+                            });
+                        if let (Some(la), Some(lo)) = (lat, lon) {
+                            if crate::map_view::is_valid_lat_lon(la, lo) {
+                                new_file = crate::map_view::google_maps_url(la, lo);
+                            }
+                        }
+                    }
+                    if title.is_empty() {
+                        "[Vị trí]".to_string()
+                    } else {
+                        format!("[Vị trí] {title}")
+                    }
+                }
+                "chat.sticker" => "[Sticker]".to_string(),
+                _ => {
+                    if !title.is_empty() {
+                        title
+                    } else if !desc.is_empty() {
+                        desc
+                    } else if !new_file.is_empty() {
+                        new_file.clone()
+                    } else {
+                        content.to_string()
+                    }
+                }
+            };
+        }
+    } else if matches!(msg_type, "chat.recommended" | "chat.webcontent") && new_file.is_empty() {
+        let extracted = extract_first_url_from_text(content);
+        if !extracted.is_empty() {
+            new_file = extracted;
+        }
+    } else if msg_type == "chat.location.new" && new_file.is_empty() {
+        if let Some(coords) = crate::map_view::extract_map_coords(msg_type, content, file_url) {
+            new_file = crate::map_view::google_maps_url(coords.lat, coords.lon);
+        }
+    } else if matches!(msg_type, "chat.photo" | "chat.doodle" | "chat.gif") {
+        if new_thumb.is_empty() && !new_file.is_empty() {
+            new_thumb = new_file.clone();
+        } else if new_file.is_empty() && !new_thumb.is_empty() {
+            new_file = new_thumb.clone();
+        } else if new_thumb.is_empty() && new_file.is_empty() {
+            let extracted = extract_first_url_from_text(content);
+            if !extracted.is_empty() {
+                new_thumb = extracted.clone();
+                new_file = extracted;
+            }
+        }
+    }
+
+    if new_content != content || new_thumb != thumb_url || new_file != file_url {
+        Some((new_content, new_thumb, new_file))
+    } else {
+        None
     }
 }
 
@@ -1389,33 +2311,48 @@ fn read_chat_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChatMessage>
     })
 }
 
-pub fn msg_matches_media_kind(m: &ChatMessage, kind: ConvMediaKind) -> bool {
+fn msg_matches_media_kind_fields(
+    msg_type: &str,
+    content: &str,
+    file_url: &str,
+    kind: ConvMediaKind,
+) -> bool {
     match kind {
-        ConvMediaKind::PhotoVideo => matches!(
-            m.msg_type.as_str(),
-            "chat.photo" | "chat.doodle" | "chat.gif" | "chat.video.msg" | "chat.video.live.msg"
-        ),
-        ConvMediaKind::File => m.msg_type == "share.file",
+        ConvMediaKind::PhotoVideo => {
+            matches!(
+                msg_type,
+                "chat.photo" | "chat.doodle" | "chat.gif" | "chat.video.msg" | "chat.video.live.msg" | "chat.video" | "photo" | "video"
+            ) || msg_type.starts_with("chat.photo.")
+                || msg_type.starts_with("chat.video.")
+        }
+        ConvMediaKind::File => matches!(msg_type, "share.file" | "chat.file"),
         ConvMediaKind::Location => {
-            m.msg_type == "chat.location.new"
-                || crate::map_view::extract_map_coords(&m.msg_type, &m.content, &m.file_url)
-                    .is_some()
+            msg_type == "chat.location.new"
+                || crate::map_view::extract_map_coords(msg_type, content, file_url).is_some()
         }
         ConvMediaKind::Link => {
-            let is_loc = m.msg_type == "chat.location.new"
-                || crate::map_view::extract_map_coords(&m.msg_type, &m.content, &m.file_url)
-                    .is_some();
+            let is_loc = msg_type == "chat.location.new"
+                || crate::map_view::extract_map_coords(msg_type, content, file_url).is_some();
             if is_loc {
                 return false;
             }
-            m.msg_type == "chat.recommended"
-                || (m.msg_type == "webchat"
-                    && (m.file_url.starts_with("https://")
-                        || m.file_url.starts_with("http://")
-                        || m.content.contains("https://")
-                        || m.content.contains("http://")))
+            if msg_type == "chat.recommended" {
+                let is_call_or_card =
+                    content.starts_with("[Cuộc gọi") || content.starts_with("[Danh thiếp");
+                return !is_call_or_card || !file_url.trim().is_empty();
+            }
+            matches!(msg_type, "webchat" | "chat.webcontent")
+                && (file_url.starts_with("https://")
+                    || file_url.starts_with("http://")
+                    || content.contains("https://")
+                    || content.contains("http://"))
         }
     }
+}
+
+#[allow(dead_code)]
+pub fn msg_matches_media_kind(m: &ChatMessage, kind: ConvMediaKind) -> bool {
+    msg_matches_media_kind_fields(&m.msg_type, &m.content, &m.file_url, kind)
 }
 
 #[cfg(test)]
@@ -2095,5 +3032,275 @@ mod tests {
         assert!(st.delete_message_local("u77", "10", "10"));
         assert!(st.get_message("u77", "10").is_none());
         assert_eq!(st.get_conversation("u77").unwrap().last_message, "");
+    }
+
+    #[test]
+    fn search_supports_vietnamese_diacritic_folding_nfd_quote_and_json() {
+        let mut st = Storage::open_in_memory().expect("in-memory sqlite");
+        st.upsert_conversations(&[
+            Conversation {
+                id: "1000000000000001001".to_string(),
+                peer_id: "1000000000000001001".to_string(),
+                name: "Nguyễn Hiển".to_string(),
+                is_group: false,
+                is_pinned: false,
+                last_message: String::new(),
+                last_ts: 1000,
+                unread_count: 0,
+                avatar_url: String::new(),
+            },
+            Conversation {
+                id: "g555666777".to_string(),
+                peer_id: "555666777".to_string(),
+                name: "Kế hoạch Quý 4".to_string(),
+                is_group: true,
+                is_pinned: false,
+                last_message: String::new(),
+                last_ts: 900,
+                unread_count: 0,
+                avatar_url: String::new(),
+            },
+        ])
+        .unwrap();
+
+        st.insert_messages_batch(&[
+            ChatMessage {
+                msg_id: "1".to_string(),
+                cli_msg_id: "1".to_string(),
+                conv_id: "1000000000000001001".to_string(),
+                sender_id: "1000000000000001001".to_string(),
+                sender_name: "Nguyễn Hiển".to_string(),
+                content: "Họp với Hiển lúc 9h".to_string(),
+                thumb_url: String::new(),
+                file_url: String::new(),
+                quote_preview: String::new(),
+                reactions: String::new(),
+                timestamp_ms: 1000,
+                is_self: false,
+                msg_type: "webchat".to_string(),
+            },
+            ChatMessage {
+                msg_id: "2".to_string(),
+                cli_msg_id: "2".to_string(),
+                conv_id: "1000000000000001001".to_string(),
+                sender_id: "self".to_string(),
+                sender_name: "Tôi".to_string(),
+                content: "Ok nha".to_string(),
+                thumb_url: String::new(),
+                file_url: String::new(),
+                quote_preview: "Hiển: Nhớ gửi báo cáo".to_string(),
+                reactions: String::new(),
+                timestamp_ms: 2000,
+                is_self: true,
+                msg_type: "webchat".to_string(),
+            },
+            ChatMessage {
+                msg_id: "3".to_string(),
+                cli_msg_id: "3".to_string(),
+                conv_id: "1000000000000001001".to_string(),
+                sender_id: "1000000000000001001".to_string(),
+                sender_name: "Nguyễn Hiển".to_string(),
+                content: "Hie\u{0302}\u{0309}n gửi ảnh NFD".to_string(),
+                thumb_url: "https://cdn.example/img.jpg".to_string(),
+                file_url: "https://cdn.example/img.jpg".to_string(),
+                quote_preview: String::new(),
+                reactions: String::new(),
+                timestamp_ms: 3000,
+                is_self: false,
+                msg_type: "chat.photo".to_string(),
+            },
+            ChatMessage {
+                msg_id: "4".to_string(),
+                cli_msg_id: "4".to_string(),
+                conv_id: "1000000000000001001".to_string(),
+                sender_id: "1000000000000001001".to_string(),
+                sender_name: "Trần Minh".to_string(),
+                content: r#"{"title":"Tài liệu hợp đồng","href":"https://files.example/hd.pdf"}"#.to_string(),
+                thumb_url: String::new(),
+                file_url: String::new(),
+                quote_preview: String::new(),
+                reactions: String::new(),
+                timestamp_ms: 4000,
+                is_self: false,
+                msg_type: "chat.recommended".to_string(),
+            },
+        ])
+        .unwrap();
+
+        // ASCII unaccented "hien" matches NFC "Hiển", quote_preview "Hiển", and NFD "Hie\u{0302}\u{0309}n"
+        let ascii_hits = st
+            .search_messages_in_conv("1000000000000001001", "hien", None, 50)
+            .unwrap();
+        assert_eq!(ascii_hits.len(), 3);
+
+        // Exact NFC accented query "hiển" matches both NFC and NFD, and does not falsely match unrelated tone
+        let nfc_hits = st
+            .search_messages_in_conv("1000000000000001001", "hiển", None, 50)
+            .unwrap();
+        assert_eq!(nfc_hits.len(), 3);
+        assert!(st
+            .search_messages_in_conv("1000000000000001001", "hiền", None, 50)
+            .unwrap()
+            .is_empty());
+
+        // Quote preview search ("bao cao") + JSON content search ("hop dong")
+        let quote_hits = st
+            .search_messages_in_conv("1000000000000001001", "bao cao", None, 50)
+            .unwrap();
+        assert_eq!(quote_hits.len(), 1);
+        assert_eq!(quote_hits[0].msg_id, "2");
+
+        let json_hits = st
+            .search_messages_in_conv("1000000000000001001", "hop dong", None, 50)
+            .unwrap();
+        assert_eq!(json_hits.len(), 1);
+        assert_eq!(json_hits[0].msg_id, "4");
+
+        let sender_hits = st
+            .search_messages_in_conv("1000000000000001001", "tran minh", None, 50)
+            .unwrap();
+        assert_eq!(sender_hits.len(), 1);
+        assert_eq!(sender_hits[0].msg_id, "4");
+
+        // Global search matches convs & messages diacritic-insensitively
+        let (convs, msg_hits) = st
+            .search_global("nguyen hien", GlobalSearchScope::All, 50)
+            .unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(msg_hits.len(), 2, "sender_name matches msgs 1 and 3");
+
+        let (title_convs, title_msg_hits) = st
+            .search_global("ke hoach quy", GlobalSearchScope::All, 50)
+            .unwrap();
+        assert_eq!(title_convs.len(), 1);
+        assert!(title_msg_hits.is_empty(), "conv title hit only must not invent msg hits");
+
+        let (_, g_msg_hits) = st
+            .search_global("bao cao", GlobalSearchScope::Messages, 50)
+            .unwrap();
+        assert_eq!(g_msg_hits.len(), 1);
+        assert_eq!(g_msg_hits[0].msg.msg_id, "2");
+    }
+
+    #[test]
+    fn startup_repair_merges_u_prefixed_convs_rescues_orphans_and_recovers_media_payloads() {
+        let mut st = Storage::open_in_memory().expect("in-memory sqlite");
+
+        // Seed duplicate conversations: "u1000000000000001" and "1000000000000001"
+        st.upsert_conversations(&[
+            Conversation {
+                id: "1000000000000001".to_string(),
+                peer_id: "1000000000000001".to_string(),
+                name: "Bạn Đồng Nghiệp".to_string(),
+                is_group: false,
+                is_pinned: false,
+                last_message: String::new(),
+                last_ts: 0,
+                unread_count: 0,
+                avatar_url: "https://avt/1.jpg".to_string(),
+            },
+            Conversation {
+                id: "u1000000000000001".to_string(),
+                peer_id: "1000000000000001".to_string(),
+                name: "1000000000000001".to_string(),
+                is_group: false,
+                is_pinned: true,
+                last_message: "Hi".to_string(),
+                last_ts: 1000,
+                unread_count: 0,
+                avatar_url: String::new(),
+            },
+        ])
+        .unwrap();
+
+        st.insert_messages_batch(&[
+            ChatMessage {
+                msg_id: "101".to_string(),
+                cli_msg_id: "101".to_string(),
+                conv_id: "u1000000000000001".to_string(),
+                sender_id: "1000000000000001".to_string(),
+                sender_name: String::new(),
+                content: "Tin nhắn cũ ở bản u-prefix".to_string(),
+                thumb_url: String::new(),
+                file_url: String::new(),
+                quote_preview: String::new(),
+                reactions: String::new(),
+                timestamp_ms: 1000,
+                is_self: false,
+                msg_type: "webchat".to_string(),
+            },
+            ChatMessage {
+                msg_id: "102".to_string(),
+                cli_msg_id: "102".to_string(),
+                conv_id: "u1000000000000001".to_string(),
+                sender_id: "1000000000000001".to_string(),
+                sender_name: String::new(),
+                content: r#"{"thumb":"https://cdn/t.jpg","oriUrl":"https://cdn/p.jpg","title":"Ảnh cũ"}"#.to_string(),
+                thumb_url: String::new(),
+                file_url: String::new(),
+                quote_preview: String::new(),
+                reactions: String::new(),
+                timestamp_ms: 2000,
+                is_self: false,
+                msg_type: "chat.photo".to_string(),
+            },
+            // Orphan message without a conversation row
+            ChatMessage {
+                msg_id: "201".to_string(),
+                cli_msg_id: "201".to_string(),
+                conv_id: "2000000000000002".to_string(),
+                sender_id: "2000000000000002".to_string(),
+                sender_name: "Người lạ".to_string(),
+                content: "Xem https://example.org/doc nhé".to_string(),
+                thumb_url: String::new(),
+                file_url: String::new(),
+                quote_preview: String::new(),
+                reactions: String::new(),
+                timestamp_ms: 3000,
+                is_self: false,
+                msg_type: "chat.webcontent".to_string(),
+            },
+        ])
+        .unwrap();
+
+        let stats = st.repair_and_migrate_db();
+        assert_eq!(stats.merged_convs, 1);
+        assert_eq!(stats.rescued_orphan_convs, 1);
+        assert!(stats.repaired_payloads >= 2);
+
+        // Duplicate removed, merged conversation retains name, pin, and all messages
+        assert!(st.get_conversation("u1000000000000001").is_none());
+        let merged = st.get_conversation("1000000000000001").unwrap();
+        assert_eq!(merged.name, "Bạn Đồng Nghiệp");
+        assert!(merged.is_pinned);
+        assert_eq!(st.count_messages_for_conv("1000000000000001"), 2);
+
+        // Search & media immediately work after repair
+        let hits = st
+            .search_messages_in_conv("1000000000000001", "u-prefix", None, 20)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+
+        let photos = st
+            .load_conv_media("1000000000000001", ConvMediaKind::PhotoVideo, 20)
+            .unwrap();
+        assert_eq!(photos.len(), 1);
+        assert_eq!(photos[0].thumb_url, "https://cdn/t.jpg");
+        assert_eq!(photos[0].file_url, "https://cdn/p.jpg");
+        assert_eq!(photos[0].content, "[Hình ảnh] Ảnh cũ");
+
+        // Orphan conversation rescued & webcontent link extracted
+        assert!(st.get_conversation("2000000000000002").is_some());
+        let links = st
+            .load_conv_media("2000000000000002", ConvMediaKind::Link, 20)
+            .unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].file_url, "https://example.org/doc");
+
+        // Re-running repair is idempotent
+        let stats2 = st.repair_and_migrate_db();
+        assert_eq!(stats2.merged_convs, 0);
+        assert_eq!(stats2.rescued_orphan_convs, 0);
+        assert_eq!(stats2.repaired_payloads, 0);
     }
 }

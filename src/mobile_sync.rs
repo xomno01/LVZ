@@ -20,7 +20,7 @@ use std::io::{Cursor, Write};
 use std::ptr;
 
 const MAX_DECOMPRESSED_BYTES: usize = 1024 * 1024 * 1024;
-const MAX_V2_FILES: usize = 10_000;
+const MAX_V2_FILES: usize = 50_000;
 
 struct BoundedWriter {
     buf: Vec<u8>,
@@ -783,6 +783,11 @@ fn be_i64(b: &[u8]) -> Option<i64> {
         ]))
     } else if b.len() == 4 {
         Some(i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as i64)
+    } else if !b.is_empty() {
+        let mut arr = [0u8; 8];
+        let start = 8 - b.len();
+        arr[start..].copy_from_slice(b);
+        Some(i64::from_be_bytes(arr))
     } else {
         None
     }
@@ -895,9 +900,10 @@ pub fn parse_bin_net(bytes: &[u8]) -> BinNetData {
 
 pub fn map_cross_msg_type(code: i64) -> Option<&'static str> {
     match code {
-        0 => Some("webchat"),
+        0 | 1 => Some("webchat"),
         2 => Some("chat.doodle"),
         3 | 4 | 31 => Some("chat.photo"),
+        5 | 37 => Some("chat.ecard"),
         6 => Some("chat.voice"),
         10 => Some("chat.sticker"),
         12 => Some("chat.recommended"),
@@ -909,10 +915,60 @@ pub fn map_cross_msg_type(code: i64) -> Option<&'static str> {
         24 => Some("chat.webcontent"),
         25 => Some("chat.video.live.msg"),
         26 => Some("group.poll"),
+        27 | 28 => Some("chat.todo"),
         33 => Some("chat.delete"),
         36 => Some("chat.undo"),
         _ => None,
     }
+}
+
+fn infer_msg_type_from_binnet(bn: &BinNetData) -> Option<&'static str> {
+    let att = bn.attachs.first()?;
+    let at = att.attach_type.trim().to_ascii_lowercase();
+    let act = att.action.trim().to_ascii_lowercase();
+    if at == "sticker" || (att.id > 0 && att.cat_id > 0 && att.href.is_empty()) {
+        return Some("chat.sticker");
+    }
+    if at.contains("doodle") {
+        return Some("chat.doodle");
+    }
+    if at.contains("gif") {
+        return Some("chat.gif");
+    }
+    if at.contains("photo") || at.contains("image") || at.contains("picture") {
+        return Some("chat.photo");
+    }
+    if at.contains("video") {
+        return Some("chat.video.msg");
+    }
+    if at.contains("voice") || at.contains("audio") {
+        return Some("chat.voice");
+    }
+    if at.contains("file") || act.contains("file") {
+        return Some("share.file");
+    }
+    if at.contains("location") || act.contains("location") {
+        return Some("chat.location.new");
+    }
+    if at.contains("poll") || act.contains("poll") {
+        return Some("group.poll");
+    }
+    if at.contains("ecard") || act.contains("ecard") {
+        return Some("chat.ecard");
+    }
+    if at.contains("todo") || act.contains("todo") {
+        return Some("chat.todo");
+    }
+    if at.contains("link")
+        || at.contains("web")
+        || act.contains("recommened")
+        || act.contains("recommended")
+        || act.contains("call")
+        || !att.href.trim().is_empty()
+    {
+        return Some("chat.recommended");
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -959,7 +1015,7 @@ fn col_as_text(row: &rusqlite::Row<'_>, idx: usize) -> String {
     }
 }
 
-const SKIPPED_V1_MSG_TYPES: &[i64] = &[20, 21, 25, 26, 29, 32, 34, 35, 45, 51, 52];
+const SKIPPED_V1_MSG_TYPES: &[i64] = &[20, 21, 29, 32, 34, 35, 45, 51, 52];
 
 #[derive(Debug, Clone, Default)]
 pub struct ExtractV1Stats {
@@ -979,37 +1035,182 @@ fn normalized_crossdb_basename(raw: &str) -> &str {
     clean.rsplit(['/', '\\']).next().unwrap_or(clean).trim()
 }
 
+fn parse_v1_crossdb_filename(fname: &str) -> Option<(String, bool)> {
+    let lower = fname.to_ascii_lowercase();
+    if !lower.ends_with(".db") {
+        return None;
+    }
+    let stem = &fname[..fname.len() - 3];
+    let stem_lower = &lower[..lower.len() - 3];
+    let (is_group, plain_raw) = if stem_lower.starts_with("group_") {
+        (true, &stem[6..])
+    } else if stem_lower.starts_with("grp_") {
+        (true, &stem[4..])
+    } else if stem_lower.starts_with("user_") {
+        (false, &stem[5..])
+    } else if let Some(rest) = stem_lower.strip_prefix("g_") {
+        let _ = rest;
+        (true, &stem[2..])
+    } else if let Some(rest) = stem_lower.strip_prefix("u_") {
+        let _ = rest;
+        (false, &stem[2..])
+    } else if stem_lower.starts_with('g')
+        && stem.len() > 1
+        && stem[1..].chars().all(|c| c.is_ascii_digit())
+    {
+        (true, &stem[1..])
+    } else if stem_lower.starts_with('u')
+        && stem.len() > 1
+        && stem[1..].chars().all(|c| c.is_ascii_digit())
+    {
+        (false, &stem[1..])
+    } else {
+        (false, stem)
+    };
+    let clean = plain_raw.trim();
+    if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((clean.to_string(), is_group))
+}
+
+fn quote_sql_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn find_col_ci<'a>(cols: &'a [String], candidates: &[&str]) -> Option<&'a str> {
+    for &cand in candidates {
+        if let Some(found) = cols.iter().find(|c| c.eq_ignore_ascii_case(cand)) {
+            return Some(found.as_str());
+        }
+    }
+    None
+}
+
+fn discover_v1_table_sql(conn: &Connection) -> Result<String, String> {
+    let mut tables = Vec::new();
+    {
+        let mut ts = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+            .map_err(|e| format!("list tables: {e}"))?;
+        let trows = ts
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("map tables: {e}"))?;
+        for t in trows.flatten() {
+            tables.push(t);
+        }
+    }
+
+    // Prefer ChatContent (case-insensitive), then any table carrying message+timestamp columns.
+    let mut ordered = Vec::with_capacity(tables.len());
+    for t in &tables {
+        if t.eq_ignore_ascii_case("ChatContent") {
+            ordered.push(t.as_str());
+        }
+    }
+    for t in &tables {
+        if !t.eq_ignore_ascii_case("ChatContent") {
+            ordered.push(t.as_str());
+        }
+    }
+
+    for tbl in ordered {
+        let mut cols = Vec::new();
+        let pragma = format!("PRAGMA table_info({})", quote_sql_ident(tbl));
+        if let Ok(mut ps) = conn.prepare(&pragma) {
+            if let Ok(prows) = ps.query_map([], |r| r.get::<_, String>(1)) {
+                for c in prows.flatten() {
+                    cols.push(c);
+                }
+            }
+        }
+        let msg_col = find_col_ci(&cols, &["MsgContent", "Msg", "Content"]);
+        let ts_col = find_col_ci(&cols, &["TimeStamp", "Ts", "timestamp_ms"]);
+        let sender_col = find_col_ci(&cols, &["SenderId", "FromId", "uidFrom", "sender_id"]);
+        let type_col = find_col_ci(&cols, &["MsgType", "Type", "msg_type"]);
+        let glb_col = find_col_ci(&cols, &["GlbMsgId", "GlobalMsgId", "msgId"]);
+        let cli_col = find_col_ci(&cols, &["CliMsgId", "ClientMsgId"]);
+        let bin_col = find_col_ci(&cols, &["BinNet", "Attach"]);
+        let status_col = find_col_ci(&cols, &["MsgStatus", "Status"]);
+
+        let is_chat_table = tbl.eq_ignore_ascii_case("ChatContent")
+            || (msg_col.is_some() && ts_col.is_some() && (cli_col.is_some() || glb_col.is_some()));
+        if !is_chat_table {
+            continue;
+        }
+
+        let sel_sender = sender_col.map(quote_sql_ident).unwrap_or_else(|| "''".to_string());
+        let sel_type = type_col.map(quote_sql_ident).unwrap_or_else(|| "0".to_string());
+        let sel_glb = glb_col.map(quote_sql_ident).unwrap_or_else(|| "NULL".to_string());
+        let sel_cli = cli_col.map(quote_sql_ident).unwrap_or_else(|| "NULL".to_string());
+        let sel_msg = msg_col.map(quote_sql_ident).unwrap_or_else(|| "''".to_string());
+        let sel_ts = ts_col.map(quote_sql_ident).unwrap_or_else(|| "0".to_string());
+        let sel_bin = bin_col.map(quote_sql_ident).unwrap_or_else(|| "NULL".to_string());
+
+        let mut filters = Vec::new();
+        if let Some(sc) = status_col {
+            let qsc = quote_sql_ident(sc);
+            let non_empty_payload = match (glb_col, msg_col, bin_col) {
+                (Some(gc), Some(mc), Some(bc)) => format!(
+                    "({qsc} = 0 AND (CAST(COALESCE({},{}) AS INTEGER) > 0 OR COALESCE({}, '') != '' OR {} IS NOT NULL))",
+                    quote_sql_ident(gc),
+                    "0",
+                    quote_sql_ident(mc),
+                    quote_sql_ident(bc)
+                ),
+                (Some(gc), Some(mc), None) => format!(
+                    "({qsc} = 0 AND (CAST(COALESCE({},0) AS INTEGER) > 0 OR COALESCE({}, '') != ''))",
+                    quote_sql_ident(gc),
+                    quote_sql_ident(mc)
+                ),
+                _ => format!("{qsc} >= 0"),
+            };
+            filters.push(format!("({qsc} IS NULL OR {qsc} > 0 OR {non_empty_payload})"));
+        }
+        let mut id_or_payload = Vec::new();
+        if let Some(cc) = cli_col {
+            id_or_payload.push(format!("{} IS NOT NULL", quote_sql_ident(cc)));
+        }
+        if let Some(gc) = glb_col {
+            id_or_payload.push(format!("{} IS NOT NULL", quote_sql_ident(gc)));
+        }
+        if let Some(mc) = msg_col {
+            id_or_payload.push(format!("COALESCE({}, '') != ''", quote_sql_ident(mc)));
+        }
+        if !id_or_payload.is_empty() {
+            filters.push(format!("({})", id_or_payload.join(" OR ")));
+        }
+        let where_clause = if filters.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", filters.join(" AND "))
+        };
+
+        return Ok(format!(
+            "SELECT {sel_sender}, {sel_type}, {sel_glb}, {sel_cli}, {sel_msg}, {sel_ts}, {sel_bin}
+             FROM {}
+             {where_clause}
+             ORDER BY {sel_ts} DESC",
+            quote_sql_ident(tbl)
+        ));
+    }
+
+    Err(format!(
+        "prepare ChatContent: no message table found (tables=[{}])",
+        tables.join(",")
+    ))
+}
+
 fn query_v1_chat_content(
     conn: &Connection,
     owner_plain_id: &str,
     is_group: bool,
     out: &mut Vec<RawCrossMsg>,
 ) -> Result<(), String> {
-    let mut stmt = match conn.prepare(
-        "SELECT SenderId, MsgType, GlbMsgId, CliMsgId, MsgContent, TimeStamp, BinNet
-         FROM ChatContent
-         WHERE MsgStatus > 0 AND CliMsgId IS NOT NULL
-         ORDER BY TimeStamp DESC
-         LIMIT 500",
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            let mut tables = Vec::new();
-            if let Ok(mut ts) =
-                conn.prepare("SELECT name FROM sqlite_master WHERE type='table' LIMIT 10")
-            {
-                if let Ok(trows) = ts.query_map([], |r| r.get::<_, String>(0)) {
-                    for t in trows.flatten() {
-                        tables.push(t);
-                    }
-                }
-            }
-            return Err(format!(
-                "prepare ChatContent: {e} (tables=[{}])",
-                tables.join(",")
-            ));
-        }
-    };
+    let sql = discover_v1_table_sql(conn)?;
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("prepare ChatContent: {e}"))?;
     let rows = stmt
         .query_map([], |row| {
             let sender_plain_id = col_as_id_string(row, 0);
@@ -1037,23 +1238,57 @@ fn query_v1_chat_content(
     for item in rows.flatten() {
         let (sender_plain_id, msg_type_code, global_msg_id, cli_msg_id, text, ts_ms, bin_blob) =
             item;
-        if SKIPPED_V1_MSG_TYPES.contains(&msg_type_code) {
-            continue;
-        }
-        let Some(msg_type_str) = map_cross_msg_type(msg_type_code) else {
-            continue;
-        };
         let bin_net = if bin_blob.is_empty() {
             None
         } else {
             Some(parse_bin_net(&bin_blob))
         };
+        let has_payload = !text.trim().is_empty()
+            || bin_net
+                .as_ref()
+                .is_some_and(|b| !b.attachs.is_empty() || b.quote.is_some());
+
+        let msg_type_str: String = if SKIPPED_V1_MSG_TYPES.contains(&msg_type_code) {
+            if !has_payload {
+                continue;
+            }
+            bin_net
+                .as_ref()
+                .and_then(infer_msg_type_from_binnet)
+                .unwrap_or("webchat")
+                .to_string()
+        } else if let Some(mapped) = map_cross_msg_type(msg_type_code) {
+            if msg_type_code == 1 {
+                bin_net
+                    .as_ref()
+                    .and_then(infer_msg_type_from_binnet)
+                    .unwrap_or(mapped)
+                    .to_string()
+            } else {
+                mapped.to_string()
+            }
+        } else if has_payload {
+            bin_net
+                .as_ref()
+                .and_then(infer_msg_type_from_binnet)
+                .unwrap_or_else(|| {
+                    if !text.trim().is_empty() {
+                        "webchat"
+                    } else {
+                        "chat.recommended"
+                    }
+                })
+                .to_string()
+        } else {
+            continue;
+        };
+
         out.push(RawCrossMsg {
             owner_plain_id: owner_plain_id.to_string(),
             is_group,
             sender_plain_id,
             sender_name: String::new(),
-            msg_type_str: msg_type_str.to_string(),
+            msg_type_str,
             global_msg_id,
             cli_msg_id,
             text,
@@ -1065,104 +1300,142 @@ fn query_v1_chat_content(
     Ok(())
 }
 
+fn process_v1_single_db(
+    fname: &str,
+    bytes: &[u8],
+    sidecar_files: &HashMap<String, Vec<u8>>,
+    stats: &mut ExtractV1Stats,
+    all: &mut Vec<RawCrossMsg>,
+) {
+    let fname_lower = fname.to_ascii_lowercase();
+    if !fname_lower.ends_with(".db") {
+        stats.skipped_non_db += 1;
+        return;
+    }
+    stats.db_files += 1;
+    let Some((owner_plain_id, is_group)) = parse_v1_crossdb_filename(fname) else {
+        stats.skipped_bad_name += 1;
+        return;
+    };
+    if bytes.len() < 100 {
+        stats.skipped_bad_name += 1;
+        return;
+    }
+
+    let wal_key = format!("{fname_lower}-wal");
+    if let Some(wal_bytes) = sidecar_files.get(&wal_key) {
+        stats.wal_companions += 1;
+        let shm_key = format!("{fname_lower}-shm");
+        let wal_disk_name = format!("{fname}-wal");
+        let shm_disk_name = format!("{fname}-shm");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "lvz_crossdb_wal_{}_{}",
+            std::process::id(),
+            stats.db_files
+        ));
+        let res: Result<(), (bool, String)> = (|| {
+            std::fs::create_dir_all(&tmp_dir)
+                .map_err(|e| (true, format!("create wal dir: {e}")))?;
+            let db_path = tmp_dir.join(fname);
+            std::fs::write(&db_path, bytes)
+                .map_err(|e| (true, format!("write db: {e}")))?;
+            std::fs::write(tmp_dir.join(&wal_disk_name), wal_bytes)
+                .map_err(|e| (true, format!("write wal: {e}")))?;
+            if let Some(shm_bytes) = sidecar_files.get(&shm_key) {
+                let _ = std::fs::write(tmp_dir.join(&shm_disk_name), shm_bytes);
+            }
+            let conn = Connection::open(&db_path)
+                .map_err(|e| (true, format!("open wal db: {e}")))?;
+            query_v1_chat_content(&conn, &owner_plain_id, is_group, all)
+                .map_err(|e| (false, e))
+        })();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        if let Err((is_open_err, e)) = res {
+            if is_open_err {
+                stats.open_errors += 1;
+            } else {
+                stats.prepare_errors += 1;
+            }
+            if stats.first_error.is_none() {
+                stats.first_error = Some(e);
+            }
+        }
+        return;
+    }
+
+    let mem_db = match InMemorySqlite::open_read_only(bytes) {
+        Ok(db) => db,
+        Err(e) => {
+            stats.open_errors += 1;
+            if stats.first_error.is_none() {
+                stats.first_error = Some(e);
+            }
+            return;
+        }
+    };
+    if mem_db.was_wal_header {
+        stats.wal_header_patched += 1;
+    }
+    if let Err(e) = query_v1_chat_content(&mem_db.conn, &owner_plain_id, is_group, all) {
+        stats.prepare_errors += 1;
+        if stats.first_error.is_none() {
+            stats.first_error = Some(e);
+        }
+    }
+}
+
 /// Extracts messages directly in-memory from Format-1 per-conversation SQLite databases (`<id>.db`, `group_<id>.db`),
 /// returning both extracted rows and non-PII diagnostic counters.
+#[allow(dead_code)]
 pub fn extract_raw_rows_v1_with_stats(
     files: &[(String, Vec<u8>)],
 ) -> Result<(Vec<RawCrossMsg>, ExtractV1Stats), String> {
     let mut all = Vec::new();
     let mut stats = ExtractV1Stats::default();
 
-    let mut sidecar_files: HashMap<String, &[u8]> = HashMap::new();
+    let mut sidecar_files: HashMap<String, Vec<u8>> = HashMap::new();
     for (raw_name, bytes) in files {
-        let fname = normalized_crossdb_basename(raw_name);
-        if (fname.ends_with(".db-wal") || fname.ends_with(".db-shm")) && !bytes.is_empty() {
-            sidecar_files.insert(fname.to_string(), bytes.as_slice());
+        let fname_lower = normalized_crossdb_basename(raw_name).to_ascii_lowercase();
+        if (fname_lower.ends_with(".db-wal") || fname_lower.ends_with(".db-shm")) && !bytes.is_empty()
+        {
+            sidecar_files.insert(fname_lower, bytes.clone());
         }
     }
 
     for (raw_name, bytes) in files {
         stats.total_files += 1;
         let fname = normalized_crossdb_basename(raw_name);
-        if !fname.ends_with(".db") {
-            stats.skipped_non_db += 1;
-            continue;
-        }
-        stats.db_files += 1;
-        let is_group = fname.starts_with("group_");
-        let owner_plain_id = fname
-            .strip_prefix("group_")
-            .unwrap_or(fname)
-            .strip_suffix(".db")
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if owner_plain_id.is_empty()
-            || !owner_plain_id.chars().all(|c| c.is_ascii_digit())
-            || bytes.len() < 100
+        process_v1_single_db(fname, bytes, &sidecar_files, &mut stats, &mut all);
+    }
+    Ok((all, stats))
+}
+
+/// Consuming variant that frees each `.db` buffer immediately after querying to keep peak RAM low.
+pub fn extract_raw_rows_v1_consuming(
+    files: Vec<(String, Vec<u8>)>,
+) -> Result<(Vec<RawCrossMsg>, ExtractV1Stats), String> {
+    let mut all = Vec::new();
+    let mut stats = ExtractV1Stats::default();
+
+    let mut sidecar_files: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut db_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(files.len());
+    for (raw_name, bytes) in files {
+        stats.total_files += 1;
+        let fname = normalized_crossdb_basename(&raw_name).to_string();
+        let fname_lower = fname.to_ascii_lowercase();
+        if (fname_lower.ends_with(".db-wal") || fname_lower.ends_with(".db-shm")) && !bytes.is_empty()
         {
-            stats.skipped_bad_name += 1;
-            continue;
+            sidecar_files.insert(fname_lower, bytes);
+        } else if fname_lower.ends_with(".db") {
+            db_entries.push((fname, bytes));
+        } else {
+            stats.skipped_non_db += 1;
         }
+    }
 
-        let wal_name = format!("{fname}-wal");
-        if let Some(wal_bytes) = sidecar_files.get(&wal_name) {
-            stats.wal_companions += 1;
-            let shm_name = format!("{fname}-shm");
-            let tmp_dir = std::env::temp_dir().join(format!(
-                "lvz_crossdb_wal_{}_{}",
-                std::process::id(),
-                stats.db_files
-            ));
-            let res: Result<(), (bool, String)> = (|| {
-                std::fs::create_dir_all(&tmp_dir)
-                    .map_err(|e| (true, format!("create wal dir: {e}")))?;
-                let db_path = tmp_dir.join(fname);
-                std::fs::write(&db_path, bytes)
-                    .map_err(|e| (true, format!("write db: {e}")))?;
-                std::fs::write(tmp_dir.join(&wal_name), wal_bytes)
-                    .map_err(|e| (true, format!("write wal: {e}")))?;
-                if let Some(shm_bytes) = sidecar_files.get(&shm_name) {
-                    let _ = std::fs::write(tmp_dir.join(&shm_name), shm_bytes);
-                }
-                let conn = Connection::open(&db_path)
-                    .map_err(|e| (true, format!("open wal db: {e}")))?;
-                query_v1_chat_content(&conn, &owner_plain_id, is_group, &mut all)
-                    .map_err(|e| (false, e))
-            })();
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            if let Err((is_open_err, e)) = res {
-                if is_open_err {
-                    stats.open_errors += 1;
-                } else {
-                    stats.prepare_errors += 1;
-                }
-                if stats.first_error.is_none() {
-                    stats.first_error = Some(e);
-                }
-            }
-            continue;
-        }
-
-        let mem_db = match InMemorySqlite::open_read_only(bytes) {
-            Ok(db) => db,
-            Err(e) => {
-                stats.open_errors += 1;
-                if stats.first_error.is_none() {
-                    stats.first_error = Some(e);
-                }
-                continue;
-            }
-        };
-        if mem_db.was_wal_header {
-            stats.wal_header_patched += 1;
-        }
-        if let Err(e) = query_v1_chat_content(&mem_db.conn, &owner_plain_id, is_group, &mut all) {
-            stats.prepare_errors += 1;
-            if stats.first_error.is_none() {
-                stats.first_error = Some(e);
-            }
-        }
+    for (fname, bytes) in db_entries {
+        process_v1_single_db(&fname, &bytes, &sidecar_files, &mut stats, &mut all);
+        drop(bytes);
     }
     Ok((all, stats))
 }
@@ -1171,6 +1444,20 @@ pub fn extract_raw_rows_v1_with_stats(
 #[cfg(test)]
 pub fn extract_raw_rows_v1(files: &[(String, Vec<u8>)]) -> Result<Vec<RawCrossMsg>, String> {
     extract_raw_rows_v1_with_stats(files).map(|(rows, _)| rows)
+}
+
+fn normalize_v0_owner_id(raw: &str) -> (String, Option<bool>) {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix('g') {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return (rest.to_string(), Some(true));
+        }
+    } else if let Some(rest) = t.strip_prefix('u') {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return (rest.to_string(), Some(false));
+        }
+    }
+    (t.to_string(), None)
 }
 
 /// Extracts messages directly in-memory from Format-0 single SQLite database (`threads` + `chats` tables).
@@ -1182,9 +1469,10 @@ pub fn extract_raw_rows_v0(db_bytes: &[u8]) -> Result<Vec<RawCrossMsg>, String> 
         if let Ok(rows) = stmt.query_map([], |row| {
             Ok((col_as_id_string(row, 0), col_as_i64(row, 1) == 1))
         }) {
-            for (oid, is_grp) in rows.flatten() {
+            for (raw_oid, is_grp) in rows.flatten() {
+                let (oid, hint) = normalize_v0_owner_id(&raw_oid);
                 if !oid.is_empty() {
-                    owner_is_group.insert(oid, is_grp);
+                    owner_is_group.insert(oid, hint.unwrap_or(is_grp));
                 }
             }
         }
@@ -1195,12 +1483,8 @@ pub fn extract_raw_rows_v0(db_bytes: &[u8]) -> Result<Vec<RawCrossMsg>, String> 
         .prepare(
             "SELECT ownerId, fromId, fromName, type, globalMsgId, cliMsgId, msg, attach, ts
              FROM chats
-             WHERE cliMsgId NOT NULL
-               AND type != 'chat.webcontent'
-               AND type != 'chat.livelocation'
-               AND type != 'chat.video.live.msg'
-             ORDER BY ts DESC
-             LIMIT 20000",
+             WHERE cliMsgId IS NOT NULL OR globalMsgId IS NOT NULL OR COALESCE(msg, '') != ''
+             ORDER BY ts DESC",
         )
         .map_err(|e| format!("prepare format0 chats: {e}"))?;
 
@@ -1232,22 +1516,34 @@ pub fn extract_raw_rows_v0(db_bytes: &[u8]) -> Result<Vec<RawCrossMsg>, String> 
     let mut out = Vec::new();
     for item in rows.flatten() {
         let (
-            owner_plain_id,
+            raw_owner_id,
             sender_plain_id,
             sender_name,
-            msg_type_str,
+            raw_msg_type,
             global_msg_id,
             cli_msg_id,
             text,
             attach_raw,
             ts_ms,
         ) = item;
+        let (owner_plain_id, prefix_grp) = normalize_v0_owner_id(&raw_owner_id);
         if owner_plain_id.is_empty() {
             continue;
         }
-        let is_group = owner_is_group.get(&owner_plain_id).copied().unwrap_or(false);
+        let is_group = prefix_grp
+            .or_else(|| owner_is_group.get(&owner_plain_id).copied())
+            .unwrap_or(false);
+        let msg_type_str = if raw_msg_type == "chat.livelocation" {
+            "chat.location.new".to_string()
+        } else if raw_msg_type.trim().is_empty() {
+            "webchat".to_string()
+        } else {
+            raw_msg_type
+        };
         let attach_json = if attach_raw.trim().starts_with('{') {
             serde_json::from_str::<Value>(attach_raw.trim()).ok()
+        } else if text.trim().starts_with('{') {
+            serde_json::from_str::<Value>(text.trim()).ok()
         } else {
             None
         };
@@ -1269,13 +1565,262 @@ pub fn extract_raw_rows_v0(db_bytes: &[u8]) -> Result<Vec<RawCrossMsg>, String> 
 }
 
 fn clean_http_url(raw: &str) -> String {
-    let s = raw.trim();
+    let s = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | ',' | ';'));
     if s.starts_with("https://") || s.starts_with("http://") {
         s.to_string()
-    } else if s.starts_with("//") {
+    } else if s.starts_with("//") && s.len() > 2 {
         format!("https:{s}")
     } else {
         String::new()
+    }
+}
+
+fn extract_first_http_url(raw: &str) -> String {
+    for tok in raw.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '\\')) {
+        let u = clean_http_url(tok);
+        if !u.is_empty() && u.starts_with("http") {
+            return u;
+        }
+    }
+    String::new()
+}
+
+fn parse_json_obj_str(raw: &str) -> Option<Value> {
+    let t = raw.trim();
+    if t.starts_with('{') {
+        serde_json::from_str::<Value>(t).ok()
+    } else {
+        None
+    }
+}
+
+fn json_first_str<'a>(obj: &'a Value, keys: &[&str]) -> &'a str {
+    for &k in keys {
+        if let Some(s) = obj.get(k).and_then(|v| v.as_str()) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return t;
+            }
+        }
+    }
+    ""
+}
+
+fn json_first_url(obj: &Value, keys: &[&str]) -> String {
+    for &k in keys {
+        if let Some(s) = obj.get(k).and_then(|v| v.as_str()) {
+            let u = clean_http_url(s);
+            if !u.is_empty() {
+                return u;
+            }
+        }
+    }
+    String::new()
+}
+
+fn json_first_image_url(obj: &Value, keys: &[&str]) -> String {
+    for &k in keys {
+        if let Some(s) = obj.get(k).and_then(|v| v.as_str()) {
+            let u = clean_http_url(s);
+            if !u.is_empty() && !crate::protocol::is_jxl_url(&u) {
+                return u;
+            }
+        }
+    }
+    json_first_url(obj, keys)
+}
+
+fn json_val_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_u64().map(|u| u as i64)),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn json_val_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn is_valid_cross_id(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() || t == "0" || t == "-1" || t.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    if let Ok(n) = t.parse::<i64>() {
+        return n > 0;
+    }
+    true
+}
+
+#[derive(Default)]
+struct ResolvedAttach {
+    id: i64,
+    action: String,
+    title: String,
+    media_title: String,
+    description: String,
+    href: String,
+    thumb: String,
+    duration_ms: i64,
+    file_size: u64,
+    lat_lon: Option<(f64, f64)>,
+}
+
+fn resolve_attach_fields(att: &BinNetAttach, raw_text: &str) -> ResolvedAttach {
+    let mut out = ResolvedAttach {
+        id: att.id as i64,
+        action: att.action.trim().to_string(),
+        title: att.title.trim().to_string(),
+        description: att.description.trim().to_string(),
+        href: clean_http_url(&att.href),
+        thumb: clean_http_url(&att.thumb),
+        ..Default::default()
+    };
+
+    let params_json = parse_json_obj_str(&att.params);
+    let ext_json = parse_json_obj_str(&att.ext_info);
+    let zinst_json = parse_json_obj_str(&att.zinstant_data);
+    let remains_json = parse_json_obj_str(&att.remains);
+    let text_json = parse_json_obj_str(raw_text);
+
+    for src_opt in [&params_json, &ext_json, &zinst_json, &remains_json, &text_json] {
+        let Some(obj) = src_opt else { continue };
+        let nested_params = obj
+            .get("params")
+            .and_then(|v| match v {
+                Value::Object(_) => Some(v.clone()),
+                Value::String(s) => parse_json_obj_str(s),
+                _ => None,
+            });
+        for layer in [Some(obj), nested_params.as_ref()].into_iter().flatten() {
+            if out.id <= 0 {
+                if let Some(id) = layer
+                    .get("id")
+                    .or_else(|| layer.get("stickerId"))
+                    .and_then(json_val_i64)
+                    .filter(|&v| v > 0)
+                {
+                    out.id = id;
+                }
+            }
+            if out.action.is_empty() {
+                let a = json_first_str(layer, &["action"]);
+                if !a.is_empty() {
+                    out.action = a.to_string();
+                }
+            }
+            if out.media_title.is_empty() {
+                let mt = json_first_str(layer, &["mediaTitle"]);
+                if !mt.is_empty() {
+                    out.media_title = mt.to_string();
+                }
+            }
+            if out.title.is_empty() {
+                let t = json_first_str(layer, &["title", "fileName", "file_name", "mediaTitle", "name"]);
+                if !t.is_empty() {
+                    out.title = t.to_string();
+                }
+            }
+            if out.description.is_empty() {
+                let d = json_first_str(layer, &["description", "desc", "subTitle", "caption"]);
+                if !d.is_empty() {
+                    out.description = d.to_string();
+                }
+            }
+            if out.href.is_empty() {
+                out.href = json_first_url(
+                    layer,
+                    &["hdUrl", "oriUrl", "href", "url", "src_url", "srcUrl", "normalUrl", "link", "redirectUrl"],
+                );
+            }
+            if out.thumb.is_empty() || crate::protocol::is_jxl_url(&out.thumb) {
+                let cand = json_first_image_url(
+                    layer,
+                    &["thumb", "thumbUrl", "hdThumb", "normalUrl", "coverUrl", "previewUrl", "oriUrl"],
+                );
+                if !cand.is_empty()
+                    && (out.thumb.is_empty()
+                        || (crate::protocol::is_jxl_url(&out.thumb) && !crate::protocol::is_jxl_url(&cand)))
+                {
+                    out.thumb = cand;
+                }
+            }
+            if out.duration_ms <= 0 {
+                if let Some(d) = layer.get("duration").and_then(json_val_i64).filter(|&v| v > 0) {
+                    out.duration_ms = d;
+                }
+            }
+            if out.file_size == 0 {
+                if let Some(sz) = layer
+                    .get("fileSize")
+                    .or_else(|| layer.get("size"))
+                    .or_else(|| layer.get("totalSize"))
+                    .and_then(json_val_i64)
+                    .filter(|&v| v > 0)
+                {
+                    out.file_size = sz as u64;
+                }
+            }
+            if out.lat_lon.is_none() {
+                let lat = layer
+                    .get("lat")
+                    .or_else(|| layer.get("latitude"))
+                    .and_then(json_val_f64);
+                let lon = layer
+                    .get("lo")
+                    .or_else(|| layer.get("lon"))
+                    .or_else(|| layer.get("longitude"))
+                    .and_then(json_val_f64);
+                if let (Some(la), Some(lo)) = (lat, lon) {
+                    if crate::map_view::is_valid_lat_lon(la, lo) {
+                        out.lat_lon = Some((la, lo));
+                    }
+                }
+            }
+        }
+    }
+
+    if out.href.is_empty() {
+        for raw_blob in [&att.params, &att.ext_info, &att.remains, &att.zinstant_data] {
+            let u = extract_first_http_url(raw_blob);
+            if !u.is_empty() {
+                out.href = u;
+                break;
+            }
+        }
+    }
+
+    out
+}
+
+fn attach_from_json(att: &Value) -> BinNetAttach {
+    let params_str = match att.get("params") {
+        Some(Value::String(s)) => s.clone(),
+        Some(other @ Value::Object(_)) => other.to_string(),
+        _ => String::new(),
+    };
+    BinNetAttach {
+        attach_type: att.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        cat_id: att.get("catId").and_then(json_val_i64).unwrap_or(0) as i32,
+        id: att
+            .get("id")
+            .or_else(|| att.get("stickerId"))
+            .and_then(json_val_i64)
+            .unwrap_or(0) as i32,
+        action: att.get("action").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        params: params_str,
+        title: json_first_str(att, &["title", "fileName", "file_name"]).to_string(),
+        href: json_first_url(att, &["hdUrl", "oriUrl", "href", "url", "src_url", "normalUrl"]),
+        thumb: json_first_image_url(att, &["thumb", "thumbUrl", "hdThumb", "normalUrl"]),
+        description: json_first_str(att, &["description", "desc"]).to_string(),
+        ..Default::default()
     }
 }
 
@@ -1283,6 +1828,7 @@ pub struct ConvertedCrossResult {
     pub messages: Vec<ChatMessage>,
     pub sticker_refs: Vec<(String, String, i64)>,
     pub unknown_sender_uids: Vec<String>,
+    pub unmapped_conv_fallback_msgs: usize,
 }
 
 /// Converts raw mobile CrossDB rows into LVZ `ChatMessage` rows using namespace-separated `/api/znoise` mappings.
@@ -1296,15 +1842,32 @@ pub fn convert_cross_msgs_to_chat_messages(
     let mut messages = Vec::with_capacity(raw_msgs.len());
     let mut sticker_refs = Vec::new();
     let mut unknown_senders = HashSet::new();
+    let mut used_keys: HashSet<(String, String)> = HashSet::with_capacity(raw_msgs.len());
+    let mut unmapped_conv_fallback_msgs = 0usize;
 
     for (idx, raw) in raw_msgs.iter().enumerate() {
+        let oid_clean = raw.owner_plain_id.trim();
+        if oid_clean.is_empty() || oid_clean == "0" {
+            continue;
+        }
         let conv_lookup = if raw.is_group {
             &noise_map.gid_map
         } else {
             &noise_map.uid_map
         };
-        let Some(conv_id) = conv_lookup.get(&raw.owner_plain_id).cloned() else {
-            continue;
+        let conv_id = if let Some(mapped) = conv_lookup.get(oid_clean) {
+            mapped.clone()
+        } else {
+            unmapped_conv_fallback_msgs += 1;
+            if raw.is_group {
+                if oid_clean.starts_with('g') {
+                    oid_clean.to_string()
+                } else {
+                    format!("g{oid_clean}")
+                }
+            } else {
+                oid_clean.to_string()
+            }
         };
 
         let is_self = (!raw_self_uid.is_empty() && raw.sender_plain_id == raw_self_uid)
@@ -1328,35 +1891,53 @@ pub fn convert_cross_msgs_to_chat_messages(
             raw.sender_name.clone()
         };
 
-        let msg_id = if !raw.global_msg_id.is_empty() && raw.global_msg_id != "0" {
-            raw.global_msg_id.clone()
-        } else if !raw.cli_msg_id.is_empty() && raw.cli_msg_id != "0" {
-            raw.cli_msg_id.clone()
+        let has_valid_global = is_valid_cross_id(&raw.global_msg_id);
+        let base_msg_id = if has_valid_global {
+            raw.global_msg_id.trim().to_string()
+        } else if is_valid_cross_id(&raw.cli_msg_id) {
+            raw.cli_msg_id.trim().to_string()
         } else {
             format!("mb-{}-{idx}", raw.ts_ms)
         };
-        let cli_msg_id = if raw.cli_msg_id.is_empty() {
-            msg_id.clone()
+        let cli_msg_id = if is_valid_cross_id(&raw.cli_msg_id) {
+            raw.cli_msg_id.trim().to_string()
         } else {
-            raw.cli_msg_id.clone()
+            base_msg_id.clone()
         };
 
         let mut quote_preview = String::new();
-        let mut attach_opt: Option<BinNetAttach> = None;
+        let mut attach_list: Vec<BinNetAttach> = Vec::new();
         if let Some(bn) = &raw.bin_net {
-            attach_opt = bn.attachs.first().cloned();
+            attach_list.extend(bn.attachs.iter().cloned());
             if let Some(q) = &bn.quote {
-                if !q.msg.trim().is_empty() {
+                let qmsg = q.msg.trim();
+                let qbody = if !qmsg.is_empty() {
+                    qmsg.to_string()
+                } else if !q.attach.trim().is_empty() {
+                    if let Some(qatt_json) = parse_json_obj_str(&q.attach) {
+                        let qt = json_first_str(&qatt_json, &["title", "description", "href"]);
+                        if !qt.is_empty() {
+                            qt.to_string()
+                        } else {
+                            "[Đính kèm]".to_string()
+                        }
+                    } else {
+                        "[Đính kèm]".to_string()
+                    }
+                } else {
+                    String::new()
+                };
+                if !qbody.is_empty() {
                     let who = if !q.from_d.trim().is_empty() {
                         q.from_d.trim()
                     } else {
                         "Trả lời"
                     };
-                    quote_preview = format!("{who}: {}", q.msg.trim());
+                    quote_preview = format!("{who}: {qbody}");
                 }
             }
         }
-        if attach_opt.is_none() {
+        if attach_list.is_empty() {
             if let Some(aj) = &raw.attach_json {
                 if let Some(q) = aj.get("quote") {
                     let qmsg = q.get("msg").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1370,187 +1951,397 @@ pub fn convert_cross_msgs_to_chat_messages(
                     }
                 }
                 if let Some(att) = aj.get("attach") {
-                    attach_opt = Some(BinNetAttach {
-                        attach_type: att
-                            .get("type")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        cat_id: att.get("catId").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                        id: att.get("id").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                        action: att
-                            .get("action")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        params: att
-                            .get("params")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        title: att
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        href: att
-                            .get("href")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        thumb: att
-                            .get("thumb")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        description: att
-                            .get("description")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        ..Default::default()
-                    });
+                    attach_list.push(attach_from_json(att));
+                } else if aj.get("href").is_some()
+                    || aj.get("oriUrl").is_some()
+                    || aj.get("hdUrl").is_some()
+                    || aj.get("thumb").is_some()
+                    || aj.get("title").is_some()
+                    || aj.get("lat").is_some()
+                    || aj.get("id").is_some()
+                {
+                    attach_list.push(attach_from_json(aj));
+                }
+            } else if raw.text.trim().starts_with('{') {
+                if let Some(tj) = parse_json_obj_str(&raw.text) {
+                    attach_list.push(attach_from_json(&tj));
                 }
             }
         }
 
-        let mut thumb_url = String::new();
-        let mut file_url = String::new();
-        let mut msg_type = raw.msg_type_str.clone();
-        let content = match msg_type.as_str() {
-            "webchat" => raw.text.clone(),
-            "chat.sticker" => {
-                if let Some(att) = &attach_opt {
-                    if att.id > 0 {
-                        let sid = att.id as i64;
-                        thumb_url = format!(
-                            "https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid={sid}&size=130"
-                        );
-                        sticker_refs.push((conv_id.clone(), msg_id.clone(), sid));
+        let raw_text_is_json = raw.text.trim().starts_with('{');
+        let plain_caption = if raw_text_is_json {
+            ""
+        } else {
+            raw.text.trim()
+        };
+        let expand_multi = matches!(
+            raw.msg_type_str.as_str(),
+            "chat.photo" | "chat.doodle" | "chat.gif" | "chat.video.msg" | "chat.video.live.msg" | "share.file"
+        ) && attach_list.len() > 1;
+
+        let att_slots: Vec<Option<BinNetAttach>> = if expand_multi {
+            attach_list.into_iter().map(Some).collect()
+        } else {
+            vec![attach_list.into_iter().next()]
+        };
+
+        for (att_idx, attach_opt) in att_slots.into_iter().enumerate() {
+            let mut msg_id = if att_idx == 0 {
+                base_msg_id.clone()
+            } else {
+                format!("{base_msg_id}#att{att_idx}")
+            };
+            if !used_keys.insert((conv_id.clone(), msg_id.clone())) {
+                let disambig = if has_valid_global && att_idx == 0 {
+                    format!("{msg_id}-d{idx}")
+                } else {
+                    format!("{msg_id}-r{idx}")
+                };
+                used_keys.insert((conv_id.clone(), disambig.clone()));
+                msg_id = disambig;
+            }
+            let row_cli_id = if att_idx == 0 {
+                cli_msg_id.clone()
+            } else {
+                String::new()
+            };
+
+            let resolved = attach_opt
+                .as_ref()
+                .map(|att| resolve_attach_fields(att, &raw.text));
+
+            let mut thumb_url = String::new();
+            let mut file_url = String::new();
+            let mut msg_type = raw.msg_type_str.clone();
+            let content = match msg_type.as_str() {
+                "webchat" => {
+                    if !raw.text.trim().is_empty() && !raw_text_is_json {
+                        let u = extract_first_http_url(&raw.text);
+                        if !u.is_empty() {
+                            file_url = u;
+                        }
+                        raw.text.clone()
+                    } else if let Some(r) = &resolved {
+                        file_url = r.href.clone();
+                        thumb_url = r.thumb.clone();
+                        if !r.title.is_empty() {
+                            r.title.clone()
+                        } else if !r.description.is_empty() {
+                            r.description.clone()
+                        } else if !file_url.is_empty() {
+                            file_url.clone()
+                        } else {
+                            raw.text.clone()
+                        }
+                    } else {
+                        raw.text.clone()
                     }
                 }
-                "[Sticker]".to_string()
-            }
-            "chat.photo" | "chat.doodle" => {
-                if let Some(att) = &attach_opt {
-                    thumb_url = clean_http_url(&att.thumb);
-                    file_url = clean_http_url(&att.href);
-                    if thumb_url.is_empty() {
-                        thumb_url = file_url.clone();
+                "chat.sticker" => {
+                    if let Some(r) = &resolved {
+                        if r.id > 0 {
+                            thumb_url = format!(
+                                "https://zalo-api.zadn.vn/api/emoticon/sticker/webpc?eid={}&size=130",
+                                r.id
+                            );
+                            sticker_refs.push((conv_id.clone(), msg_id.clone(), r.id));
+                        } else if !r.thumb.is_empty() {
+                            thumb_url = r.thumb.clone();
+                        }
                     }
-                    if file_url.is_empty() {
-                        file_url = thumb_url.clone();
+                    "[Sticker]".to_string()
+                }
+                "chat.photo" | "chat.doodle" => {
+                    let mut label = String::new();
+                    if let Some(r) = &resolved {
+                        thumb_url = r.thumb.clone();
+                        file_url = r.href.clone();
+                        if thumb_url.is_empty() {
+                            thumb_url = file_url.clone();
+                        }
+                        if file_url.is_empty() {
+                            file_url = thumb_url.clone();
+                        }
+                        label = if !r.title.is_empty() {
+                            r.title.clone()
+                        } else {
+                            r.description.clone()
+                        };
                     }
-                    let t = if !att.title.trim().is_empty() {
-                        att.title.trim()
-                    } else {
-                        att.description.trim()
-                    };
-                    if t.is_empty() {
+                    if file_url.is_empty() && !plain_caption.is_empty() {
+                        let u = extract_first_http_url(plain_caption);
+                        if !u.is_empty() {
+                            file_url = u.clone();
+                            if thumb_url.is_empty() {
+                                thumb_url = u;
+                            }
+                        }
+                    }
+                    if !plain_caption.is_empty() && plain_caption != label {
+                        if label.is_empty() {
+                            label = plain_caption.to_string();
+                        } else {
+                            label = format!("{label} — {plain_caption}");
+                        }
+                    }
+                    if label.is_empty() {
                         "[Hình ảnh]".to_string()
                     } else {
-                        format!("[Hình ảnh] {t}")
+                        format!("[Hình ảnh] {label}")
                     }
-                } else {
-                    "[Hình ảnh]".to_string()
                 }
-            }
-            "share.file" => {
-                if let Some(att) = &attach_opt {
-                    file_url = clean_http_url(&att.href);
-                    let title = att.title.trim();
-                    if title.is_empty() {
-                        "[File đính kèm]".to_string()
+                "share.file" => {
+                    if let Some(r) = &resolved {
+                        file_url = r.href.clone();
+                        thumb_url = r.thumb.clone();
+                        let title = if !r.title.is_empty() {
+                            r.title.as_str()
+                        } else {
+                            plain_caption
+                        };
+                        let size_lbl = crate::protocol::format_file_size(r.file_size);
+                        match (title.is_empty(), size_lbl.is_empty()) {
+                            (false, false) => format!("[File] {title} ({size_lbl})"),
+                            (false, true) => format!("[File] {title}"),
+                            (true, false) => format!("[File đính kèm] ({size_lbl})"),
+                            (true, true) => "[File đính kèm]".to_string(),
+                        }
+                    } else if !plain_caption.is_empty() {
+                        format!("[File] {plain_caption}")
                     } else {
-                        format!("[File] {title}")
-                    }
-                } else {
-                    "[File đính kèm]".to_string()
-                }
-            }
-            "chat.video.msg" | "chat.video.live.msg" => {
-                if let Some(att) = &attach_opt {
-                    thumb_url = clean_http_url(&att.thumb);
-                    file_url = clean_http_url(&att.href);
-                }
-                "[Video]".to_string()
-            }
-            "chat.voice" => {
-                if let Some(att) = &attach_opt {
-                    file_url = clean_http_url(&att.href);
-                }
-                "[Tin nhắn thoại]".to_string()
-            }
-            "chat.gif" => {
-                if let Some(att) = &attach_opt {
-                    thumb_url = clean_http_url(&att.thumb);
-                    file_url = clean_http_url(&att.href);
-                    if thumb_url.is_empty() {
-                        thumb_url = file_url.clone();
+                        "[File đính kèm]".to_string()
                     }
                 }
-                "[GIF]".to_string()
-            }
-            "chat.recommended" => {
-                if let Some(att) = &attach_opt {
-                    file_url = clean_http_url(&att.href);
-                    let candidate_thumb = clean_http_url(&att.thumb);
-                    if !candidate_thumb.is_empty()
-                        && crate::protocol::is_valid_image_url(&candidate_thumb, &file_url)
-                    {
-                        thumb_url = candidate_thumb;
+                "chat.video.msg" | "chat.video.live.msg" => {
+                    let mut head = "[Video]".to_string();
+                    let mut label = String::new();
+                    if let Some(r) = &resolved {
+                        thumb_url = r.thumb.clone();
+                        file_url = r.href.clone();
+                        if file_url.is_empty() {
+                            file_url = thumb_url.clone();
+                        }
+                        let dur = crate::protocol::format_duration_ms(r.duration_ms);
+                        if !dur.is_empty() {
+                            head = format!("[Video • {dur}]");
+                        }
+                        label = if !r.title.is_empty() {
+                            r.title.clone()
+                        } else {
+                            r.description.clone()
+                        };
                     }
-                    crate::protocol::format_link_card_storage(
-                        &att.title,
-                        "",
-                        &att.description,
-                        &file_url,
-                    )
-                } else {
-                    "Liên kết chia sẻ".to_string()
+                    if !plain_caption.is_empty() && plain_caption != label {
+                        if label.is_empty() {
+                            label = plain_caption.to_string();
+                        } else {
+                            label = format!("{label} — {plain_caption}");
+                        }
+                    }
+                    if label.is_empty() {
+                        head
+                    } else {
+                        format!("{head} {label}")
+                    }
                 }
-            }
-            "chat.undo" => "[Tin nhắn đã thu hồi]".to_string(),
-            "chat.delete" | "chat.delete.everyone" => {
-                msg_type = "chat.delete".to_string();
-                "[Tin nhắn đã xóa]".to_string()
-            }
-            "chat.location.new" => {
-                if let Some(att) = &attach_opt {
-                    file_url = clean_http_url(&att.href);
-                    if !att.title.trim().is_empty() {
-                        format!("[Vị trí] {}", att.title.trim())
+                "chat.voice" => {
+                    let mut dur = String::new();
+                    if let Some(r) = &resolved {
+                        file_url = r.href.clone();
+                        dur = crate::protocol::format_duration_ms(r.duration_ms);
+                    }
+                    if dur.is_empty() {
+                        "[Tin nhắn thoại]".to_string()
+                    } else {
+                        format!("[Tin nhắn thoại • {dur}]")
+                    }
+                }
+                "chat.gif" => {
+                    if let Some(r) = &resolved {
+                        thumb_url = r.thumb.clone();
+                        file_url = r.href.clone();
+                        if thumb_url.is_empty() {
+                            thumb_url = file_url.clone();
+                        }
+                        if file_url.is_empty() {
+                            file_url = thumb_url.clone();
+                        }
+                    }
+                    if !plain_caption.is_empty() {
+                        format!("[GIF] {plain_caption}")
+                    } else {
+                        "[GIF]".to_string()
+                    }
+                }
+                "chat.recommended" => {
+                    if let Some(r) = &resolved {
+                        let act_low = r.action.to_ascii_lowercase();
+                        if act_low.contains("call") {
+                            if act_low.contains("miss") {
+                                "[Cuộc gọi nhỡ]".to_string()
+                            } else {
+                                "[Cuộc gọi]".to_string()
+                            }
+                        } else if act_low.contains("user") || act_low.contains("phone") {
+                            if !r.title.is_empty() {
+                                format!("[Danh thiếp] {}", r.title)
+                            } else {
+                                "[Danh thiếp]".to_string()
+                            }
+                        } else {
+                            file_url = if !r.href.is_empty() {
+                                r.href.clone()
+                            } else {
+                                extract_first_http_url(plain_caption)
+                            };
+                            if !r.thumb.is_empty()
+                                && crate::protocol::is_valid_image_url(&r.thumb, &file_url)
+                            {
+                                thumb_url = r.thumb.clone();
+                            }
+                            let caption = if !plain_caption.is_empty() {
+                                plain_caption
+                            } else {
+                                r.title.as_str()
+                            };
+                            crate::protocol::format_link_card_storage(
+                                caption,
+                                &r.media_title,
+                                &r.description,
+                                &file_url,
+                            )
+                        }
+                    } else if !plain_caption.is_empty() {
+                        file_url = extract_first_http_url(plain_caption);
+                        crate::protocol::format_link_card_storage(plain_caption, "", "", &file_url)
+                    } else {
+                        "Liên kết chia sẻ".to_string()
+                    }
+                }
+                "chat.webcontent" => {
+                    if let Some(r) = &resolved {
+                        file_url = if !r.href.is_empty() {
+                            r.href.clone()
+                        } else {
+                            extract_first_http_url(plain_caption)
+                        };
+                        if !r.thumb.is_empty()
+                            && crate::protocol::is_valid_image_url(&r.thumb, &file_url)
+                        {
+                            thumb_url = r.thumb.clone();
+                        }
+                    } else if !plain_caption.is_empty() {
+                        file_url = extract_first_http_url(plain_caption);
+                    }
+                    if !plain_caption.is_empty() {
+                        plain_caption.to_string()
+                    } else if let Some(r) = &resolved {
+                        crate::protocol::format_link_card_storage(
+                            &r.title,
+                            &r.media_title,
+                            &r.description,
+                            &file_url,
+                        )
+                    } else {
+                        "[chat.webcontent]".to_string()
+                    }
+                }
+                "chat.undo" => "[Tin nhắn đã thu hồi]".to_string(),
+                "chat.delete" | "chat.delete.everyone" => {
+                    msg_type = "chat.delete".to_string();
+                    "[Tin nhắn đã xóa]".to_string()
+                }
+                "chat.location.new" => {
+                    if let Some(r) = &resolved {
+                        file_url = if !r.href.is_empty() {
+                            r.href.clone()
+                        } else if let Some((la, lo)) = r.lat_lon {
+                            crate::map_view::google_maps_url(la, lo)
+                        } else {
+                            extract_first_http_url(plain_caption)
+                        };
+                        let loc_title = if !r.title.is_empty() {
+                            r.title.as_str()
+                        } else {
+                            plain_caption
+                        };
+                        if !loc_title.is_empty() {
+                            format!("[Vị trí] {loc_title}")
+                        } else {
+                            "[Vị trí]".to_string()
+                        }
+                    } else if !plain_caption.is_empty() {
+                        file_url = extract_first_http_url(plain_caption);
+                        format!("[Vị trí] {plain_caption}")
                     } else {
                         "[Vị trí]".to_string()
                     }
-                } else {
-                    "[Vị trí]".to_string()
                 }
-            }
-            _ => {
-                if !raw.text.trim().is_empty() {
-                    raw.text.clone()
-                } else {
-                    format!("[{msg_type}]")
+                "chat.ecard" | "group.poll" | "chat.todo" => {
+                    if let Some(r) = &resolved {
+                        file_url = r.href.clone();
+                        thumb_url = r.thumb.clone();
+                        let label = if !plain_caption.is_empty() {
+                            plain_caption
+                        } else if !r.title.is_empty() {
+                            r.title.as_str()
+                        } else {
+                            r.description.as_str()
+                        };
+                        let prefix = match msg_type.as_str() {
+                            "chat.ecard" => "[Thiệp chúc]",
+                            "group.poll" => "[Bình chọn]",
+                            _ => "[Nhắc việc]",
+                        };
+                        if label.is_empty() {
+                            prefix.to_string()
+                        } else {
+                            format!("{prefix} {label}")
+                        }
+                    } else if !plain_caption.is_empty() {
+                        plain_caption.to_string()
+                    } else {
+                        format!("[{msg_type}]")
+                    }
                 }
-            }
-        };
+                _ => {
+                    if let Some(r) = &resolved {
+                        file_url = r.href.clone();
+                        thumb_url = r.thumb.clone();
+                    }
+                    if !plain_caption.is_empty() {
+                        plain_caption.to_string()
+                    } else if let Some(r) = &resolved {
+                        if !r.title.is_empty() {
+                            r.title.clone()
+                        } else if !r.description.is_empty() {
+                            r.description.clone()
+                        } else {
+                            format!("[{msg_type}]")
+                        }
+                    } else {
+                        format!("[{msg_type}]")
+                    }
+                }
+            };
 
-        messages.push(ChatMessage {
-            msg_id,
-            cli_msg_id,
-            conv_id,
-            sender_id,
-            sender_name,
-            content,
-            thumb_url,
-            file_url,
-            quote_preview,
-            reactions: String::new(),
-            timestamp_ms: raw.ts_ms,
-            is_self,
-            msg_type,
-        });
+            messages.push(ChatMessage {
+                msg_id,
+                cli_msg_id: row_cli_id,
+                conv_id: conv_id.clone(),
+                sender_id: sender_id.clone(),
+                sender_name: sender_name.clone(),
+                content,
+                thumb_url,
+                file_url,
+                quote_preview: quote_preview.clone(),
+                reactions: String::new(),
+                timestamp_ms: raw.ts_ms,
+                is_self,
+                msg_type,
+            });
+        }
     }
 
     let mut unknown_sender_uids: Vec<String> = unknown_senders.into_iter().collect();
@@ -1560,6 +2351,7 @@ pub fn convert_cross_msgs_to_chat_messages(
         messages,
         sticker_refs,
         unknown_sender_uids,
+        unmapped_conv_fallback_msgs,
     }
 }
 
@@ -2065,5 +2857,202 @@ mod tests {
         let v0_rows = extract_raw_rows_v0(&v0_bytes).expect("extract WAL v0");
         assert_eq!(v0_rows.len(), 1);
         assert_eq!(v0_rows[0].text, "V0 WAL msg");
+    }
+
+    #[test]
+    fn v1_extract_removes_500_limit_and_handles_prefixes_and_msg_status_zero() {
+        let base_dir =
+            std::env::temp_dir().join(format!("lvz_v1_full_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base_dir);
+        let db1 = base_dir.join("u1001.db");
+        let db2 = base_dir.join("g2002.DB");
+        {
+            let mut conn = Connection::open(&db1).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE ChatContent (SenderId INT, MsgType INT, GlbMsgId INT, CliMsgId INT, MsgContent TEXT, TimeStamp INT, BinNet BLOB, MsgStatus INT);",
+            )
+            .unwrap();
+            let tx = conn.transaction().unwrap();
+            for i in 1..=650i64 {
+                let status = if i % 10 == 0 { 0 } else { 1 };
+                let cli: Option<i64> = if i % 15 == 0 { None } else { Some(800_000 + i) };
+                let mtype = match i {
+                    645 => 25,
+                    646 => 26,
+                    647 => 99,
+                    _ => 0,
+                };
+                tx.execute(
+                    "INSERT INTO ChatContent VALUES (1001, ?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+                    rusqlite::params![mtype, 900_000 + i, cli, format!("Msg {i}"), 1_700_000_000_000 + i, status],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        {
+            let conn = Connection::open(&db2).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages (fromId INT, type INT, globalMsgId INT, clientMsgId INT, msg TEXT, ts INT);
+                 INSERT INTO messages VALUES (333, 0, 7001, 7001, 'Fallback table msg', 1700000001000);",
+            )
+            .unwrap();
+        }
+        let files = vec![
+            ("u1001.db".to_string(), std::fs::read(&db1).unwrap()),
+            ("nested/g2002.DB".to_string(), std::fs::read(&db2).unwrap()),
+        ];
+        let (rows, stats) = extract_raw_rows_v1_consuming(files).unwrap();
+        assert_eq!(stats.open_errors, 0);
+        assert_eq!(stats.prepare_errors, 0, "first_error: {:?}", stats.first_error);
+        let u1_rows: Vec<&RawCrossMsg> = rows.iter().filter(|r| r.owner_plain_id == "1001" && !r.is_group).collect();
+        let g2_rows: Vec<&RawCrossMsg> = rows.iter().filter(|r| r.owner_plain_id == "2002" && r.is_group).collect();
+        assert_eq!(u1_rows.len(), 650, "must not truncate at 500 or drop status=0/NULL cliMsgId");
+        assert!(u1_rows.iter().any(|r| r.msg_type_str == "chat.video.live.msg"));
+        assert!(u1_rows.iter().any(|r| r.msg_type_str == "group.poll"));
+        assert!(u1_rows.iter().any(|r| r.text == "Msg 647"));
+        assert_eq!(g2_rows.len(), 1);
+        assert_eq!(g2_rows[0].text, "Fallback table msg");
+    }
+
+    #[test]
+    fn v0_extract_exceeds_20000_cap() {
+        let base_dir = std::env::temp_dir().join(format!("lvz_v0_full_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base_dir);
+        let db_path = base_dir.join("v0_big.db");
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE threads (ownerId TEXT, ownerType INTEGER, ts INTEGER);
+                 CREATE TABLE chats (ownerId TEXT, fromId TEXT, fromName TEXT, type TEXT, globalMsgId TEXT, cliMsgId TEXT, msg TEXT, attach TEXT, ts INTEGER);
+                 INSERT INTO threads VALUES ('1001', 0, 1700000000000);",
+            )
+            .unwrap();
+            let tx = conn.transaction().unwrap();
+            for i in 1..=20_050i64 {
+                tx.execute(
+                    "INSERT INTO chats VALUES ('1001', '1001', 'Peer', 'webchat', ?1, ?1, 'hi', '{}', ?2)",
+                    rusqlite::params![i.to_string(), 1_700_000_000_000 + i],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let bytes = std::fs::read(&db_path).unwrap();
+        let rows = extract_raw_rows_v0(&bytes).unwrap();
+        assert_eq!(rows.len(), 20_050);
+    }
+
+    #[test]
+    fn convert_cross_msgs_handles_multi_attach_params_location_collisions_and_unmapped_fallback() {
+        let mut att1 = Vec::new();
+        put_tlv(&mut att1, 48, b"https://cdn.example/p1.jpg");
+        put_tlv(&mut att1, 49, b"https://cdn.example/t1.jpg");
+        let mut att2 = Vec::new();
+        put_tlv(&mut att2, 46, br#"{"hdUrl":"https://cdn.example/p2.jpg","thumbUrl":"https://cdn.example/t2.jpg"}"#);
+        let mut multi_bin = Vec::new();
+        put_tlv(&mut multi_bin, 6, &att1);
+        put_tlv(&mut multi_bin, 6, &att2);
+
+        let mut rec_att = Vec::new();
+        put_tlv(&mut rec_att, 47, b"Rust Docs");
+        put_tlv(&mut rec_att, 50, b"Official book");
+        put_tlv(&mut rec_att, 46, br#"{"href":"https://doc.rust-lang.org","mediaTitle":"The Rust Programming Language","thumb":"https://doc.rust-lang.org/thumb.png"}"#);
+        let mut rec_bin = Vec::new();
+        put_tlv(&mut rec_bin, 6, &rec_att);
+
+        let mut loc_att = Vec::new();
+        put_tlv(&mut loc_att, 47, b"Ben Thanh");
+        put_tlv(&mut loc_att, 46, br#"{"latitude":10.772,"longitude":106.698}"#);
+        let mut loc_bin = Vec::new();
+        put_tlv(&mut loc_bin, 6, &loc_att);
+
+        let raws = vec![
+            RawCrossMsg {
+                owner_plain_id: "1001".to_string(),
+                is_group: false,
+                sender_plain_id: "1001".to_string(),
+                sender_name: "Peer".to_string(),
+                msg_type_str: "chat.photo".to_string(),
+                global_msg_id: "501".to_string(),
+                cli_msg_id: "501".to_string(),
+                text: "Album caption".to_string(),
+                ts_ms: 1000,
+                bin_net: Some(parse_bin_net(&multi_bin)),
+                attach_json: None,
+            },
+            RawCrossMsg {
+                owner_plain_id: "1001".to_string(),
+                is_group: false,
+                sender_plain_id: "1001".to_string(),
+                sender_name: "Peer".to_string(),
+                msg_type_str: "chat.recommended".to_string(),
+                global_msg_id: "0".to_string(),
+                cli_msg_id: "777".to_string(),
+                text: String::new(),
+                ts_ms: 2000,
+                bin_net: Some(parse_bin_net(&rec_bin)),
+                attach_json: None,
+            },
+            RawCrossMsg {
+                owner_plain_id: "1001".to_string(),
+                is_group: false,
+                sender_plain_id: "1001".to_string(),
+                sender_name: "Peer".to_string(),
+                msg_type_str: "chat.location.new".to_string(),
+                global_msg_id: "-1".to_string(),
+                cli_msg_id: "777".to_string(),
+                text: String::new(),
+                ts_ms: 3000,
+                bin_net: Some(parse_bin_net(&loc_bin)),
+                attach_json: None,
+            },
+            RawCrossMsg {
+                owner_plain_id: "888888".to_string(),
+                is_group: false,
+                sender_plain_id: "888888".to_string(),
+                sender_name: "OA".to_string(),
+                msg_type_str: "webchat".to_string(),
+                global_msg_id: "901".to_string(),
+                cli_msg_id: "901".to_string(),
+                text: "Kept unmapped OA".to_string(),
+                ts_ms: 4000,
+                bin_net: None,
+                attach_json: None,
+            },
+        ];
+
+        let mut map = ZNoiseMap::default();
+        map.uid_map.insert("1001".to_string(), "1000000000000001001".to_string());
+        let res = convert_cross_msgs_to_chat_messages(
+            &raws,
+            "999",
+            "1000000000000000999",
+            "Me",
+            &map,
+        );
+
+        assert_eq!(res.messages.len(), 5, "multi-attach + collision disambiguation + unmapped OA");
+        assert_eq!(res.unmapped_conv_fallback_msgs, 1);
+
+        let photos: Vec<&ChatMessage> = res.messages.iter().filter(|m| m.msg_type == "chat.photo").collect();
+        assert_eq!(photos.len(), 2);
+        assert_eq!(photos[0].file_url, "https://cdn.example/p1.jpg");
+        assert_eq!(photos[1].file_url, "https://cdn.example/p2.jpg");
+        assert!(photos[0].content.contains("Album caption"));
+        assert_ne!(photos[0].msg_id, photos[1].msg_id);
+
+        let rec = res.messages.iter().find(|m| m.msg_type == "chat.recommended").unwrap();
+        assert_eq!(rec.file_url, "https://doc.rust-lang.org");
+        assert_eq!(rec.thumb_url, "https://doc.rust-lang.org/thumb.png");
+        assert!(rec.content.contains("Rust Docs"));
+        assert!(rec.content.contains("The Rust Programming Language"));
+
+        let loc = res.messages.iter().find(|m| m.msg_type == "chat.location.new").unwrap();
+        assert_eq!(loc.file_url, "https://maps.google.com/?q=10.772000,106.698000");
+        assert_ne!(loc.msg_id, rec.msg_id, "shared cli_msg_id must not collide");
+
+        let oa = res.messages.iter().find(|m| m.conv_id == "888888").unwrap();
+        assert_eq!(oa.content, "Kept unmapped OA");
     }
 }

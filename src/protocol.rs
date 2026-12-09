@@ -22,14 +22,14 @@ use crate::crypto::{
 };
 use crate::mobile_sync::{
     convert_cross_msgs_to_chat_messages, decrypt_and_extract_v0, decrypt_and_extract_v2,
-    extract_raw_rows_v0, extract_raw_rows_v1_with_stats, ExtractV1Stats, RsaSyncKeyPair,
+    extract_raw_rows_v0, extract_raw_rows_v1_consuming, ExtractV1Stats, RsaSyncKeyPair,
     ZNoiseMap,
 };
 use crate::models::{
     AppEvent, AuthPhase, ChatMessage, ConvMediaKind, Conversation,
     GroupMemberItem, PhoneLookupUser, QrData, SessionInfo, StickerItem, UiCommand, WsStatus,
 };
-use crate::storage::{compare_zalo_msg_id, Storage};
+use crate::storage::{canonical_conv_id, compare_zalo_msg_id, Storage};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use image::{imageops::FilterType, DynamicImage, ImageBuffer, ImageFormat, Luma};
@@ -592,7 +592,7 @@ async fn fetch_link_preview_meta(raw_url: &str) -> (String, String, String, Stri
     (host, title, desc, thumb)
 }
 
-fn format_duration_ms(ms: i64) -> String {
+pub fn format_duration_ms(ms: i64) -> String {
     if ms <= 0 {
         return String::new();
     }
@@ -788,7 +788,7 @@ fn format_safe_response_headers(headers: &reqwest::header::HeaderMap) -> String 
     joined.chars().take(240).collect()
 }
 
-fn format_file_size(bytes: u64) -> String {
+pub fn format_file_size(bytes: u64) -> String {
     if bytes == 0 {
         return String::new();
     }
@@ -940,6 +940,7 @@ struct WorkerCtx {
     last_auto_transfer_ts: i64,
     hist_cooldown: HashMap<String, std::time::Instant>,
     async_files: Arc<AsyncFileWaiterHub>,
+    active_conv_id: Arc<Mutex<Option<String>>>,
 }
 
 enum WsControlCmd {
@@ -1067,6 +1068,7 @@ async fn worker_main(
         last_auto_transfer_ts: 0,
         hist_cooldown: HashMap::new(),
         async_files: Arc::new(AsyncFileWaiterHub::default()),
+        active_conv_id: Arc::new(Mutex::new(None)),
     };
 
     ctx.log(format!("[BOOT] LVZ initialized (imei={})", ctx.imei));
@@ -1171,6 +1173,9 @@ async fn worker_main(
                         }
                     }
                     UiCommand::LoadConversationHistory { conv_id, peer_id, is_group } => {
+                        if let Ok(mut active) = ctx.active_conv_id.lock() {
+                            *active = Some(conv_id.clone());
+                        }
                         if let Ok(st) = ctx.storage.lock() {
                             let _ = st.clear_unread(&conv_id);
                             if let Some(updated_conv) = st.get_conversation(&conv_id) {
@@ -1367,6 +1372,9 @@ async fn worker_main(
                         });
                     }
                     UiCommand::LoadMessagesAround { conv_id, target_msg_id, target_ts } => {
+                        if let Ok(mut active) = ctx.active_conv_id.lock() {
+                            *active = Some(conv_id.clone());
+                        }
                         let storage = ctx.storage.clone();
                         let event_tx = ctx.event_tx.clone();
                         let repaint = ctx.repaint.clone();
@@ -1396,6 +1404,9 @@ async fn worker_main(
                         });
                     }
                     UiCommand::LoadLatestMessages { conv_id } => {
+                        if let Ok(mut active) = ctx.active_conv_id.lock() {
+                            *active = Some(conv_id.clone());
+                        }
                         let storage = ctx.storage.clone();
                         let event_tx = ctx.event_tx.clone();
                         let repaint = ctx.repaint.clone();
@@ -1488,6 +1499,9 @@ async fn worker_main(
                             match st.ensure_direct_conversation(&uid, &display_name, &avatar_url) {
                                 Ok(conv) => {
                                     let cid = conv.id.clone();
+                                    if let Ok(mut active) = ctx.active_conv_id.lock() {
+                                        *active = Some(cid.clone());
+                                    }
                                     let msgs = st.load_messages(&cid, 500).unwrap_or_default();
                                     if let Ok(convs) = st.load_conversations() {
                                         ctx.emit(AppEvent::ConversationsLoaded(convs));
@@ -1529,6 +1543,9 @@ async fn worker_main(
                         ctx.session = None;
                         ctx.mobile_sync = None;
                         ctx.hist_cooldown.clear();
+                        if let Ok(mut active) = ctx.active_conv_id.lock() {
+                            *active = None;
+                        }
                         if let Ok(mut st) = ctx.storage.lock() {
                             let _ = st.clear_account_data();
                         }
@@ -1787,7 +1804,7 @@ fn spawn_image_fetch(deps: &WorkerDeps, url: String, is_avatar: bool) {
     });
 }
 
-fn is_jxl_url(u: &str) -> bool {
+pub fn is_jxl_url(u: &str) -> bool {
     let path = u.split(['?', '#']).next().unwrap_or(u);
     path.to_ascii_lowercase().ends_with(".jxl")
 }
@@ -2880,11 +2897,19 @@ async fn sync_all_data(
             ctx.log(format!("[SYNC] Pruned {pruned} unnamed empty ghost conversations"));
         }
 
-        for cid in touched_convs {
-            if let Ok(msgs) = st.load_messages(&cid, 500) {
-                ctx.emit(AppEvent::MessagesLoaded { conv_id: cid, messages: msgs });
+        let active_cid = ctx
+            .active_conv_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(cid) = active_cid {
+            if touched_convs.contains(&cid) {
+                if let Ok(msgs) = st.load_messages(&cid, 500) {
+                    ctx.emit(AppEvent::MessagesLoaded { conv_id: cid, messages: msgs });
+                }
             }
         }
+        st.shrink_memory();
         if let Ok(merged) = st.load_conversations() {
             let mut missing_groups = Vec::new();
             for c in &merged {
@@ -3224,9 +3249,11 @@ async fn fetch_pinned_conversations(
     let mut ids = Vec::new();
     if let Some(arr) = data_obj.get("conversations").and_then(|v| v.as_array()) {
         for x in arr {
-            let s = val_to_str(x);
-            if !s.is_empty() {
-                ids.push(s);
+            let raw = val_to_str(x);
+            let is_grp = raw.trim().starts_with('g');
+            let canon = canonical_conv_id(&raw, is_grp);
+            if !canon.is_empty() {
+                ids.push(canon);
             }
         }
     }
@@ -3264,8 +3291,9 @@ pub fn parse_unread_marks_value(dec_val: &Value) -> Vec<String> {
                 .or_else(|| item.get("convId"))
                 .map(val_to_str)
                 .unwrap_or_else(|| val_to_str(item));
-            if !raw.is_empty() && raw != "0" {
-                ids.push(raw);
+            let clean = canonical_conv_id(&raw, false);
+            if !clean.is_empty() {
+                ids.push(clean);
             }
         }
     }
@@ -3348,7 +3376,12 @@ pub fn parse_clear_unreads_entries(dec_val: &Value) -> Vec<(String, String, bool
                         let explicit_group =
                             item.get("isGroup").and_then(val_to_i64).unwrap_or(0) != 0;
                         let is_group = explicit_group || id_to.starts_with('g');
-                        let peer_id = id_to.trim_start_matches('g').to_string();
+                        let stripped = id_to.trim_start_matches('g');
+                        let peer_id = if is_group {
+                            stripped.to_string()
+                        } else {
+                            canonical_conv_id(stripped, false)
+                        };
                         let conv_id = if is_group {
                             format!("g{peer_id}")
                         } else {
@@ -3431,12 +3464,10 @@ fn extract_status_seen_updates(root: &Value, is_group_cmd: bool, self_uid: &str)
                     .map(val_to_str)
                     .unwrap_or_default();
                 if !raw_tid.is_empty() && raw_tid != "0" && !mid.is_empty() && mid != "0" {
-                    let cid = if is_grp && !raw_tid.starts_with('g') {
-                        format!("g{raw_tid}")
-                    } else {
-                        raw_tid
-                    };
-                    updates.push((cid, mid));
+                    let cid = canonical_conv_id(&raw_tid, is_grp);
+                    if !cid.is_empty() {
+                        updates.push((cid, mid));
+                    }
                 }
             }
         }
@@ -3444,12 +3475,10 @@ fn extract_status_seen_updates(root: &Value, is_group_cmd: bool, self_uid: &str)
     if let Some(id_to) = obj.get("idTo").or_else(|| obj.get("threadId")).map(val_to_str) {
         let mid = obj.get("lastMsgId").map(val_to_str).unwrap_or_default();
         if !id_to.is_empty() && id_to != "0" && !mid.is_empty() && mid != "0" {
-            let cid = if is_group_cmd && !id_to.starts_with('g') {
-                format!("g{id_to}")
-            } else {
-                id_to
-            };
-            updates.push((cid, mid));
+            let cid = canonical_conv_id(&id_to, is_group_cmd);
+            if !cid.is_empty() {
+                updates.push((cid, mid));
+            }
         }
     }
     updates
@@ -4154,11 +4183,24 @@ async fn resolve_unknown_profiles(deps: &WorkerDeps, session: &SessionInfo, uids
                     if name.is_empty() && avatar.is_empty() {
                         continue;
                     }
-                    profs.push((uid.clone(), name.clone(), avatar.clone()));
+                    let clean_uid = canonical_conv_id(uid, false);
+                    if clean_uid.is_empty() {
+                        continue;
+                    }
+                    profs.push((clean_uid.clone(), name.clone(), avatar.clone()));
                     if let Ok(st) = deps.storage.lock() {
-                        let _ = st.update_conversation_profile(uid, uid, false, &name, &avatar);
-                        if let Some(updated) = st.get_conversation(uid) {
-                            deps.emit(AppEvent::ConversationUpdated(updated));
+                        // Only update an existing 1-1 conversation (avoid spawning phantom 0-msg rows for group senders).
+                        if st.get_conversation(&clean_uid).is_some() {
+                            let _ = st.update_conversation_profile(
+                                &clean_uid,
+                                &clean_uid,
+                                false,
+                                &name,
+                                &avatar,
+                            );
+                            if let Some(updated) = st.get_conversation(&clean_uid) {
+                                deps.emit(AppEvent::ConversationUpdated(updated));
+                            }
                         }
                     }
                     if !avatar.is_empty() {
@@ -6521,12 +6563,13 @@ async fn handle_lookup_user_by_phone(
         }
     }
     let u = dec.get("data").unwrap_or(&dec);
-    let uid = u
+    let raw_uid = u
         .get("uid")
         .or_else(|| u.get("userId"))
         .map(val_to_str)
         .filter(|s| !s.is_empty() && s != "0")
         .unwrap_or_default();
+    let uid = canonical_conv_id(&raw_uid, false);
     if uid.is_empty() {
         deps.emit(AppEvent::PhoneLookupResult {
             phone,
@@ -7652,15 +7695,11 @@ fn process_control_frame(
                     .unwrap_or_default();
                 let from_uid = r.get("fromUid").map(val_to_str).unwrap_or_default();
                 let conv_id = if is_group {
-                    if to_uid.starts_with('g') {
-                        to_uid
-                    } else {
-                        format!("g{to_uid}")
-                    }
+                    canonical_conv_id(&to_uid, true)
                 } else if from_uid == session.uid || from_uid == "0" {
-                    to_uid
+                    canonical_conv_id(&to_uid, false)
                 } else {
-                    from_uid
+                    canonical_conv_id(&from_uid, false)
                 };
                 if conv_id.is_empty() {
                     continue;
@@ -7859,11 +7898,11 @@ fn process_control_frame(
                 .map(val_to_str)
                 .unwrap_or_default();
             let conv_id = if is_group {
-                if to_uid.starts_with('g') { to_uid } else { format!("g{to_uid}") }
+                canonical_conv_id(&to_uid, true)
             } else if from_uid == session.uid || from_uid == "0" || from_uid.is_empty() {
-                to_uid
+                canonical_conv_id(&to_uid, false)
             } else {
-                from_uid
+                canonical_conv_id(&from_uid, false)
             };
             let mid = data_obj
                 .get("msgId")
@@ -8101,16 +8140,28 @@ pub fn parse_ws_msg_with_meta(
     is_group: bool,
     self_uid: &str,
 ) -> Option<(ChatMessage, Option<i64>)> {
-    let uid_from = item.get("uidFrom").map(val_to_str).unwrap_or_default();
-    let id_to = item.get("idTo").map(val_to_str).unwrap_or_default();
-    let is_self = uid_from == "0" || uid_from == self_uid;
+    let uid_from_raw = item.get("uidFrom").map(val_to_str).unwrap_or_default();
+    let id_to_raw = item.get("idTo").map(val_to_str).unwrap_or_default();
+    let uid_from = if uid_from_raw.trim() == "0" {
+        "0".to_string()
+    } else {
+        canonical_conv_id(&uid_from_raw, false)
+    };
+    let clean_self = canonical_conv_id(self_uid, false);
+    let self_cmp = if clean_self.is_empty() {
+        self_uid.trim()
+    } else {
+        clean_self.as_str()
+    };
+    let id_to = if is_group {
+        id_to_raw
+    } else {
+        canonical_conv_id(&id_to_raw, false)
+    };
+    let is_self = uid_from == "0" || (!self_cmp.is_empty() && uid_from == self_cmp);
 
     let conv_id = if is_group {
-        if id_to.starts_with('g') {
-            id_to.clone()
-        } else {
-            format!("g{id_to}")
-        }
+        canonical_conv_id(&id_to, true)
     } else if is_self && id_to != "0" && !id_to.is_empty() {
         id_to.clone()
     } else if !uid_from.is_empty() && uid_from != "0" {
@@ -8166,7 +8217,7 @@ pub fn parse_ws_msg_with_meta(
         cli_msg_id,
         conv_id,
         sender_id: if is_self {
-            self_uid.to_string()
+            self_cmp.to_string()
         } else {
             uid_from
         },
@@ -8493,16 +8544,18 @@ fn parse_znoise_response(
             }
             for (plain, noise_val) in plain_uids.iter().zip(arr.iter()) {
                 let noise = val_to_str(noise_val);
-                if !noise.is_empty() && noise != "0" {
-                    out.uid_map.insert(plain.to_string(), noise);
+                let mapped = canonical_conv_id(&noise, false);
+                if !mapped.is_empty() && mapped != "0" {
+                    out.uid_map.insert(plain.to_string(), mapped);
                 }
             }
         }
         Some(Value::Object(map)) => {
             for (plain, noise_val) in map {
                 let noise = val_to_str(noise_val);
-                if !noise.is_empty() && noise != "0" {
-                    out.uid_map.insert(plain.clone(), noise);
+                let mapped = canonical_conv_id(&noise, false);
+                if !mapped.is_empty() && mapped != "0" {
+                    out.uid_map.insert(plain.clone(), mapped);
                 }
             }
         }
@@ -8524,11 +8577,7 @@ fn parse_znoise_response(
             for (plain, noise_val) in plain_gids.iter().zip(arr.iter()) {
                 let noise = val_to_str(noise_val);
                 if !noise.is_empty() && noise != "0" {
-                    let mapped = if noise.starts_with('g') {
-                        noise
-                    } else {
-                        format!("g{noise}")
-                    };
+                    let mapped = canonical_conv_id(&noise, true);
                     out.gid_map.insert(plain.to_string(), mapped);
                 }
             }
@@ -8537,11 +8586,7 @@ fn parse_znoise_response(
             for (plain, noise_val) in map {
                 let noise = val_to_str(noise_val);
                 if !noise.is_empty() && noise != "0" {
-                    let mapped = if noise.starts_with('g') {
-                        noise
-                    } else {
-                        format!("g{noise}")
-                    };
+                    let mapped = canonical_conv_id(&noise, true);
                     out.gid_map.insert(plain.clone(), mapped);
                 }
             }
@@ -8555,6 +8600,72 @@ fn parse_znoise_response(
     Ok(out)
 }
 
+#[derive(Debug)]
+enum ZNoiseErr {
+    Fatal(String),
+    ChunkRetryable(String),
+}
+
+async fn fetch_znoise_single_request(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    uid_slice: &[u64],
+    gid_slice: &[u64],
+) -> Result<ZNoiseMap, ZNoiseErr> {
+    let mut req_obj = serde_json::Map::new();
+    if !uid_slice.is_empty() {
+        req_obj.insert("fids".to_string(), json!(uid_slice));
+    }
+    if !gid_slice.is_empty() {
+        req_obj.insert("gids".to_string(), json!(gid_slice));
+    }
+    let payload_str = Value::Object(req_obj).to_string();
+    let enc = session_encode_aes(&session.zpw_enk, &payload_str).map_err(ZNoiseErr::Fatal)?;
+    let form_body = format!("params={}", utf8_percent_encode(&enc, NON_ALPHANUMERIC));
+    let url = format!(
+        "https://zwid.api.zalo.me/api/znoise?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"
+    );
+
+    let resp = http
+        .post(&url)
+        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(form_body)
+        .send()
+        .await
+        .map_err(|e| ZNoiseErr::Fatal(format!("znoise HTTP err: {e}")))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(ZNoiseErr::Fatal(format!("znoise HTTP {status}")));
+    }
+    if !status.is_success() {
+        return Err(ZNoiseErr::ChunkRetryable(format!("znoise HTTP {status}")));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| ZNoiseErr::Fatal(format!("znoise read err: {e}")))?;
+    let root: Value = serde_json::from_str(&body)
+        .map_err(|e| ZNoiseErr::ChunkRetryable(format!("znoise JSON err: {e}")))?;
+    let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
+    if ec != 0 {
+        if ec == -101 || ec == -102 || ec == 401 || ec == 403 {
+            return Err(ZNoiseErr::Fatal(format!("znoise auth error_code={ec}")));
+        }
+        return Err(ZNoiseErr::ChunkRetryable(format!("znoise error_code={ec}")));
+    }
+    let dec_val = match root.get("data") {
+        Some(Value::String(s)) => {
+            let dec = session_decode_aes(&session.zpw_enk, s)
+                .map_err(|e| ZNoiseErr::Fatal(format!("znoise decrypt err: {e}")))?;
+            serde_json::from_str::<Value>(&dec).unwrap_or(Value::Null)
+        }
+        Some(other) => other.clone(),
+        None => Value::Null,
+    };
+    parse_znoise_response(&dec_val, uid_slice, gid_slice).map_err(ZNoiseErr::ChunkRetryable)
+}
+
 async fn fetch_znoise_map(
     http: &reqwest::Client,
     session: &SessionInfo,
@@ -8562,58 +8673,70 @@ async fn fetch_znoise_map(
     plain_gids: &[u64],
 ) -> Result<ZNoiseMap, String> {
     let mut all_mapped = ZNoiseMap::default();
+    let mut queue: std::collections::VecDeque<(Vec<u64>, Vec<u64>)> =
+        std::collections::VecDeque::new();
+
     let mut uid_idx = 0usize;
     let mut gid_idx = 0usize;
-
     while uid_idx < plain_uids.len() || gid_idx < plain_gids.len() {
-        let uid_slice = &plain_uids[uid_idx..(uid_idx + 500).min(plain_uids.len())];
-        let gid_slice = &plain_gids[gid_idx..(gid_idx + 500).min(plain_gids.len())];
-        uid_idx += uid_slice.len();
-        gid_idx += gid_slice.len();
+        let uid_end = (uid_idx + 500).min(plain_uids.len());
+        let gid_end = (gid_idx + 500).min(plain_gids.len());
+        let uid_slice = plain_uids[uid_idx..uid_end].to_vec();
+        let gid_slice = plain_gids[gid_idx..gid_end].to_vec();
+        uid_idx = uid_end;
+        gid_idx = gid_end;
+        if !uid_slice.is_empty() || !gid_slice.is_empty() {
+            queue.push_back((uid_slice, gid_slice));
+        }
+    }
 
-        let mut req_obj = serde_json::Map::new();
-        if !uid_slice.is_empty() {
-            req_obj.insert("fids".to_string(), json!(uid_slice));
-        }
-        if !gid_slice.is_empty() {
-            req_obj.insert("gids".to_string(), json!(gid_slice));
-        }
-        let payload_str = Value::Object(req_obj).to_string();
-        let enc = session_encode_aes(&session.zpw_enk, &payload_str)?;
-        let form_body = format!("params={}", utf8_percent_encode(&enc, NON_ALPHANUMERIC));
-        let url = format!(
-            "https://zwid.api.zalo.me/api/znoise?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"
-        );
+    let mut successes = 0usize;
+    let mut consecutive_failures = 0usize;
+    let mut skipped_singletons = 0usize;
+    let mut last_err = String::new();
 
-        let resp = http
-            .post(&url)
-            .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
-            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .body(form_body)
-            .send()
-            .await
-            .map_err(|e| format!("znoise HTTP err: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("znoise HTTP {}", resp.status()));
+    while let Some((uids, gids)) = queue.pop_front() {
+        if uids.is_empty() && gids.is_empty() {
+            continue;
         }
-        let body = resp.text().await.map_err(|e| format!("znoise read err: {e}"))?;
-        let root: Value =
-            serde_json::from_str(&body).map_err(|e| format!("znoise JSON err: {e}"))?;
-        let ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
-        if ec != 0 {
-            return Err(format!("znoise error_code={ec}"));
-        }
-        let dec_val = match root.get("data") {
-            Some(Value::String(s)) => {
-                let dec = session_decode_aes(&session.zpw_enk, s)?;
-                serde_json::from_str::<Value>(&dec).unwrap_or(Value::Null)
+        match fetch_znoise_single_request(http, session, &uids, &gids).await {
+            Ok(batch_map) => {
+                successes += 1;
+                consecutive_failures = 0;
+                all_mapped.uid_map.extend(batch_map.uid_map);
+                all_mapped.gid_map.extend(batch_map.gid_map);
             }
-            Some(other) => other.clone(),
-            None => Value::Null,
-        };
-        let batch_map = parse_znoise_response(&dec_val, uid_slice, gid_slice)?;
-        all_mapped.uid_map.extend(batch_map.uid_map);
-        all_mapped.gid_map.extend(batch_map.gid_map);
+            Err(ZNoiseErr::Fatal(e)) => return Err(e),
+            Err(ZNoiseErr::ChunkRetryable(e)) => {
+                last_err = e;
+                consecutive_failures += 1;
+                if successes == 0 && consecutive_failures >= 12 {
+                    return Err(last_err);
+                }
+                if !uids.is_empty() && !gids.is_empty() {
+                    queue.push_front((Vec::new(), gids));
+                    queue.push_front((uids, Vec::new()));
+                } else if uids.len() > 1 {
+                    let mid = uids.len() / 2;
+                    queue.push_front((uids[mid..].to_vec(), Vec::new()));
+                    queue.push_front((uids[..mid].to_vec(), Vec::new()));
+                } else if gids.len() > 1 {
+                    let mid = gids.len() / 2;
+                    queue.push_front((Vec::new(), gids[mid..].to_vec()));
+                    queue.push_front((Vec::new(), gids[..mid].to_vec()));
+                } else {
+                    skipped_singletons += 1;
+                }
+            }
+        }
+    }
+
+    if successes == 0 && (!plain_uids.is_empty() || !plain_gids.is_empty()) {
+        return Err(if last_err.is_empty() {
+            format!("znoise failed for {skipped_singletons} singletons")
+        } else {
+            last_err
+        });
     }
 
     Ok(all_mapped)
@@ -9049,6 +9172,7 @@ fn handle_mobile_sync_backup_ready(
     let cookie_jar = ctx.cookie_jar.clone();
     let sess = session.clone();
     let storage = ctx.storage.clone();
+    let active_conv_id = ctx.active_conv_id.clone();
     let event_tx = ctx.event_tx.clone();
     let repaint = ctx.repaint.clone();
     let itx = internal_tx.clone();
@@ -9158,7 +9282,7 @@ fn handle_mobile_sync_backup_ready(
             } else {
                 let files = decrypt_and_extract_v2(&enc_bytes, &raw_aes_key)?;
                 drop(enc_bytes);
-                let (rows, stats) = extract_raw_rows_v1_with_stats(&files)?;
+                let (rows, stats) = extract_raw_rows_v1_consuming(files)?;
                 Ok::<_, String>((rows, Some(stats)))
             }
         })
@@ -9240,48 +9364,91 @@ fn handle_mobile_sync_backup_ready(
             Ok(m) => m,
             Err(e) => return finish_err(format!("Ánh xạ /api/znoise thất bại: {e}")),
         };
-        if !info.raw_uid.is_empty() {
-            noise_map.uid_map.insert(info.raw_uid.clone(), sess.uid.clone());
+        if !info.raw_uid.is_empty() && !noise_map.uid_map.contains_key(&info.raw_uid) {
+            let fallback_self_conv = if !sess.send2me_id.is_empty() {
+                canonical_conv_id(&sess.send2me_id, false)
+            } else {
+                canonical_conv_id(&sess.uid, false)
+            };
+            noise_map.uid_map.insert(info.raw_uid.clone(), fallback_self_conv);
+        }
+        if !sess.send2me_id.is_empty() {
+            let clean_s2m = canonical_conv_id(&sess.send2me_id, false);
+            if !clean_s2m.is_empty() {
+                noise_map
+                    .uid_map
+                    .entry(sess.send2me_id.clone())
+                    .or_insert(clean_s2m);
+            }
         }
 
-        let converted = convert_cross_msgs_to_chat_messages(
-            &raw_rows,
-            &info.raw_uid,
-            &sess.uid,
-            &sess.display_name,
-            &noise_map,
-        );
-
+        let self_noise_uid = canonical_conv_id(&sess.uid, false);
         let mut touched_convs: HashSet<String> = HashSet::new();
-        for m in &converted.messages {
-            touched_convs.insert(m.conv_id.clone());
+        let mut unknown_uid_set: HashSet<String> = HashSet::new();
+        let mut sticker_set: HashSet<(String, String, i64)> = HashSet::new();
+        let mut total_converted = 0usize;
+        let mut total_unmapped_fallback = 0usize;
+        let mut inserted = 0usize;
+
+        for chunk in raw_rows.chunks(10_000) {
+            let converted = convert_cross_msgs_to_chat_messages(
+                chunk,
+                &info.raw_uid,
+                &self_noise_uid,
+                &sess.display_name,
+                &noise_map,
+            );
+            total_converted += converted.messages.len();
+            total_unmapped_fallback += converted.unmapped_conv_fallback_msgs;
+
+            let mut chunk_convs: HashSet<String> = HashSet::new();
+            for m in &converted.messages {
+                chunk_convs.insert(m.conv_id.clone());
+                touched_convs.insert(m.conv_id.clone());
+            }
+            for u in converted.unknown_sender_uids {
+                unknown_uid_set.insert(u);
+            }
+            for sref in converted.sticker_refs {
+                sticker_set.insert(sref);
+            }
+
+            if let Ok(mut st) = storage.lock() {
+                for cid in &chunk_convs {
+                    let is_grp = cid.starts_with('g');
+                    let pid = cid.trim_start_matches('g');
+                    st.ensure_conversation_stub(cid, pid, is_grp);
+                }
+                inserted += st.insert_messages_batch(&converted.messages).unwrap_or(0);
+            }
         }
+        let znoise_uid_count = noise_map.uid_map.len();
+        let znoise_gid_count = noise_map.gid_map.len();
+        drop(raw_rows);
+        drop(noise_map);
+
         emit_log(
             &event_tx,
             &repaint,
             format!(
-                "[MOBILE-SYNC] Mapped znoise: uids={}, gids={}, converted={} msgs across {} convs",
-                noise_map.uid_map.len(),
-                noise_map.gid_map.len(),
-                converted.messages.len(),
+                "[MOBILE-SYNC] Mapped znoise: uids={}, gids={}, converted={} msgs (unmapped_fallback={}) across {} convs",
+                znoise_uid_count,
+                znoise_gid_count,
+                total_converted,
+                total_unmapped_fallback,
                 touched_convs.len(),
             ),
         );
 
-        let mut unknown_uids = converted.unknown_sender_uids.clone();
+        let mut unknown_uids: Vec<String> = unknown_uid_set.into_iter().collect();
         let mut unknown_gids = Vec::new();
-        let mut inserted = 0usize;
+        let sticker_refs: Vec<(String, String, i64)> = sticker_set.into_iter().collect();
         if let Ok(mut st) = storage.lock() {
-            for cid in &touched_convs {
-                let is_grp = cid.starts_with('g');
-                let pid = cid.trim_start_matches('g');
-                st.ensure_conversation_stub(cid, pid, is_grp);
-            }
-            inserted = st.insert_messages_batch(&converted.messages).unwrap_or(0);
             st.backfill_missing_sender_names();
             st.reconcile_conversation_timestamps();
             st.reconcile_unread_counts();
             st.prune_ghost_conversations();
+            st.shrink_memory();
 
             for cid in &touched_convs {
                 if let Some(conv) = st.get_conversation(cid) {
@@ -9294,12 +9461,17 @@ fn handle_mobile_sync_backup_ready(
                     }
                 }
             }
+            let cur_active = active_conv_id
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(|id| canonical_conv_id(&id, id.starts_with('g')));
             if let Ok(convs) = st.load_conversations() {
-                for c in convs.iter().take(50) {
-                    if touched_convs.contains(&c.id) {
-                        if let Ok(msgs) = st.load_messages(&c.id, 500) {
+                if let Some(ref aid) = cur_active {
+                    if touched_convs.contains(aid) {
+                        if let Ok(msgs) = st.load_messages(aid, 500) {
                             let _ = event_tx.send(AppEvent::MessagesLoaded {
-                                conv_id: c.id.clone(),
+                                conv_id: aid.clone(),
                                 messages: msgs,
                             });
                         }
@@ -9319,8 +9491,8 @@ fn handle_mobile_sync_backup_ready(
             unknown_gids.dedup();
             let _ = itx.send(InternalMsg::UnknownGroupsDiscovered(unknown_gids));
         }
-        if !converted.sticker_refs.is_empty() {
-            let _ = itx.send(InternalMsg::StickersDiscovered(converted.sticker_refs));
+        if !sticker_refs.is_empty() {
+            let _ = itx.send(InternalMsg::StickersDiscovered(sticker_refs));
         }
 
         delete_snapshot_mobile_msg(&http, &sess, &info.public_key).await;
@@ -10116,5 +10288,76 @@ mod tests {
         assert_eq!(mems[1].role, "Phó nhóm");
         assert_eq!(mems[2].uid, "333");
         assert_eq!(mems[2].role, "Thành viên");
+    }
+
+    #[test]
+    fn parse_znoise_response_canonicalizes_u_prefixed_fids_and_preserves_gids() {
+        let arr_resp = json!({
+            "fids": ["u1000000000000000002", "1000000000000000003", "0"],
+            "gids": ["987654321", "g888888888"]
+        });
+        let map_arr = parse_znoise_response(&arr_resp, &[2, 3, 9], &[4, 5]).unwrap();
+        assert_eq!(
+            map_arr.uid_map.get("2").map(String::as_str),
+            Some("1000000000000000002")
+        );
+        assert_eq!(
+            map_arr.uid_map.get("3").map(String::as_str),
+            Some("1000000000000000003")
+        );
+        assert!(!map_arr.uid_map.contains_key("9"));
+        assert_eq!(
+            map_arr.gid_map.get("4").map(String::as_str),
+            Some("g987654321")
+        );
+        assert_eq!(
+            map_arr.gid_map.get("5").map(String::as_str),
+            Some("g888888888")
+        );
+
+        let obj_resp = json!({
+            "fids": { "10": "u2000000000000000010" },
+            "gids": { "20": "7777777" }
+        });
+        let map_obj = parse_znoise_response(&obj_resp, &[10], &[20]).unwrap();
+        assert_eq!(
+            map_obj.uid_map.get("10").map(String::as_str),
+            Some("2000000000000000010")
+        );
+        assert_eq!(
+            map_obj.gid_map.get("20").map(String::as_str),
+            Some("g7777777")
+        );
+    }
+
+    #[test]
+    fn parse_ws_msg_with_meta_canonicalizes_u_prefixed_dm_and_preserves_group_prefix() {
+        let dm = json!({
+            "uidFrom": "u1000000000000000002",
+            "idTo": "u1000000000000000001",
+            "msgType": "webchat",
+            "content": "hello",
+            "msgId": "501",
+            "cliMsgId": "601",
+            "ts": "1700000000000"
+        });
+        let (dm_msg, _) = parse_ws_msg_with_meta(&dm, false, "1000000000000000001").unwrap();
+        assert_eq!(dm_msg.conv_id, "1000000000000000002");
+        assert_eq!(dm_msg.sender_id, "1000000000000000002");
+        assert!(!dm_msg.is_self);
+
+        let grp = json!({
+            "uidFrom": "u1000000000000000003",
+            "idTo": "999888777666",
+            "msgType": "webchat",
+            "content": "hi group",
+            "msgId": "502",
+            "cliMsgId": "602",
+            "ts": "1700000000001"
+        });
+        let (grp_msg, _) = parse_ws_msg_with_meta(&grp, true, "1000000000000000001").unwrap();
+        assert_eq!(grp_msg.conv_id, "g999888777666");
+        assert_eq!(grp_msg.sender_id, "1000000000000000003");
+        assert!(!grp_msg.is_self);
     }
 }
