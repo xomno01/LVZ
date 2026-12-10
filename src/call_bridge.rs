@@ -618,6 +618,367 @@ pub fn build_voicecall_signal_request(
     Ok((path, payload))
 }
 
+fn is_valid_call_id(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => n
+            .as_i64()
+            .map(|x| x != 0)
+            .or_else(|| n.as_u64().map(|x| x != 0))
+            .unwrap_or(false),
+        Value::String(s) => {
+            let t = s.trim();
+            !t.is_empty() && t != "0"
+        }
+        _ => false,
+    }
+}
+
+fn val_to_nonempty_str(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_call_id(obj: &Value) -> Option<Value> {
+    obj.get("callId")
+        .or_else(|| obj.get("call_id"))
+        .filter(|v| is_valid_call_id(v))
+        .cloned()
+}
+
+fn same_call_id(saved: &Option<Value>, incoming: Option<&Value>) -> bool {
+    let Some(inc) = incoming.filter(|v| is_valid_call_id(v)) else {
+        return true;
+    };
+    let Some(sav) = saved.as_ref() else {
+        return true;
+    };
+    val_to_nonempty_str(sav) == val_to_nonempty_str(inc)
+}
+
+/// Tracks active VoIP call metadata so LVZ can send the remote hangup/cancel/reject
+/// signal when terminating a call via LVZ UI or app shutdown/logout.
+#[derive(Debug, Default, Clone)]
+pub struct ActiveCallTracker {
+    active: bool,
+    call_id: Option<Value>,
+    peer_id: String,
+    is_group: bool,
+    is_caller: bool,
+    is_video: bool,
+    connected: bool,
+    group_id: Option<String>,
+    host_call: Option<String>,
+    partners: Value,
+    group_call_type: Option<Value>,
+    hangup_signal_sent: bool,
+    remote_ended: bool,
+}
+
+impl ActiveCallTracker {
+    #[cfg(test)]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn on_outgoing_start(
+        &mut self,
+        peer_or_group_id: &str,
+        is_group: bool,
+        is_video: bool,
+        self_uid: &str,
+    ) {
+        *self = Self {
+            active: true,
+            is_group,
+            is_caller: true,
+            is_video,
+            group_id: if is_group {
+                Some(peer_or_group_id.to_string())
+            } else {
+                None
+            },
+            host_call: if is_group && !self_uid.is_empty() {
+                Some(self_uid.to_string())
+            } else {
+                None
+            },
+            peer_id: if is_group {
+                String::new()
+            } else {
+                peer_or_group_id.to_string()
+            },
+            ..Self::default()
+        };
+    }
+
+    pub fn on_incoming_voip_control(&mut self, wire_msg: &Value) {
+        let ctrl = &wire_msg["data"];
+        let act = ctrl.get("act").and_then(|v| v.as_str()).unwrap_or("");
+        let inner = &ctrl["data"];
+        let cid = inner.get("callId").or_else(|| inner.get("call_id"));
+
+        match act {
+            "request" if !self.active => {
+                self.clear();
+                self.active = true;
+                self.is_group = false;
+                self.is_caller = false;
+                if let Some(c) = cid.filter(|v| is_valid_call_id(v)) {
+                    self.call_id = Some(c.clone());
+                }
+                if let Some(peer) = inner
+                    .get("callerId")
+                    .or_else(|| inner.get("uidN"))
+                    .or_else(|| inner.get("uidFrom"))
+                    .or_else(|| inner.get("userId"))
+                    .and_then(val_to_nonempty_str)
+                {
+                    self.peer_id = peer;
+                }
+                self.is_video = inner
+                    .get("callType")
+                    .or_else(|| inner.get("type"))
+                    .and_then(json_val_to_i64)
+                    .is_some_and(|t| matches!(t, 3 | 6));
+            }
+            "group_request" if !self.active => {
+                self.clear();
+                self.active = true;
+                self.is_group = true;
+                self.is_caller = false;
+                if let Some(c) = cid.filter(|v| is_valid_call_id(v)) {
+                    self.call_id = Some(c.clone());
+                }
+                self.host_call = inner
+                    .get("hostCall")
+                    .or_else(|| inner.get("callerId"))
+                    .or_else(|| inner.get("uidN"))
+                    .and_then(val_to_nonempty_str);
+                self.group_id = inner.get("groupId").and_then(val_to_nonempty_str);
+                if let Some(p) = inner.get("partners").filter(|v| !v.is_null()) {
+                    self.partners = p.clone();
+                }
+                let ct = inner.get("callType").or_else(|| inner.get("type"));
+                self.group_call_type = ct.filter(|v| !v.is_null()).cloned();
+                self.is_video = ct
+                    .and_then(json_val_to_i64)
+                    .is_some_and(|t| matches!(t, 3 | 6));
+            }
+            "answer" if self.active && !self.is_group && same_call_id(&self.call_id, cid) => {
+                match inner.get("status").and_then(json_val_to_i64) {
+                    Some(0) | None => self.connected = true,
+                    Some(1 | 3 | 5) => self.remote_ended = true,
+                    _ => {}
+                }
+            }
+            "group_answer" if self.active && self.is_group && same_call_id(&self.call_id, cid) => {
+                self.connected = true;
+            }
+            "endcall" | "cancel" | "group_endcall" | "group_cancel"
+                if self.active && same_call_id(&self.call_id, cid) =>
+            {
+                self.remote_ended = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn on_send_signal(&mut self, command: i64, data: &Value) {
+        if let Some(cid) = extract_call_id(data) {
+            self.call_id = Some(cid);
+        }
+        match command {
+            401 | 416 => {
+                self.active = true;
+                self.is_group = false;
+                self.is_caller = true;
+                if let Some(callee) = data.get("calleeId").and_then(val_to_nonempty_str) {
+                    self.peer_id = callee;
+                }
+                if command == 401 {
+                    match data.get("type").and_then(json_val_to_i64) {
+                        Some(3) => self.is_video = true,
+                        Some(1) => self.is_video = false,
+                        _ => {}
+                    }
+                }
+            }
+            407 => {
+                self.active = true;
+                self.is_group = false;
+                self.is_caller = false;
+                if let Some(caller) = data.get("callerId").and_then(val_to_nonempty_str) {
+                    self.peer_id = caller;
+                }
+            }
+            408 => {
+                self.active = true;
+                self.is_group = false;
+                self.connected = true;
+                if let Some(callee) = data.get("calleeId").and_then(val_to_nonempty_str) {
+                    self.peer_id = callee;
+                }
+            }
+            402 => {
+                self.active = true;
+                self.is_group = false;
+                if let Some(caller) = data.get("callerId").and_then(val_to_nonempty_str) {
+                    self.peer_id = caller;
+                }
+                match data.get("status").and_then(json_val_to_i64) {
+                    Some(0) => self.connected = true,
+                    Some(_) => self.hangup_signal_sent = true,
+                    None => {}
+                }
+            }
+            405 | 409 | 12437 | 12438 => {
+                self.hangup_signal_sent = true;
+            }
+            12433 | 12434 => {
+                self.active = true;
+                self.is_group = true;
+                self.is_caller = true;
+                if let Some(gid) = data.get("groupId").and_then(val_to_nonempty_str) {
+                    self.group_id = Some(gid);
+                }
+                if let Some(p) = data.get("partners").filter(|v| !v.is_null()) {
+                    self.partners = p.clone();
+                }
+                if let Some(ct) = data
+                    .get("callType")
+                    .or_else(|| data.get("typeRequest"))
+                    .filter(|v| !v.is_null())
+                {
+                    self.group_call_type = Some(ct.clone());
+                    if json_val_to_i64(ct) == Some(6) {
+                        self.is_video = true;
+                    }
+                }
+            }
+            12436 => {
+                self.active = true;
+                self.is_group = true;
+                self.connected = true;
+                if let Some(hc) = data.get("hostCall").and_then(val_to_nonempty_str) {
+                    self.host_call = Some(hc);
+                }
+                if let Some(p) = data.get("partners").filter(|v| !v.is_null()) {
+                    self.partners = p.clone();
+                }
+                if let Some(ct) = data.get("callType").filter(|v| !v.is_null()) {
+                    self.group_call_type = Some(ct.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn on_recv_signal(&mut self, command: i64, data: &Value) {
+        if matches!(command, 401 | 12433) {
+            let nested = data.get("data");
+            let cid = extract_call_id(data).or_else(|| nested.and_then(extract_call_id));
+            if let Some(c) = cid {
+                self.call_id = Some(c);
+            }
+        }
+    }
+
+    fn build_group_hangup_payload(&self, call_id: Value) -> Value {
+        let default_ct = json!(if self.is_video { 6 } else { 5 });
+        let partners = if self.partners.is_null() {
+            json!([])
+        } else {
+            self.partners.clone()
+        };
+        json!({
+            "calleeId": "",
+            "callId": call_id,
+            "callType": self.group_call_type.clone().unwrap_or(default_ct),
+            "hostCall": self.host_call.clone().unwrap_or_default(),
+            "data": "{}",
+            "partners": partners,
+        })
+    }
+
+    pub fn take_hangup_signal(
+        &mut self,
+        zalo_call_handles_connected_group: bool,
+    ) -> Option<(i64, Value)> {
+        if !self.active || self.hangup_signal_sent || self.remote_ended {
+            return None;
+        }
+        let call_id = self.call_id.clone()?;
+        if !self.is_group {
+            if self.peer_id.trim().is_empty() {
+                return None;
+            }
+            self.hangup_signal_sent = true;
+            if self.connected {
+                return Some((
+                    409,
+                    json!({
+                        "toId": self.peer_id,
+                        "callId": call_id,
+                    }),
+                ));
+            }
+            if self.is_caller {
+                // Verified in ZaloCall.exe serialize_405 (0x00B2B0D9): 0 = 1-1 audio, 1 = 1-1 video.
+                let call_type = if self.is_video { 1 } else { 0 };
+                return Some((
+                    405,
+                    json!({
+                        "toId": self.peer_id,
+                        "callId": call_id,
+                        "callType": call_type,
+                        "status": 0,
+                    }),
+                ));
+            }
+            // Verified in ZaloCall.exe UiCloseEvent (0x00BE90C8): status=3 = incoming call reject.
+            return Some((
+                402,
+                json!({
+                    "callerId": self.peer_id,
+                    "callId": call_id,
+                    "status": 3,
+                    "codec": "",
+                    "rtcpAddress": "",
+                    "rtpAddress": "",
+                    "session": "",
+                }),
+            ));
+        }
+
+        if self.connected {
+            if zalo_call_handles_connected_group {
+                return None;
+            }
+            self.hangup_signal_sent = true;
+            return Some((12438, self.build_group_hangup_payload(call_id)));
+        }
+        if self.is_caller {
+            self.hangup_signal_sent = true;
+            return Some((12437, self.build_group_hangup_payload(call_id)));
+        }
+        None
+    }
+}
+
 struct ActiveCallSession {
     out_tx: mpsc::UnboundedSender<Value>,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -1237,6 +1598,135 @@ mod tests {
             "data": { "callId": 1, "ts": now - 61_000 },
         });
         assert!(prepare_voip_control_payload(&stale, false, now).is_none());
+    }
+
+    #[test]
+    fn active_call_tracker_emits_409_405_402_and_deduplicates() {
+        // 1. 1-1 outgoing connected: 401 (callId=0) -> recvSignal(401) (callId=987654) -> 416 -> 408 => 409
+        let mut t = ActiveCallTracker::default();
+        t.on_outgoing_start("20002", false, false, "10001");
+        assert!(t.is_active());
+        t.on_send_signal(401, &json!({"calleeId": "20002", "callId": 0, "type": 1}));
+        t.on_recv_signal(401, &json!({"callId": 987654}));
+        t.on_send_signal(416, &json!({"calleeId": "20002", "callId": 987654}));
+        t.on_send_signal(408, &json!({"calleeId": "20002", "callId": 987654}));
+        let (cmd, data) = t.take_hangup_signal(true).expect("expected 409");
+        assert_eq!(cmd, 409);
+        let (path, payload) = build_voicecall_signal_request(cmd, &data, "imei-1").unwrap();
+        assert_eq!(path, "/api/voicecall/endcall");
+        assert_eq!(payload["uidTo"], "20002");
+        assert_eq!(payload["callId"], 987654);
+        assert_eq!(payload["status"], 3);
+        assert!(t.take_hangup_signal(true).is_none(), "must deduplicate second call");
+
+        // 2a. 1-1 outgoing ringing audio -> 405 with callType=0
+        let mut t = ActiveCallTracker::default();
+        t.on_outgoing_start("20002", false, false, "10001");
+        t.on_send_signal(401, &json!({"calleeId": "20002", "callId": 0, "type": 1}));
+        t.on_recv_signal(401, &json!({"callId": 111222}));
+        t.on_send_signal(416, &json!({"calleeId": "20002", "callId": 111222}));
+        let (cmd, data) = t.take_hangup_signal(true).expect("expected 405 audio");
+        assert_eq!(cmd, 405);
+        let (path, payload) = build_voicecall_signal_request(cmd, &data, "imei-1").unwrap();
+        assert_eq!(path, "/api/voicecall/cancel");
+        assert_eq!(payload["callerId"], "20002");
+        assert_eq!(payload["callId"], 111222);
+        assert_eq!(payload["callType"], 0);
+
+        // 2b. 1-1 outgoing ringing video -> 405 with callType=1
+        let mut t = ActiveCallTracker::default();
+        t.on_outgoing_start("20002", false, true, "10001");
+        t.on_send_signal(401, &json!({"calleeId": "20002", "callId": 0, "type": 3}));
+        t.on_recv_signal(401, &json!({"callId": 333444}));
+        t.on_send_signal(416, &json!({"calleeId": "20002", "callId": 333444}));
+        let (cmd, data) = t.take_hangup_signal(true).expect("expected 405 video");
+        assert_eq!(cmd, 405);
+        let (_, payload) = build_voicecall_signal_request(cmd, &data, "imei-1").unwrap();
+        assert_eq!(payload["callType"], 1);
+
+        // 3. 1-1 incoming ringing -> 402 with status=3 (reject)
+        let mut t = ActiveCallTracker::default();
+        t.on_incoming_voip_control(&json!({
+            "type": "control",
+            "data": {
+                "act": "request",
+                "act_type": "voip",
+                "data": { "callId": 555666, "uidN": "30003", "callType": 1 }
+            }
+        }));
+        let (cmd, data) = t.take_hangup_signal(true).expect("expected 402 reject");
+        assert_eq!(cmd, 402);
+        let (path, payload) = build_voicecall_signal_request(cmd, &data, "imei-1").unwrap();
+        assert_eq!(path, "/api/voicecall/answer");
+        assert_eq!(payload["callerId"], "30003");
+        assert_eq!(payload["callId"], 555666);
+        assert_eq!(payload["status"], 3);
+
+        // 4. 1-1 incoming accepted (402 status=0) -> 409
+        let mut t = ActiveCallTracker::default();
+        t.on_incoming_voip_control(&json!({
+            "type": "control",
+            "data": {
+                "act": "request",
+                "act_type": "voip",
+                "data": { "callId": 777888, "callerId": "40004", "callType": 3 }
+            }
+        }));
+        t.on_send_signal(402, &json!({"callerId": "40004", "callId": 777888, "status": 0}));
+        let (cmd, data) = t.take_hangup_signal(true).expect("expected 409 after accept");
+        assert_eq!(cmd, 409);
+        assert_eq!(data["callId"], 777888);
+
+        // 5. Deduplication when ZaloCall already sent 409 or 405
+        let mut t = ActiveCallTracker::default();
+        t.on_outgoing_start("20002", false, false, "10001");
+        t.on_send_signal(416, &json!({"calleeId": "20002", "callId": 999000}));
+        t.on_send_signal(405, &json!({"toId": "20002", "callId": 999000}));
+        assert!(t.take_hangup_signal(true).is_none());
+
+        let mut t = ActiveCallTracker::default();
+        t.on_outgoing_start("20002", false, false, "10001");
+        t.on_send_signal(416, &json!({"calleeId": "20002", "callId": 999001}));
+        t.on_send_signal(408, &json!({"calleeId": "20002", "callId": 999001}));
+        t.on_send_signal(409, &json!({"toId": "20002", "callId": 999001}));
+        assert!(t.take_hangup_signal(true).is_none());
+
+        // 6. Deduplication when remote WS endcall/cancel arrived
+        let mut t = ActiveCallTracker::default();
+        t.on_outgoing_start("20002", false, false, "10001");
+        t.on_send_signal(416, &json!({"calleeId": "20002", "callId": 121212}));
+        t.on_incoming_voip_control(&json!({
+            "type": "control",
+            "data": { "act": "endcall", "act_type": "voip", "data": { "callId": "121212" } }
+        }));
+        assert!(t.take_hangup_signal(true).is_none());
+
+        // 7. Group dialing -> 12437; group connected -> None if ZaloCall handles it, 12438 otherwise
+        let mut t = ActiveCallTracker::default();
+        t.on_outgoing_start("888999", true, true, "10001");
+        t.on_send_signal(12433, &json!({"groupId": "888999", "callId": 0, "typeRequest": 6, "partners": [{"id": "u2"}]}));
+        t.on_recv_signal(12433, &json!({"callId": 454545}));
+        t.on_send_signal(12434, &json!({"groupId": "888999", "callId": 454545, "callType": 6, "partners": [{"id": "u2"}]}));
+        let (cmd, data) = t.take_hangup_signal(true).expect("expected 12437 group cancel");
+        assert_eq!(cmd, 12437);
+        assert_eq!(data["callId"], 454545);
+
+        let mut t = ActiveCallTracker::default();
+        t.on_outgoing_start("888999", true, false, "10001");
+        t.on_send_signal(12434, &json!({"groupId": "888999", "callId": 565656, "callType": 5, "partners": [{"id": "u2"}]}));
+        t.on_incoming_voip_control(&json!({
+            "type": "control",
+            "data": { "act": "group_answer", "act_type": "voip", "data": { "callId": 565656 } }
+        }));
+        assert!(
+            t.take_hangup_signal(true).is_none(),
+            "connected group call delegates 12438 to ZaloCall when running"
+        );
+        let (cmd, data) = t
+            .take_hangup_signal(false)
+            .expect("expected 12438 when shutting down / ZaloCall dead");
+        assert_eq!(cmd, 12438);
+        assert_eq!(data["callId"], 565656);
     }
 
     #[ignore = "Launches real local ZaloCall.exe without placing any real call"]

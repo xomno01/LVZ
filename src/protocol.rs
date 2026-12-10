@@ -11,7 +11,8 @@
 
 use crate::call_bridge::{
     build_init_payload, build_make_call_payload, build_voicecall_signal_request,
-    prepare_voip_control_payload, CallBridge, CallBridgeEvent, CallPartner, GroupCallInfo,
+    prepare_voip_control_payload, ActiveCallTracker, CallBridge, CallBridgeEvent, CallPartner,
+    GroupCallInfo,
 };
 use crate::config::{
     ws_cmd::{self, NONE_IDS_QUEUES},
@@ -1471,6 +1472,16 @@ impl WorkerDeps {
     }
 }
 
+struct VoiceCallSignalJob {
+    deps: WorkerDeps,
+    session: SessionInfo,
+    internal_tx: mpsc::UnboundedSender<InternalMsg>,
+    command: i64,
+    data: Value,
+    forward_recv_signal: bool,
+    done_tx: Option<oneshot::Sender<()>>,
+}
+
 struct WorkerCtx {
     http: reqwest::Client,
     safe_public_http: reqwest::Client,
@@ -1497,6 +1508,8 @@ struct WorkerCtx {
     sync_in_flight: Arc<AtomicBool>,
     in_offline_retry: bool,
     call_bridge: CallBridge,
+    active_call: ActiveCallTracker,
+    call_signal_tx: mpsc::UnboundedSender<VoiceCallSignalJob>,
 }
 
 enum WsControlCmd {
@@ -1704,6 +1717,23 @@ async fn worker_main(
 
     let (call_ev_tx, mut call_ev_rx) = mpsc::unbounded_channel::<CallBridgeEvent>();
     let call_bridge = CallBridge::new(call_ev_tx);
+    let (call_signal_tx, mut call_signal_rx) = mpsc::unbounded_channel::<VoiceCallSignalJob>();
+    tokio::spawn(async move {
+        while let Some(job) = call_signal_rx.recv().await {
+            execute_voicecall_signal(
+                job.deps,
+                job.session,
+                job.internal_tx,
+                job.command,
+                job.data,
+                job.forward_recv_signal,
+            )
+            .await;
+            if let Some(tx) = job.done_tx {
+                let _ = tx.send(());
+            }
+        }
+    });
 
     let mut ctx = WorkerCtx {
         http,
@@ -1731,6 +1761,8 @@ async fn worker_main(
         sync_in_flight: Arc::new(AtomicBool::new(false)),
         in_offline_retry: false,
         call_bridge,
+        active_call: ActiveCallTracker::default(),
+        call_signal_tx,
     };
 
     ctx.log(format!(
@@ -2317,13 +2349,11 @@ async fn worker_main(
                         handle_start_group_call(&mut ctx, &conv_id, &peer_id, is_video, &callee_ids);
                     }
                     UiCommand::EndCall => {
-                        let _ = ctx.call_bridge.send_if_running(json!({
-                            "type": "request",
-                            "command": "endCall",
-                            "data": null,
-                        }));
+                        handle_end_call(&mut ctx, &internal_tx, false).await;
                     }
                     UiCommand::Shutdown => {
+                        handle_end_call(&mut ctx, &internal_tx, true).await;
+                        ctx.active_call.clear();
                         ctx.in_offline_retry = false;
                         ctx.cancel_qr();
                         ctx.cancel_ws();
@@ -2332,6 +2362,8 @@ async fn worker_main(
                         break;
                     }
                     UiCommand::Logout => {
+                        handle_end_call(&mut ctx, &internal_tx, true).await;
+                        ctx.active_call.clear();
                         ctx.in_offline_retry = false;
                         ctx.cancel_qr();
                         ctx.cancel_ws();
@@ -2564,6 +2596,7 @@ async fn worker_main(
                     }
                     InternalMsg::CallRecvSignal { command, data, epoch } => {
                         if ctx.current_epoch() == epoch {
+                            ctx.active_call.on_recv_signal(command, &data);
                             let _ = ctx.call_bridge.send_if_running(json!({
                                 "type": "recvSignal",
                                 "command": command,
@@ -2576,6 +2609,7 @@ async fn worker_main(
             else => break,
         }
     }
+    ctx.active_call.clear();
     ctx.call_bridge.shutdown();
 }
 
@@ -2692,6 +2726,8 @@ fn handle_start_call(ctx: &mut WorkerCtx, conv_id: &str, peer_id: &str, is_video
             is_error: true,
         });
     } else {
+        ctx.active_call
+            .on_outgoing_start(peer_clean, false, is_video, &sess.uid);
         ctx.log(format!(
             "[CALL] Initiating 1-1 {} call to {} ({})",
             if is_video { "video" } else { "audio" },
@@ -2786,7 +2822,7 @@ fn handle_start_group_call(
         });
 
     let group_info = GroupCallInfo {
-        id: raw_gid,
+        id: raw_gid.clone(),
         name: group_name.clone(),
         avatar: group_avatar,
         max_users: 8,
@@ -2801,6 +2837,8 @@ fn handle_start_group_call(
             is_error: true,
         });
     } else {
+        ctx.active_call
+            .on_outgoing_start(&raw_gid, true, is_video, &sess.uid);
         ctx.log(format!(
             "[CALL] Initiating group {} call to {} ({} members)",
             if is_video { "video" } else { "audio" },
@@ -2864,15 +2902,18 @@ fn handle_incoming_voip_control(ctx: &mut WorkerCtx, ctrl: &Value) {
         });
     }
 
-    ctx.update_call_bridge_init();
-    if let Err(err) = ctx.call_bridge.send_and_start(wire_msg) {
-        ctx.log(format!("[CALL] Incoming VoIP control failed ({act}): {err}"));
-        if is_incoming_req {
+    ctx.active_call.on_incoming_voip_control(&wire_msg);
+    if is_incoming_req {
+        ctx.update_call_bridge_init();
+        if let Err(err) = ctx.call_bridge.send_and_start(wire_msg) {
+            ctx.log(format!("[CALL] Incoming VoIP control failed ({act}): {err}"));
             ctx.emit(AppEvent::ToastNotice {
                 message: err,
                 is_error: true,
             });
         }
+    } else {
+        let _ = ctx.call_bridge.send_if_running(wire_msg);
     }
 }
 
@@ -2908,6 +2949,9 @@ fn handle_call_bridge_event(
         }
         CallBridgeEvent::CallStateChanged { in_call, raw_state } => {
             ctx.call_bridge.set_in_call(in_call);
+            if !in_call {
+                ctx.active_call.clear();
+            }
             let summary = if in_call {
                 match raw_state.as_str() {
                     "calling" | "dialing" => "Đang đổ chuông...".to_string(),
@@ -2924,12 +2968,22 @@ fn handle_call_bridge_event(
             });
         }
         CallBridgeEvent::SendSignal { command, data } => {
+            ctx.active_call.on_send_signal(command, &data);
             if let Some(sess) = ctx.session.clone() {
-                let deps = ctx.deps();
-                let itx = internal_tx.clone();
-                tokio::spawn(async move {
-                    execute_voicecall_signal(deps, sess, itx, command, data).await;
-                });
+                let job = VoiceCallSignalJob {
+                    deps: ctx.deps(),
+                    session: sess,
+                    internal_tx: internal_tx.clone(),
+                    command,
+                    data,
+                    forward_recv_signal: true,
+                    done_tx: None,
+                };
+                if ctx.call_signal_tx.send(job).is_err() {
+                    ctx.log(format!(
+                        "[CALL] Dropped sendSignal cmd={command}: signal queue closed"
+                    ));
+                }
             } else {
                 ctx.log(format!("[CALL] Dropped sendSignal cmd={command}: logged out"));
             }
@@ -2995,6 +3049,7 @@ fn handle_call_bridge_event(
         },
         CallBridgeEvent::Exited { reason } => {
             ctx.call_bridge.set_in_call(false);
+            ctx.active_call.clear();
             ctx.log(format!("[CALL] ZaloCall.exe exited ({reason})"));
             ctx.emit(AppEvent::CallStatusChanged {
                 available: ctx.call_bridge.is_available(),
@@ -3005,12 +3060,125 @@ fn handle_call_bridge_event(
     }
 }
 
+async fn handle_end_call(
+    ctx: &mut WorkerCtx,
+    internal_tx: &mpsc::UnboundedSender<InternalMsg>,
+    wait_for_remote: bool,
+) {
+    let zalo_handles_connected_group = !wait_for_remote && ctx.call_bridge.is_running();
+    let end_msg = json!({
+        "type": "request",
+        "command": "endCall",
+        "data": null,
+    });
+
+    if let Some((cmd, data)) = ctx
+        .active_call
+        .take_hangup_signal(zalo_handles_connected_group)
+    {
+        if let Some(sess) = ctx.session.clone() {
+            ctx.log(format!(
+                "[CALL] Sending remote hangup signal cmd={cmd} before local endCall"
+            ));
+            let (done_tx, done_rx) = if wait_for_remote {
+                let (tx, rx) = oneshot::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            let job = VoiceCallSignalJob {
+                deps: ctx.deps(),
+                session: sess,
+                internal_tx: internal_tx.clone(),
+                command: cmd,
+                data,
+                forward_recv_signal: false,
+                done_tx,
+            };
+            let enqueued = ctx.call_signal_tx.send(job).is_ok();
+            let _ = ctx.call_bridge.send_if_running(end_msg);
+            if enqueued {
+                if let Some(rx) = done_rx {
+                    let _ = tokio::time::timeout(Duration::from_millis(2500), rx).await;
+                }
+            }
+            return;
+        }
+    }
+
+    let _ = ctx.call_bridge.send_if_running(end_msg);
+}
+
+async fn send_voicecall_http_once(
+    deps: &WorkerDeps,
+    session: &SessionInfo,
+    url: &str,
+    enc: &str,
+) -> Result<Value, (String, bool)> {
+    let resp = deps
+        .http
+        .get(url)
+        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+        .query(&[
+            ("zpw_ver", API_VERSION.to_string()),
+            ("zpw_type", API_TYPE.to_string()),
+            ("params", enc.to_string()),
+        ])
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|e| (format!("HTTP error: {e}"), true))?;
+
+    if !resp.status().is_success() {
+        return Err((format!("HTTP {}", resp.status()), true));
+    }
+
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| (format!("Read error: {e}"), true))?;
+    let root: Value =
+        serde_json::from_str(&body).map_err(|e| (format!("JSON error: {e}"), false))?;
+
+    let outer_ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
+    if outer_ec != 0 {
+        let em = root
+            .get("error_message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let msg = format!("outer error_code={outer_ec} {em}").trim().to_string();
+        return Err((msg, outer_ec == 112 || outer_ec == -112));
+    }
+
+    match root.get("data") {
+        Some(Value::String(enc_s)) if !enc_s.trim().is_empty() => {
+            let dec = session_decode_aes(&session.zpw_enk, enc_s)
+                .map_err(|e| (format!("Decrypt error: {e}"), false))?;
+            let inner: Value =
+                serde_json::from_str(&dec).map_err(|e| (format!("Inner JSON error: {e}"), false))?;
+            let inner_ec = inner.get("error_code").and_then(val_to_i64).unwrap_or(0);
+            if inner_ec != 0 {
+                let em = inner
+                    .get("error_message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let msg = format!("error_code={inner_ec} {em}").trim().to_string();
+                return Err((msg, inner_ec == 112 || inner_ec == -112));
+            }
+            Ok(inner.get("data").cloned().unwrap_or(Value::Null))
+        }
+        Some(other) => Ok(other.clone()),
+        None => Ok(Value::Null),
+    }
+}
+
 async fn execute_voicecall_signal(
     deps: WorkerDeps,
     session: SessionInfo,
     internal_tx: mpsc::UnboundedSender<InternalMsg>,
     command: i64,
     data: Value,
+    forward_recv_signal: bool,
 ) {
     let (path, payload) = match build_voicecall_signal_request(command, &data, &session.imei) {
         Ok(v) => v,
@@ -3028,126 +3196,73 @@ async fn execute_voicecall_signal(
     };
     let domain = session.domain_for("voice_call", DEFAULT_VOICE_CALL_DOMAIN);
     let url = format!("{domain}{path}");
-    let retry_delays_ms: &[u64] = if command == 406 {
-        &[0, 2000, 5000, 10000]
-    } else {
-        &[0]
-    };
 
-    let mut last_err = String::new();
-    for (idx, delay_ms) in retry_delays_ms.iter().enumerate() {
-        if *delay_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
-        }
-        if !deps.is_current_session() {
-            return;
-        }
-
-        let resp_res = deps
-            .http
-            .get(&url)
-            .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
-            .query(&[
-                ("zpw_ver", API_VERSION.to_string()),
-                ("zpw_type", API_TYPE.to_string()),
-                ("params", enc.clone()),
-            ])
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await;
-
-        let resp = match resp_res {
-            Ok(r) => r,
-            Err(e) => {
-                last_err = format!("HTTP error: {e}");
-                continue;
-            }
-        };
-        if !resp.status().is_success() {
-            last_err = format!("HTTP {}", resp.status());
-            if command == 406 && idx + 1 < retry_delays_ms.len() {
-                continue;
-            }
-            break;
-        }
-        let body = match resp.text().await {
-            Ok(b) => b,
-            Err(e) => {
-                last_err = format!("Read error: {e}");
-                continue;
-            }
-        };
-        let root: Value = match serde_json::from_str(&body) {
-            Ok(v) => v,
-            Err(e) => {
-                last_err = format!("JSON error: {e}");
-                break;
-            }
-        };
-        let outer_ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
-        if outer_ec != 0 {
-            let em = root
-                .get("error_message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            last_err = format!("outer error_code={outer_ec} {em}").trim().to_string();
-            if command == 406 && (outer_ec == 112 || outer_ec == -112) && idx + 1 < retry_delays_ms.len() {
-                continue;
-            }
-            break;
-        }
-
-        let resp_data = match root.get("data") {
-            Some(Value::String(enc_s)) if !enc_s.trim().is_empty() => {
-                let dec = match session_decode_aes(&session.zpw_enk, enc_s) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        last_err = format!("Decrypt error: {e}");
-                        break;
-                    }
-                };
-                let inner: Value = match serde_json::from_str(&dec) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        last_err = format!("Inner JSON error: {e}");
-                        break;
-                    }
-                };
-                let inner_ec = inner.get("error_code").and_then(val_to_i64).unwrap_or(0);
-                if inner_ec != 0 {
-                    let em = inner
-                        .get("error_message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    last_err = format!("error_code={inner_ec} {em}").trim().to_string();
-                    if command == 406 && (inner_ec == 112 || inner_ec == -112) && idx + 1 < retry_delays_ms.len() {
-                        continue;
-                    }
-                    break;
-                }
-                inner.get("data").cloned().unwrap_or(Value::Null)
-            }
-            Some(other) => other.clone(),
-            None => Value::Null,
-        };
-
-        if deps.is_current_session() {
-            deps.log(format!("[CALL] sendSignal cmd={command} ({path}) ok"));
-            let _ = internal_tx.send(InternalMsg::CallRecvSignal {
-                command,
-                data: resp_data,
-                epoch: deps.captured_epoch,
-            });
-        }
+    if !deps.is_current_session() {
         return;
     }
 
-    deps.log(format!("[CALL] sendSignal cmd={command} ({path}) failed: {last_err}"));
-    if matches!(command, 401 | 416 | 12433 | 12434) && deps.is_current_session() {
-        deps.emit_if_current(AppEvent::ToastNotice {
-            message: format!("Không gửi được tín hiệu cuộc gọi ({last_err})."),
-            is_error: true,
-        });
+    match send_voicecall_http_once(&deps, &session, &url, &enc).await {
+        Ok(resp_data) => {
+            if deps.is_current_session() {
+                deps.log(format!("[CALL] sendSignal cmd={command} ({path}) ok"));
+                if forward_recv_signal {
+                    let _ = internal_tx.send(InternalMsg::CallRecvSignal {
+                        command,
+                        data: resp_data,
+                        epoch: deps.captured_epoch,
+                    });
+                }
+            }
+        }
+        Err((last_err, retryable)) if command == 406 && retryable && deps.is_current_session() => {
+            deps.log(format!(
+                "[CALL] sendSignal cmd={command} ({path}) attempt 1 failed ({last_err}), retrying in background..."
+            ));
+            tokio::spawn(async move {
+                let mut final_err = last_err;
+                for delay_ms in [2000_u64, 5000, 10000] {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    if !deps.is_current_session() {
+                        return;
+                    }
+                    match send_voicecall_http_once(&deps, &session, &url, &enc).await {
+                        Ok(resp_data) => {
+                            if deps.is_current_session() {
+                                deps.log(format!("[CALL] sendSignal cmd={command} ({path}) ok"));
+                                if forward_recv_signal {
+                                    let _ = internal_tx.send(InternalMsg::CallRecvSignal {
+                                        command,
+                                        data: resp_data,
+                                        epoch: deps.captured_epoch,
+                                    });
+                                }
+                            }
+                            return;
+                        }
+                        Err((err, still_retryable)) => {
+                            final_err = err;
+                            if !still_retryable {
+                                break;
+                            }
+                        }
+                    }
+                }
+                deps.log(format!(
+                    "[CALL] sendSignal cmd={command} ({path}) failed: {final_err}"
+                ));
+            });
+        }
+        Err((last_err, _)) => {
+            deps.log(format!(
+                "[CALL] sendSignal cmd={command} ({path}) failed: {last_err}"
+            ));
+            if matches!(command, 401 | 416 | 12433 | 12434) && deps.is_current_session() {
+                deps.emit_if_current(AppEvent::ToastNotice {
+                    message: format!("Không gửi được tín hiệu cuộc gọi ({last_err})."),
+                    is_error: true,
+                });
+            }
+        }
     }
 }
 
