@@ -1809,21 +1809,35 @@ pub fn is_jxl_url(u: &str) -> bool {
     path.to_ascii_lowercase().ends_with(".jxl")
 }
 
-fn jxl_to_jpg_fallback(u: &str) -> Option<String> {
+fn replace_jxl_segment(stem: &str, replacement: &str) -> Option<String> {
+    let lower = stem.to_ascii_lowercase();
+    let idx = lower.find("/jxl/")?;
+    let mut out = String::with_capacity(stem.len() + replacement.len());
+    out.push_str(&stem[..idx]);
+    out.push_str(replacement);
+    out.push_str(&stem[idx + 5..]);
+    Some(out)
+}
+
+fn jxl_fallback_candidates(u: &str) -> Vec<String> {
     let (base, rest) = match u.find(['?', '#']) {
         Some(idx) => (&u[..idx], &u[idx..]),
         None => (u, ""),
     };
     if !base.to_ascii_lowercase().ends_with(".jxl") {
-        return None;
+        return Vec::new();
     }
     let stem = &base[..base.len() - 4];
-    let swapped = if stem.contains("/jxl/") {
-        stem.replacen("/jxl/", "/", 1)
+    let mut cands = Vec::with_capacity(2);
+    if let Some(jpg_seg) = replace_jxl_segment(stem, "/jpg/") {
+        cands.push(format!("{jpg_seg}.jpg{rest}"));
+        if let Some(slash_seg) = replace_jxl_segment(stem, "/") {
+            cands.push(format!("{slash_seg}.jpg{rest}"));
+        }
     } else {
-        stem.to_string()
-    };
-    Some(format!("{swapped}.jpg{rest}"))
+        cands.push(format!("{stem}.jpg{rest}"));
+    }
+    cands
 }
 
 async fn fetch_image_bytes(
@@ -1871,32 +1885,45 @@ async fn fetch_and_decode_image(
     url: &str,
 ) -> Result<DynamicImage, String> {
     const MAX_IMG_BYTES: usize = 15 * 1024 * 1024;
-    let bytes = fetch_image_bytes(http, url, MAX_IMG_BYTES).await?;
-    let decode_primary = tokio::task::spawn_blocking(move || {
-        image::load_from_memory(&bytes).map_err(|e| format!("img decode err: {e}"))
-    })
-    .await
-    .map_err(|e| format!("img decode join: {e}"))?;
-
-    match decode_primary {
-        Ok(img) => Ok(img),
-        Err(primary_err) => {
-            if let Some(jpg_url) = jxl_to_jpg_fallback(url) {
-                if let Ok(fb_bytes) = fetch_image_bytes(http, &jpg_url, MAX_IMG_BYTES).await {
-                    tokio::task::spawn_blocking(move || {
-                        image::load_from_memory(&fb_bytes)
+    let jxl_cands = jxl_fallback_candidates(url);
+    if !jxl_cands.is_empty() {
+        let mut last_err = "jxl fallback failed".to_string();
+        for cand_url in &jxl_cands {
+            match fetch_image_bytes(http, cand_url, MAX_IMG_BYTES).await {
+                Ok(cand_bytes) => {
+                    match tokio::task::spawn_blocking(move || {
+                        image::load_from_memory(&cand_bytes)
                             .map_err(|e| format!("img decode err: {e}"))
                     })
                     .await
-                    .map_err(|e| format!("img decode join: {e}"))?
-                } else {
-                    Err(primary_err)
+                    {
+                        Ok(Ok(img)) => return Ok(img),
+                        Ok(Err(e)) => last_err = e,
+                        Err(e) => last_err = format!("img decode join: {e}"),
+                    }
                 }
-            } else {
-                Err(primary_err)
+                Err(e) => last_err = e,
             }
         }
+        // Last resort: attempt raw URL in case CDN serves JPEG/WebP directly under a .jxl path.
+        if let Ok(raw_bytes) = fetch_image_bytes(http, url, MAX_IMG_BYTES).await {
+            if let Ok(Ok(img)) = tokio::task::spawn_blocking(move || {
+                image::load_from_memory(&raw_bytes).map_err(|e| format!("img decode err: {e}"))
+            })
+            .await
+            {
+                return Ok(img);
+            }
+        }
+        return Err(last_err);
     }
+
+    let bytes = fetch_image_bytes(http, url, MAX_IMG_BYTES).await?;
+    tokio::task::spawn_blocking(move || {
+        image::load_from_memory(&bytes).map_err(|e| format!("img decode err: {e}"))
+    })
+    .await
+    .map_err(|e| format!("img decode join: {e}"))?
 }
 
 fn spawn_full_image_fetch(deps: &WorkerDeps, url: String) {
@@ -9930,8 +9957,17 @@ mod tests {
         let parsed = parse_ws_msg(&photo_msg, false, "1000000000000000001").unwrap();
         assert_eq!(parsed.thumb_url, "https://photo-stal-13.zdn.vn/gr/123/img.jpg");
         assert_eq!(
-            jxl_to_jpg_fallback("https://photo-stal-13.zdn.vn/gr/jxl/123/img.jxl").as_deref(),
-            Some("https://photo-stal-13.zdn.vn/gr/123/img.jpg")
+            jxl_fallback_candidates("https://photo-stal-13.zdn.vn/gr/jxl/123/img.jxl")
+                .first()
+                .map(String::as_str),
+            Some("https://photo-stal-13.zdn.vn/gr/jpg/123/img.jpg")
+        );
+        assert_eq!(
+            jxl_fallback_candidates("https://photo-stal-13.zdn.vn/gr/jxl/123/img.jxl?v=1"),
+            vec![
+                "https://photo-stal-13.zdn.vn/gr/jpg/123/img.jpg?v=1".to_string(),
+                "https://photo-stal-13.zdn.vn/gr/123/img.jpg?v=1".to_string(),
+            ]
         );
     }
 

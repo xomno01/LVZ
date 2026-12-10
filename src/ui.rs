@@ -1025,11 +1025,13 @@ impl ZaloNativeApp {
                     }
                     let shown = items.len();
                     self.conv_media_cache.insert((conv_id.clone(), kind), items);
-                    if total_in_conv > shown {
-                        self.conv_media_notes.insert(
-                            (conv_id, kind),
-                            format!("Hiển thị {shown}/{total_in_conv} mục cục bộ"),
-                        );
+                    if shown > 0 && total_in_conv > 0 {
+                        let note = if shown >= 400 {
+                            format!("Hiển thị {shown} mục mới nhất (trong {total_in_conv} tin nhắn)")
+                        } else {
+                            format!("{shown} mục cục bộ (trong {total_in_conv} tin nhắn)")
+                        };
+                        self.conv_media_notes.insert((conv_id, kind), note);
                     } else {
                         self.conv_media_notes.remove(&(conv_id, kind));
                     }
@@ -7368,26 +7370,38 @@ fn is_visual_media_msg(m: &ChatMessage) -> bool {
     )
 }
 
-fn is_supported_preview_url(u: &str, failed: &HashSet<String>) -> bool {
+fn is_http_candidate(u: &str, failed: &HashSet<String>) -> bool {
     let trimmed = u.trim();
     if trimmed.is_empty() || failed.contains(trimmed) {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let base = lower.split('?').next().unwrap_or(lower.as_str());
-    !base.ends_with(".jxl") && (lower.starts_with("https://") || lower.starts_with("http://"))
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+fn is_jxl_url(u: &str) -> bool {
+    let trimmed = u.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let base = lower.split(['?', '#']).next().unwrap_or(lower.as_str());
+    base.ends_with(".jxl")
 }
 
 fn best_preview_thumb_url<'a>(m: &'a ChatMessage, failed: &HashSet<String>) -> &'a str {
     let thumb = m.thumb_url.trim();
-    if is_supported_preview_url(thumb, failed) {
+    let file = m.file_url.trim();
+    // Pass 1: prefer directly decodable non-JXL URLs.
+    if is_http_candidate(thumb, failed) && !is_jxl_url(thumb) {
         return thumb;
     }
-    if !m.msg_type.contains("video") {
-        let file = m.file_url.trim();
-        if is_supported_preview_url(file, failed) {
-            return file;
-        }
+    if !m.msg_type.contains("video") && is_http_candidate(file, failed) && !is_jxl_url(file) {
+        return file;
+    }
+    // Pass 2: allow .jxl URLs so protocol::fetch_and_decode_image resolves their /jpg/ CDN variant.
+    if is_http_candidate(thumb, failed) {
+        return thumb;
+    }
+    if !m.msg_type.contains("video") && is_http_candidate(file, failed) {
+        return file;
     }
     ""
 }
@@ -8859,12 +8873,22 @@ mod tests {
             is_self: false,
             msg_type: "chat.photo".to_string(),
         };
+        // Prefers non-JXL file_url when thumb_url is .jxl.
         assert_eq!(
             best_preview_thumb_url(&photo, &failed),
             "https://cdn.example/photo_full.jpg"
         );
 
+        // Falls back to .jxl URL when both thumb_url and file_url are .jxl so protocol resolves /jpg/.
+        photo.file_url = "https://photo-stal-13.zdn.vn/gr/jxl/123/full.jxl".to_string();
+        assert_eq!(
+            best_preview_thumb_url(&photo, &failed),
+            "https://cdn.example/photo.jxl?v=1"
+        );
+
+        // Skips failed thumb_url and falls back to working file_url.
         photo.thumb_url = "https://cdn.example/bad.jpg".to_string();
+        photo.file_url = "https://cdn.example/photo_full.jpg".to_string();
         assert_eq!(
             best_preview_thumb_url(&photo, &failed),
             "https://cdn.example/photo_full.jpg"
