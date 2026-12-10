@@ -1,7 +1,8 @@
 [package]
 name = "zalo-native"
-version = "0.8.2"
+version = "0.9.0"
 edition = "2021"
+rust-version = "1.88"
 description = "LVZ — Ultra-lightweight native Rust Zalo PC client (Zero Electron, Zero Chromium, Zero WebView)"
 
 [[bin]]
@@ -35,8 +36,8 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rand = "0.8"
 arboard = "3"
-webbrowser = "1"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls_Dialogs", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader"] }
+webbrowser = { version = "1", features = ["hardened"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls_Dialogs", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_System_Com"] }
 
 [profile.release]
 opt-level = "z"

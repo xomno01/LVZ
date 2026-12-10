@@ -378,16 +378,40 @@ impl Storage {
         "acc999".to_string()
     }
 
+    pub fn db_path() -> PathBuf {
+        Self::data_dir().join("zalo_native.db")
+    }
+
     pub fn open_default() -> Result<Self, String> {
         let data_dir = Self::data_dir();
         std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
-        let db_path = data_dir.join("zalo_native.db");
+        let db_path = Self::db_path();
         let conn = Connection::open(&db_path).map_err(|e| format!("open sqlite: {e}"))?;
         let mut s = Self { conn };
         s.init_schema()?;
         s.repair_and_migrate_db();
         s.shrink_memory();
         Ok(s)
+    }
+
+    /// Opens a dedicated read-only SQLite handle to the active profile DB (`PRAGMA query_only = ON`)
+    /// so heavy read queries (search, media drawer) do not contend on the primary write `Mutex<Storage>`.
+    #[allow(dead_code)]
+    pub fn open_read_only() -> Result<Self, String> {
+        Self::open_read_only_at(&Self::db_path())
+    }
+
+    #[allow(dead_code)]
+    pub fn open_read_only_at(db_path: &Path) -> Result<Self, String> {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(db_path, flags)
+            .map_err(|e| format!("open sqlite read-only: {e}"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| format!("set busy_timeout: {e}"))?;
+        conn.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -4000;")
+            .map_err(|e| format!("init read-only pragmas: {e}"))?;
+        Ok(Self { conn })
     }
 
     #[cfg(test)]
@@ -3302,5 +3326,33 @@ mod tests {
         assert_eq!(stats2.merged_convs, 0);
         assert_eq!(stats2.rescued_orphan_convs, 0);
         assert_eq!(stats2.repaired_payloads, 0);
+    }
+
+    #[test]
+    fn open_read_only_reads_concurrent_wal_db_and_rejects_writes() {
+        let tmp_dir = std::env::temp_dir().join(format!("lvz_ro_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let db_path = tmp_dir.join("zalo_native.db");
+
+        // Must fail on nonexistent DB (never creates file)
+        assert!(Storage::open_read_only_at(&db_path).is_err());
+        assert!(!db_path.exists());
+
+        // Open RW WAL database and write a KV entry
+        let conn = rusqlite::Connection::open(&db_path).expect("open rw sqlite");
+        let rw = Storage { conn };
+        rw.init_schema().expect("init schema");
+        rw.set_kv("stage1_key", "stage1_val").expect("write kv");
+
+        // Concurrent read-only handle reads committed WAL data and rejects mutations
+        let ro = Storage::open_read_only_at(&db_path).expect("open read-only sqlite");
+        assert_eq!(ro.get_kv("stage1_key").as_deref(), Some("stage1_val"));
+        assert!(
+            ro.set_kv("stage1_key", "mutated").is_err(),
+            "read-only handle must reject writes"
+        );
+        drop(ro);
+        drop(rw);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -146,6 +146,8 @@ pub enum AuthPhase {
     RequestingQr,
     WaitingScan,
     ScannedWaitingConfirm { user_name: String },
+    #[allow(dead_code)]
+    OfflineRetry(String),
     Expired(String),
     Error(String),
     Authenticated,
@@ -155,6 +157,8 @@ pub enum AuthPhase {
 #[derive(Debug, Clone)]
 pub enum UiCommand {
     RefreshQr,
+    #[allow(dead_code)]
+    RetrySessionLogin,
     RefreshConversations,
     FullResync,
     SyncFromMobile,
@@ -253,15 +257,18 @@ pub enum UiCommand {
         conv_id: String,
     },
     SearchInConversation {
+        req_id: u64,
         conv_id: String,
         query: String,
         media_filter: Option<ConvMediaKind>,
     },
     SearchGlobal {
+        req_id: u64,
         query: String,
         scope: GlobalSearchScope,
     },
     LoadMessagesAround {
+        req_id: u64,
         conv_id: String,
         target_msg_id: String,
         target_ts: i64,
@@ -313,6 +320,7 @@ pub enum UiCommand {
         avatar_url: String,
     },
     SearchMapPlaces {
+        req_id: u64,
         query: String,
     },
     SendLocation {
@@ -402,17 +410,28 @@ pub enum AppEvent {
         cate_id: i64,
         items: Vec<StickerItem>,
     },
+    #[allow(dead_code)]
+    StickerPackFailed {
+        cate_id: i64,
+        error: String,
+    },
     InChatSearchResults {
+        #[allow(dead_code)]
+        req_id: u64,
         conv_id: String,
         query: String,
         hits: Vec<ChatMessage>,
     },
     GlobalSearchResults {
+        #[allow(dead_code)]
+        req_id: u64,
         query: String,
         convs: Vec<Conversation>,
         hits: Vec<SearchHit>,
     },
     MessagesLoadedAround {
+        #[allow(dead_code)]
+        req_id: u64,
         conv_id: String,
         messages: Vec<ChatMessage>,
         target_msg_id: String,
@@ -422,11 +441,18 @@ pub enum AppEvent {
         kind: ConvMediaKind,
         items: Vec<ChatMessage>,
         total_in_conv: usize,
+        #[allow(dead_code)]
+        remote_syncing: bool,
     },
     GroupMembersLoaded {
         conv_id: String,
         total_members: usize,
         members: Vec<GroupMemberItem>,
+    },
+    #[allow(dead_code)]
+    GroupMembersFailed {
+        conv_id: String,
+        error: String,
     },
     PhoneLookupResult {
         #[allow(dead_code)]
@@ -434,6 +460,8 @@ pub enum AppEvent {
         result: Result<PhoneLookupUser, String>,
     },
     MapPlacesLoaded {
+        #[allow(dead_code)]
+        req_id: u64,
         #[allow(dead_code)]
         query: String,
         places: Result<Vec<PlaceHit>, String>,

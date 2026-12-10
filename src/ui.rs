@@ -987,7 +987,11 @@ impl ZaloNativeApp {
                     }
                     self.sticker_packs.insert(cate_id, items);
                 }
+                AppEvent::StickerPackFailed { cate_id, error: _ } => {
+                    self.sticker_packs_loading.remove(&cate_id);
+                }
                 AppEvent::InChatSearchResults {
+                    req_id: _,
                     conv_id,
                     query,
                     hits,
@@ -1008,7 +1012,12 @@ impl ZaloNativeApp {
                         self.chat_search_index = 0;
                     }
                 }
-                AppEvent::GlobalSearchResults { query, convs, hits } => {
+                AppEvent::GlobalSearchResults {
+                    req_id: _,
+                    query,
+                    convs,
+                    hits,
+                } => {
                     if query == self.global_search_query.trim() {
                         self.global_search_loading = false;
                         for hit in hits.iter().take(24) {
@@ -1024,6 +1033,7 @@ impl ZaloNativeApp {
                     }
                 }
                 AppEvent::MessagesLoadedAround {
+                    req_id: _,
                     conv_id,
                     messages,
                     target_msg_id,
@@ -1039,6 +1049,7 @@ impl ZaloNativeApp {
                     kind,
                     items,
                     total_in_conv,
+                    remote_syncing: _,
                 } => {
                     self.conv_media_loading.remove(&(conv_id.clone(), kind));
                     if kind == ConvMediaKind::PhotoVideo {
@@ -1079,6 +1090,10 @@ impl ZaloNativeApp {
                             .insert(conv_id, (total_members, members));
                     }
                 }
+                AppEvent::GroupMembersFailed { conv_id, error } => {
+                    self.group_members_loading.remove(&conv_id);
+                    self.group_members_error.insert(conv_id, error);
+                }
                 AppEvent::PhoneLookupResult { phone: _, result } => {
                     self.phone_lookup_loading = false;
                     match result {
@@ -1095,7 +1110,11 @@ impl ZaloNativeApp {
                         }
                     }
                 }
-                AppEvent::MapPlacesLoaded { query: _, places } => {
+                AppEvent::MapPlacesLoaded {
+                    req_id: _,
+                    query: _,
+                    places,
+                } => {
                     if let Some(mm) = &mut self.map_modal {
                         mm.searching = false;
                         match places {
@@ -1297,6 +1316,7 @@ impl ZaloNativeApp {
         self.chat_search_req_id = self.chat_search_req_id.wrapping_add(1);
         self.chat_search_loading = true;
         let _ = self.worker.tx.send(UiCommand::SearchInConversation {
+            req_id: self.chat_search_req_id,
             conv_id,
             query: q,
             media_filter: self.chat_search_kind,
@@ -1318,6 +1338,7 @@ impl ZaloNativeApp {
         self.global_search_req_id = self.global_search_req_id.wrapping_add(1);
         self.global_search_loading = true;
         let _ = self.worker.tx.send(UiCommand::SearchGlobal {
+            req_id: self.global_search_req_id,
             query: q,
             scope: self.global_search_scope,
         });
@@ -1408,6 +1429,7 @@ impl ZaloNativeApp {
         self.viewing_history_window_conv = Some(conv_id.clone());
         self.scroll_to_bottom_once = false;
         let _ = self.worker.tx.send(UiCommand::LoadMessagesAround {
+            req_id: 0,
             conv_id,
             target_msg_id: msg_id,
             target_ts: timestamp_ms,
@@ -1793,7 +1815,9 @@ impl ZaloNativeApp {
                                         );
                                         ui.add_space(46.0);
                                     }
-                                    AuthPhase::Expired(reason) | AuthPhase::Error(reason) => {
+                                    AuthPhase::Expired(reason)
+                                    | AuthPhase::Error(reason)
+                                    | AuthPhase::OfflineRetry(reason) => {
                                         ui.add_space(30.0);
                                         ui.label(
                                             RichText::new("Không thể đăng nhập bằng QR")
@@ -6261,7 +6285,10 @@ impl ZaloNativeApp {
             if !q.is_empty() {
                 mm.searching = true;
                 mm.error = None;
-                let _ = self.worker.tx.send(UiCommand::SearchMapPlaces { query: q });
+                let _ = self
+                    .worker
+                    .tx
+                    .send(UiCommand::SearchMapPlaces { req_id: 0, query: q });
             }
         }
         if trigger_send {

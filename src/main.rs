@@ -11,6 +11,7 @@ mod ram_monitor;
 mod storage;
 mod theme;
 mod ui;
+mod url_guard;
 mod win_emoji;
 mod win_native;
 

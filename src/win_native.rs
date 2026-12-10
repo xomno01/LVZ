@@ -8,7 +8,12 @@ use image::{ImageFormat, RgbaImage};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    GetLastError, LocalFree, BOOL, HLOCAL, HWND, LPARAM, LRESULT, WPARAM,
+};
+use windows_sys::Win32::Security::Cryptography::{
+    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -388,9 +393,125 @@ pub fn save_image_png_dialog(
     Ok(Some(path))
 }
 
+/// Encrypts `plain` bytes scoped to the current Windows user via Win32 DPAPI (`CryptProtectData`).
+#[allow(dead_code)]
+pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    let cb_data = u32::try_from(plain.len()).map_err(|_| "Dữ liệu DPAPI quá lớn.".to_string())?;
+    // Win32 CryptProtectData rejects pbData == NULL with ERROR_INVALID_PARAMETER (87) even when cbData == 0.
+    let mut empty_sentinel = 0u8;
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: cb_data,
+        pbData: if plain.is_empty() {
+            &mut empty_sentinel as *mut u8
+        } else {
+            plain.as_ptr() as *mut u8
+        },
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+    unsafe {
+        let ok = CryptProtectData(
+            &in_blob,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        );
+        if ok == 0 {
+            let err = GetLastError();
+            return Err(format!("CryptProtectData thất bại (Win32 error {err})"));
+        }
+        let result = if out_blob.cbData == 0 {
+            Ok(Vec::new())
+        } else if out_blob.pbData.is_null() {
+            Err("CryptProtectData trả về con trỏ dữ liệu rỗng.".to_string())
+        } else {
+            Ok(std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec())
+        };
+        if !out_blob.pbData.is_null() {
+            LocalFree(out_blob.pbData as HLOCAL);
+        }
+        result
+    }
+}
+
+/// Decrypts a Win32 DPAPI blob previously created by `dpapi_protect` for the current Windows user.
+#[allow(dead_code)]
+pub fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
+    let cb_data = u32::try_from(blob.len()).map_err(|_| "Dữ liệu DPAPI quá lớn.".to_string())?;
+    if cb_data == 0 {
+        return Err("Dữ liệu DPAPI rỗng.".to_string());
+    }
+    let in_blob = CRYPT_INTEGER_BLOB {
+        cbData: cb_data,
+        pbData: blob.as_ptr() as *mut u8,
+    };
+    let mut out_blob = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: null_mut(),
+    };
+    unsafe {
+        let ok = CryptUnprotectData(
+            &in_blob,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut out_blob,
+        );
+        if ok == 0 {
+            let err = GetLastError();
+            return Err(format!("CryptUnprotectData thất bại (Win32 error {err})"));
+        }
+        let result = if out_blob.cbData == 0 {
+            Ok(Vec::new())
+        } else if out_blob.pbData.is_null() {
+            Err("CryptUnprotectData trả về con trỏ dữ liệu rỗng.".to_string())
+        } else {
+            Ok(std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec())
+        };
+        if !out_blob.pbData.is_null() {
+            if out_blob.cbData > 0 {
+                std::ptr::write_bytes(out_blob.pbData, 0, out_blob.cbData as usize);
+            }
+            LocalFree(out_blob.pbData as HLOCAL);
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::utf16_fixed;
+    use super::{dpapi_protect, dpapi_unprotect, utf16_fixed};
+
+    #[test]
+    fn dpapi_round_trip_and_tamper_rejection() {
+        let secret = b"synthetic-test-session-token-v0.9.0-!@#$%";
+        let protected = dpapi_protect(secret).expect("dpapi_protect should succeed");
+        assert!(!protected.is_empty());
+        assert_ne!(protected.as_slice(), secret);
+
+        let recovered = dpapi_unprotect(&protected).expect("dpapi_unprotect should succeed");
+        assert_eq!(recovered.as_slice(), secret);
+
+        // Empty plaintext round-trip
+        let empty_blob = dpapi_protect(&[]).expect("dpapi_protect empty should succeed");
+        assert!(!empty_blob.is_empty());
+        let empty_out = dpapi_unprotect(&empty_blob).expect("dpapi_unprotect empty should succeed");
+        assert!(empty_out.is_empty());
+
+        // Corrupted / empty blobs must fail
+        assert!(dpapi_unprotect(&[]).is_err());
+        let mut tampered = protected.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(dpapi_unprotect(&tampered).is_err());
+    }
 
     #[test]
     fn utf16_fixed_never_splits_surrogate_pair() {

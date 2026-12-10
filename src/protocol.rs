@@ -1117,6 +1117,7 @@ async fn worker_main(
                     UiCommand::RefreshQr => {
                         start_qr_flow(&mut ctx, &internal_tx).await;
                     }
+                    UiCommand::RetrySessionLogin => {}
                     UiCommand::RefreshConversations => {
                         if let Some(sess) = ctx.session.clone() {
                             sync_all_data(&mut ctx, &sess, &internal_tx, false).await;
@@ -1335,7 +1336,12 @@ async fn worker_main(
                             }
                         }
                     }
-                    UiCommand::SearchInConversation { conv_id, query, media_filter } => {
+                    UiCommand::SearchInConversation {
+                        req_id,
+                        conv_id,
+                        query,
+                        media_filter,
+                    } => {
                         let storage = ctx.storage.clone();
                         let event_tx = ctx.event_tx.clone();
                         let repaint = ctx.repaint.clone();
@@ -1347,6 +1353,7 @@ async fn worker_main(
                                 Vec::new()
                             };
                             let _ = event_tx.send(AppEvent::InChatSearchResults {
+                                req_id,
                                 conv_id,
                                 query,
                                 hits,
@@ -1354,7 +1361,11 @@ async fn worker_main(
                             (repaint)();
                         });
                     }
-                    UiCommand::SearchGlobal { query, scope } => {
+                    UiCommand::SearchGlobal {
+                        req_id,
+                        query,
+                        scope,
+                    } => {
                         let storage = ctx.storage.clone();
                         let event_tx = ctx.event_tx.clone();
                         let repaint = ctx.repaint.clone();
@@ -1365,6 +1376,7 @@ async fn worker_main(
                                 (Vec::new(), Vec::new())
                             };
                             let _ = event_tx.send(AppEvent::GlobalSearchResults {
+                                req_id,
                                 query,
                                 convs,
                                 hits,
@@ -1372,7 +1384,12 @@ async fn worker_main(
                             (repaint)();
                         });
                     }
-                    UiCommand::LoadMessagesAround { conv_id, target_msg_id, target_ts } => {
+                    UiCommand::LoadMessagesAround {
+                        req_id,
+                        conv_id,
+                        target_msg_id,
+                        target_ts,
+                    } => {
                         if let Ok(mut active) = ctx.active_conv_id.lock() {
                             *active = Some(conv_id.clone());
                         }
@@ -1395,6 +1412,7 @@ async fn worker_main(
                                         let _ = itx.send(InternalMsg::StickersDiscovered(to_resolve));
                                     }
                                     let _ = event_tx.send(AppEvent::MessagesLoadedAround {
+                                        req_id,
                                         conv_id,
                                         messages: msgs,
                                         target_msg_id,
@@ -1524,10 +1542,10 @@ async fn worker_main(
                             spawn_image_fetch(&ctx.deps(), avatar_url, true);
                         }
                     }
-                    UiCommand::SearchMapPlaces { query } => {
+                    UiCommand::SearchMapPlaces { req_id, query } => {
                         let deps = ctx.deps();
                         tokio::spawn(async move {
-                            handle_search_map_places(deps, query).await;
+                            handle_search_map_places(deps, req_id, query).await;
                         });
                     }
                     UiCommand::SendLocation { conv_id, peer_id, is_group, lat, lon, label } => {
@@ -6050,7 +6068,7 @@ async fn handle_load_conversation_media(
     kind: ConvMediaKind,
     fetch_remote: bool,
 ) {
-    let emit_local = |deps: &WorkerDeps, cid: &str, kind: ConvMediaKind| {
+    let emit_local = |deps: &WorkerDeps, cid: &str, kind: ConvMediaKind, remote_syncing: bool| {
         if let Ok(st) = deps.storage.lock() {
             let items = st.load_conv_media(cid, kind, 400).unwrap_or_default();
             let total_in_conv = st.count_messages_for_conv(cid);
@@ -6059,11 +6077,12 @@ async fn handle_load_conversation_media(
                 kind,
                 items,
                 total_in_conv,
+                remote_syncing,
             });
         }
     };
 
-    emit_local(&deps, &conv_id, kind);
+    emit_local(&deps, &conv_id, kind, fetch_remote && session.is_some());
     if !fetch_remote {
         return;
     }
@@ -6091,14 +6110,14 @@ async fn handle_load_conversation_media(
                     st.reconcile_conversation_timestamps();
                 }
             }
-            emit_local(&deps, &conv_id, kind);
+            emit_local(&deps, &conv_id, kind, false);
             deps.emit(AppEvent::ToastNotice {
                 message: format!("Đã đồng bộ kho media/file ({added_count} mục từ máy chủ)"),
                 is_error: false,
             });
         }
         Err(e) => {
-            emit_local(&deps, &conv_id, kind);
+            emit_local(&deps, &conv_id, kind, false);
             deps.emit(AppEvent::ToastNotice {
                 message: format!("Không tải thêm được từ máy chủ: {e}"),
                 is_error: true,
@@ -6721,10 +6740,11 @@ async fn handle_lookup_user_by_phone(
     });
 }
 
-async fn handle_search_map_places(deps: WorkerDeps, query: String) {
+async fn handle_search_map_places(deps: WorkerDeps, req_id: u64, query: String) {
     let q = query.trim();
     if q.is_empty() {
         deps.emit(AppEvent::MapPlacesLoaded {
+            req_id,
             query,
             places: Ok(Vec::new()),
         });
@@ -6738,6 +6758,7 @@ async fn handle_search_map_places(deps: WorkerDeps, query: String) {
         Ok(resp) => {
             if !resp.status().is_success() {
                 deps.emit(AppEvent::MapPlacesLoaded {
+                    req_id,
                     query,
                     places: Err(format!("Tìm địa điểm HTTP {}", resp.status())),
                 });
@@ -6746,12 +6767,14 @@ async fn handle_search_map_places(deps: WorkerDeps, query: String) {
             let body = resp.text().await.unwrap_or_default();
             let parsed = crate::map_view::parse_nominatim_json(&body);
             deps.emit(AppEvent::MapPlacesLoaded {
+                req_id,
                 query,
                 places: Ok(parsed),
             });
         }
         Err(e) => {
             deps.emit(AppEvent::MapPlacesLoaded {
+                req_id,
                 query,
                 places: Err(format!("Lỗi tìm địa điểm: {e}")),
             });
