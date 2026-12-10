@@ -1,0 +1,1302 @@
+//! Native Zalo Desktop `call-v2` Named Pipe bridge & VoIP signaling mapper.
+//!
+//! Official Zalo PC (`26.11.20.3672`) runs 1-1 audio/video and group calls inside
+//! `ZaloCall.exe` (`plugins\capture\ZaloCall.exe`), bridged over two encrypted Windows
+//! Named Pipes (`call-v2` in `main-dist/main.js` and `OU7N` / `dThN` / `fBUP` in
+//! `default-login-main-startup-shared-worker`).
+//!
+//! Wire framing:
+//! - Transport cipher: AES-128-CBC with PKCS#7 padding, zero IV, lowercase hex.
+//! - Each frame is terminated by `$`.
+//! - Host creates two unique per-process duplex named pipes (`PipeLVZCallRecv_*`,
+//!   `PipeLVZCallSend_*`) and passes `[recv_pipe, send_pipe]` to `ZaloCall.exe`.
+
+use crate::config::{API_VERSION, CALL_V2_TRANSPORT_AES_KEY_B64};
+use crate::crypto::{aes_cbc_decrypt, aes_cbc_encrypt};
+use crate::models::SessionInfo;
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use serde_json::{json, Value};
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::windows::named_pipe::ServerOptions;
+use tokio::sync::{mpsc, oneshot};
+
+const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PENDING_OUTGOING: usize = 128;
+
+static NEXT_SPAWN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+pub struct CallPartner {
+    pub id: String,
+    pub avatar: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupCallInfo {
+    pub id: String,
+    pub name: String,
+    pub avatar: String,
+    pub max_users: u32,
+}
+
+#[derive(Debug, Clone)]
+pub enum CallBridgeEvent {
+    NativeReady,
+    CallStateChanged { in_call: bool, raw_state: String },
+    SendSignal { command: i64, data: Value },
+    Request { command: String, data: Value },
+    DeviceListReceived(Value),
+    Log(String),
+    Exited { reason: String },
+}
+
+fn transport_aes_key() -> Result<Vec<u8>, String> {
+    let key = B64
+        .decode(CALL_V2_TRANSPORT_AES_KEY_B64)
+        .map_err(|e| format!("Invalid call-v2 AES key base64: {e}"))?;
+    if key.len() != 16 {
+        return Err(format!("Expected 16-byte call-v2 AES key, got {}", key.len()));
+    }
+    Ok(key)
+}
+
+/// Encrypts a JSON IPC payload matching Zalo PC `vqv6.encrypt` (AES-128-CBC, zero IV, lowercase hex).
+pub fn encrypt_ipc_frame(plaintext: &str) -> Result<String, String> {
+    let key = transport_aes_key()?;
+    let ct = aes_cbc_encrypt(&key, plaintext.as_bytes())?;
+    Ok(hex::encode(ct))
+}
+
+/// Decrypts a `$`-delimited hex IPC frame matching Zalo PC `vqv6.decrypt` + NUL stripping.
+pub fn decrypt_ipc_frame(hex_chunk: &str) -> Result<String, String> {
+    let key = transport_aes_key()?;
+    let raw = hex::decode(hex_chunk.trim()).map_err(|e| format!("Invalid IPC hex frame: {e}"))?;
+    let plain = aes_cbc_decrypt(&key, &raw)?;
+    let utf8 = String::from_utf8(plain).map_err(|e| format!("Invalid IPC UTF-8: {e}"))?;
+    Ok(utf8.replace('\0', ""))
+}
+
+pub fn encode_wire_message(val: &Value) -> Result<Vec<u8>, String> {
+    let mut enc = encrypt_ipc_frame(&val.to_string())?;
+    enc.push('$');
+    Ok(enc.into_bytes())
+}
+
+/// Incremental `$`-delimited stream decoder for encrypted `call-v2` pipe traffic.
+#[derive(Default)]
+pub struct IpcFrameDecoder {
+    buf: Vec<u8>,
+}
+
+impl IpcFrameDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_bytes(&mut self, data: &[u8]) -> Vec<Result<Value, String>> {
+        self.buf.extend_from_slice(data);
+        let mut out = Vec::new();
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'$') {
+            let chunk: Vec<u8> = self.buf.drain(..=pos).collect();
+            let raw = &chunk[..pos];
+            if raw.is_empty() {
+                continue;
+            }
+            match std::str::from_utf8(raw) {
+                Ok(s) if s.trim().is_empty() => {}
+                Ok(s) => match decrypt_ipc_frame(s) {
+                    Ok(json_str) => match serde_json::from_str::<Value>(&json_str) {
+                        Ok(val) => out.push(Ok(val)),
+                        Err(e) => out.push(Err(format!("Invalid IPC JSON: {e}"))),
+                    },
+                    Err(e) => out.push(Err(e)),
+                },
+                Err(e) => out.push(Err(format!("Non-UTF8 IPC hex chunk: {e}"))),
+            }
+        }
+        if self.buf.len() > MAX_IPC_FRAME_BYTES {
+            self.buf.clear();
+            out.push(Err(format!(
+                "IPC frame exceeded {} MiB buffer limit",
+                MAX_IPC_FRAME_BYTES / (1024 * 1024)
+            )));
+        }
+        out
+    }
+}
+
+/// Parses `"Zalo-26.11.20"` / `"Zalo-26.9.10"` version folder names numerically.
+pub fn parse_zalo_version_tuple(name: &str) -> Option<Vec<u32>> {
+    if name.len() <= 5 || !name[..5].eq_ignore_ascii_case("zalo-") {
+        return None;
+    }
+    let ver_part = &name[5..];
+    if ver_part.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in ver_part.split('.') {
+        if seg.is_empty() {
+            return None;
+        }
+        let n = seg.parse::<u32>().ok()?;
+        parts.push(n);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts)
+    }
+}
+
+fn is_valid_nonempty_file(path: &Path) -> bool {
+    path.is_file()
+        && std::fs::metadata(path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+}
+
+/// Locates `ZaloCall.exe` without bundling proprietary VNG binaries:
+/// 1. `<exe_dir>\plugins\capture\ZaloCall.exe`
+/// 2. Highest versioned `<local_app_data>\Programs\Zalo\Zalo-*\plugins\capture\ZaloCall.exe`
+/// 3. Fallback `<local_app_data>\Programs\Zalo\plugins\capture\ZaloCall.exe`
+pub fn locate_zalo_call_exe_in(
+    exe_dir: Option<&Path>,
+    local_app_data: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = exe_dir {
+        let local_copy = dir.join("plugins").join("capture").join("ZaloCall.exe");
+        if is_valid_nonempty_file(&local_copy) {
+            return Some(local_copy);
+        }
+    }
+
+    if let Some(lad) = local_app_data {
+        let zalo_root = lad.join("Programs").join("Zalo");
+        if let Ok(entries) = std::fs::read_dir(&zalo_root) {
+            let mut candidates: Vec<(Vec<u32>, String, PathBuf)> = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let Some(ver) = parse_zalo_version_tuple(&fname) else {
+                    continue;
+                };
+                let exe = path.join("plugins").join("capture").join("ZaloCall.exe");
+                if is_valid_nonempty_file(&exe) {
+                    candidates.push((ver, fname, exe));
+                }
+            }
+            candidates.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| Ordering::reverse(a.1.cmp(&b.1)))
+            });
+            if let Some((_, _, best)) = candidates.into_iter().next() {
+                return Some(best);
+            }
+        }
+
+        let fallback = zalo_root.join("plugins").join("capture").join("ZaloCall.exe");
+        if is_valid_nonempty_file(&fallback) {
+            return Some(fallback);
+        }
+    }
+
+    None
+}
+
+pub fn locate_zalo_call_exe() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    locate_zalo_call_exe_in(exe_dir.as_deref(), local_app_data.as_deref())
+}
+
+/// Builds the `init` or `updateLocal` payload matching `OU7N.getInitialData` in `shared-worker`.
+pub fn build_init_payload(session: &SessionInfo, data_dir: &Path, command: &str) -> Value {
+    let log_path = data_dir.join("call.log");
+    let zrtc_log_path = data_dir.join("zrtc.log");
+    let dump_path = data_dir.join("crash.dmp");
+    let local_name = if session.display_name.trim().is_empty() {
+        session.uid.clone()
+    } else {
+        session.display_name.clone()
+    };
+
+    json!({
+        "type": "update",
+        "command": command,
+        "data": {
+            "local": {
+                "id": session.uid,
+                "avatar": session.self_avatar_url,
+                "name": local_name,
+            },
+            "osInfo": "Windows_NT_10.0_win32_x64;x64;0",
+            "mainWindowId": session.uid,
+            "logPath": log_path.to_string_lossy().to_string(),
+            "zrtcLogPath": zrtc_log_path.to_string_lossy().to_string(),
+            "dumpPath": dump_path.to_string_lossy().to_string(),
+            "clientVersion": API_VERSION,
+            "language": "vi",
+            "timeoutMakeCall2ZRtp": 0,
+            "enablePreviewDeviceOutgoing": true,
+            "enablePreviewDeviceIncall": true,
+            "enableUnstableConnecting": true,
+            "autoAudioInput": true,
+            "autoAudioOutput": true,
+            "defaultAudInputDevice": null,
+            "defaultAudOutputDevice": null,
+            "defaultVidDevice": null,
+            "receiveCallWhileNoMicrophoneDetected": true,
+            "receiveCallWhileNoSpeakerDetected": true,
+        }
+    })
+}
+
+/// Builds the `makeCall` request sent to `ZaloCall.exe`:
+/// `type`: 1 = 1-1 Audio, 3 = 1-1 Video, 5 = Group Audio, 6 = Group Video.
+pub fn build_make_call_payload(
+    partners: &[CallPartner],
+    is_group: bool,
+    is_video: bool,
+    group_info: Option<&GroupCallInfo>,
+) -> Value {
+    let call_type: u32 = match (is_group, is_video) {
+        (false, false) => 1,
+        (false, true) => 3,
+        (true, false) => 5,
+        (true, true) => 6,
+    };
+    let partner_arr: Vec<Value> = partners
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "avatar": p.avatar,
+                "name": p.name,
+            })
+        })
+        .collect();
+    let group_val = match group_info {
+        Some(g) => json!({
+            "id": g.id,
+            "name": g.name,
+            "avatar": g.avatar,
+            "maxUsers": g.max_users,
+        }),
+        None => Value::Null,
+    };
+
+    json!({
+        "type": "request",
+        "command": "makeCall",
+        "data": {
+            "partner": partner_arr,
+            "type": call_type,
+            "groupInfo": group_val,
+        }
+    })
+}
+
+fn parse_embedded_json_if_string(val: Value) -> Value {
+    if let Value::String(ref s) = val {
+        let trimmed = s.trim();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                return parsed;
+            }
+        }
+    }
+    val
+}
+
+fn json_val_to_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Validates and enriches an incoming WS `voip` control frame for `ZaloCall.exe`
+/// (drops events older than 60s; adds `inCallStatus` on incoming call requests).
+pub fn prepare_voip_control_payload(
+    ctrl_content: &Value,
+    in_call: bool,
+    now_ms: i64,
+) -> Option<Value> {
+    let mut obj = match ctrl_content {
+        Value::Object(m) => m.clone(),
+        _ => return None,
+    };
+
+    if let Some(data_val) = obj.get("data").cloned() {
+        let parsed_data = parse_embedded_json_if_string(data_val);
+        if let Some(ts) = parsed_data.get("ts").and_then(json_val_to_i64) {
+            if ts > 1_000_000_000_000 && now_ms - ts > 60_000 {
+                return None;
+            }
+        }
+        obj.insert("data".to_string(), parsed_data);
+    }
+
+    let act = obj.get("act").and_then(|v| v.as_str()).unwrap_or("");
+    if act == "request" || act == "group_request" {
+        obj.insert(
+            "inCallStatus".to_string(),
+            if in_call {
+                Value::String("zalo".to_string())
+            } else {
+                Value::Null
+            },
+        );
+    }
+
+    Some(json!({
+        "type": "control",
+        "data": Value::Object(obj),
+    }))
+}
+
+fn pick_or_null(data: &Value, key: &str) -> Value {
+    data.get(key).cloned().unwrap_or(Value::Null)
+}
+
+fn is_truthy_non_empty(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_i64().map(|v| v != 0).unwrap_or(true),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+    }
+}
+
+/// Maps numeric `sendSignal` command IDs from `ZaloCall.exe` to verified Zalo
+/// `/api/voicecall/*` paths and exact encrypted JSON payloads (`OU7N` + `dThN`/`fBUP`).
+pub fn build_voicecall_signal_request(
+    command: i64,
+    data: &Value,
+    imei: &str,
+) -> Result<(&'static str, Value), String> {
+    let payload = match command {
+        401 => {
+            let codec = match data.get("codec") {
+                Some(v) if !v.is_null() => v.clone(),
+                _ => Value::String("[]".to_string()),
+            };
+            json!({
+                "calleeId": pick_or_null(data, "calleeId"),
+                "callId": pick_or_null(data, "callId"),
+                "codec": codec,
+                "typeRequest": pick_or_null(data, "type"),
+                "imei": imei,
+            })
+        }
+        416 => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("calleeId".into(), pick_or_null(data, "calleeId"));
+            obj.insert("rtcpAddress".into(), pick_or_null(data, "rtcpAddress"));
+            obj.insert("rtpAddress".into(), pick_or_null(data, "rtpAddress"));
+            obj.insert("codec".into(), pick_or_null(data, "codec"));
+            obj.insert("session".into(), pick_or_null(data, "session"));
+            obj.insert("callId".into(), pick_or_null(data, "callId"));
+            obj.insert("imei".into(), Value::String(imei.to_string()));
+            if let Some(ext) = data.get("extendData") {
+                if is_truthy_non_empty(ext) {
+                    obj.insert("extendData".into(), ext.clone());
+                    obj.insert("subCommand".into(), json!(3));
+                }
+            }
+            Value::Object(obj)
+        }
+        407 => json!({
+            "callerId": pick_or_null(data, "callerId"),
+            "callId": pick_or_null(data, "callId"),
+            "status": 0,
+            "imei": imei,
+        }),
+        408 => json!({
+            "calleeId": pick_or_null(data, "calleeId"),
+            "callId": pick_or_null(data, "callId"),
+            "status": 0,
+            "imei": imei,
+        }),
+        402 => {
+            let codec = data
+                .get("codec")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new()));
+            let mut obj = serde_json::Map::new();
+            obj.insert("callerId".into(), pick_or_null(data, "callerId"));
+            obj.insert("callId".into(), pick_or_null(data, "callId"));
+            obj.insert("status".into(), pick_or_null(data, "status"));
+            obj.insert("codec".into(), codec);
+            obj.insert("rtcpAddress".into(), pick_or_null(data, "rtcpAddress"));
+            obj.insert("rtpAddress".into(), pick_or_null(data, "rtpAddress"));
+            obj.insert("session_id".into(), pick_or_null(data, "session"));
+            if let Some(ext) = data.get("extendData") {
+                if is_truthy_non_empty(ext) {
+                    obj.insert("extendData".into(), ext.clone());
+                    obj.insert("subCommand".into(), json!(3));
+                }
+            }
+            Value::Object(obj)
+        }
+        405 => json!({
+            "callerId": pick_or_null(data, "toId"),
+            "callId": pick_or_null(data, "callId"),
+            "callType": pick_or_null(data, "callType"),
+            "status": 0,
+            "imei": imei,
+        }),
+        406 => json!({
+            "call_id": pick_or_null(data, "callId"),
+            "partner_id": pick_or_null(data, "partnerId"),
+            "status": pick_or_null(data, "status"),
+            "logdata": pick_or_null(data, "data"),
+            "duration": pick_or_null(data, "duration"),
+            "role": pick_or_null(data, "role"),
+            "imei": imei,
+        }),
+        409 => json!({
+            "uidTo": pick_or_null(data, "toId"),
+            "callId": pick_or_null(data, "callId"),
+            "status": 3,
+            "imei": imei,
+        }),
+        411..=414 => json!({
+            "toId": pick_or_null(data, "toId"),
+        }),
+        12006 => json!({
+            "calleeId": pick_or_null(data, "calleeId"),
+            "callId": pick_or_null(data, "callId"),
+            "isOnCam": pick_or_null(data, "isOnCam"),
+            "isOnMic": pick_or_null(data, "isOnMic"),
+            "data": pick_or_null(data, "data"),
+        }),
+        12056 => data.clone(),
+        12064 => json!({
+            "uidTo": pick_or_null(data, "uidTo"),
+            "callId": pick_or_null(data, "callId"),
+            "status": pick_or_null(data, "status"),
+        }),
+        12433 => json!({
+            "groupId": pick_or_null(data, "groupId"),
+            "callId": pick_or_null(data, "callId"),
+            "typeRequest": pick_or_null(data, "typeRequest"),
+            "data": pick_or_null(data, "data"),
+            "partners": pick_or_null(data, "partners"),
+        }),
+        12434 => json!({
+            "calleeId": pick_or_null(data, "calleeId"),
+            "callId": pick_or_null(data, "callId"),
+            "callType": pick_or_null(data, "callType"),
+            "data": pick_or_null(data, "data"),
+            "session": pick_or_null(data, "session"),
+            "partners": pick_or_null(data, "partners"),
+            "groupId": pick_or_null(data, "groupId"),
+        }),
+        12435 => json!({
+            "calleeId": pick_or_null(data, "calleeId"),
+            "callId": pick_or_null(data, "callId"),
+            "callType": pick_or_null(data, "callType"),
+            "hostCall": pick_or_null(data, "hostCall"),
+            "data": pick_or_null(data, "data"),
+            "session": pick_or_null(data, "session"),
+            "partners": pick_or_null(data, "partners"),
+        }),
+        12436..=12439 => json!({
+            "calleeId": pick_or_null(data, "calleeId"),
+            "callId": pick_or_null(data, "callId"),
+            "callType": pick_or_null(data, "callType"),
+            "hostCall": pick_or_null(data, "hostCall"),
+            "data": pick_or_null(data, "data"),
+            "partners": pick_or_null(data, "partners"),
+        }),
+        12445 => json!({
+            "callId": pick_or_null(data, "callId"),
+            "hostCall": pick_or_null(data, "hostCall"),
+            "callType": pick_or_null(data, "callType"),
+        }),
+        12446 => json!({
+            "callId": pick_or_null(data, "callId"),
+            "callType": pick_or_null(data, "callType"),
+            "data": pick_or_null(data, "data"),
+            "duration": pick_or_null(data, "duration"),
+            "hostCall": pick_or_null(data, "hostCall"),
+            "partners": pick_or_null(data, "partners"),
+            "status": pick_or_null(data, "status"),
+            "joinTime": pick_or_null(data, "joinTime"),
+        }),
+        12447 => json!({
+            "callId": pick_or_null(data, "callId"),
+            "hostCall": pick_or_null(data, "hostCall"),
+            "callType": pick_or_null(data, "callType"),
+            "status": pick_or_null(data, "status"),
+            "data": pick_or_null(data, "data"),
+        }),
+        12097 | 12098 => json!({
+            "callId": pick_or_null(data, "callId"),
+            "hostCall": pick_or_null(data, "hostCall"),
+            "userId": pick_or_null(data, "userId"),
+            "callstate": pick_or_null(data, "callState"),
+            "audiostate": pick_or_null(data, "audioState"),
+            "videostate": pick_or_null(data, "videoState"),
+            "params": pick_or_null(data, "params"),
+        }),
+        12043 => json!({
+            "userId": pick_or_null(data, "userId"),
+            "callId": pick_or_null(data, "callId"),
+            "hostCall": pick_or_null(data, "hostCall"),
+            "status": pick_or_null(data, "status"),
+            "srcJoinCall": pick_or_null(data, "srcJoinCall"),
+            "audiostate": pick_or_null(data, "audioState"),
+            "videostate": pick_or_null(data, "videoState"),
+            "data": pick_or_null(data, "data"),
+        }),
+        12044 => json!({
+            "userId": pick_or_null(data, "userId"),
+            "callId": pick_or_null(data, "callId"),
+            "hostCall": pick_or_null(data, "hostCall"),
+            "status": pick_or_null(data, "status"),
+            "audiostate": pick_or_null(data, "audioState"),
+            "videostate": pick_or_null(data, "videoState"),
+            "data": pick_or_null(data, "data"),
+        }),
+        other => return Err(format!("Unsupported voicecall signal command: {other}")),
+    };
+
+    let path = match command {
+        401 => "/api/voicecall/requestcall",
+        416 => "/api/voicecall/request",
+        407 => "/api/voicecall/ringring",
+        408 => "/api/voicecall/answerack",
+        402 => "/api/voicecall/answer",
+        405 => "/api/voicecall/cancel",
+        406 => "/api/voicecall/logendcall",
+        409 => "/api/voicecall/endcall",
+        411 => "/api/voicecall/holdreq",
+        412 => "/api/voicecall/holdresp",
+        413 => "/api/voicecall/unholdreq",
+        414 => "/api/voicecall/unholdresp",
+        12006 => "/api/voicecall/conf",
+        12056 => "/api/voicecall/requestaudio2video",
+        12064 => "/api/voicecall/requestsharescreen",
+        12433 => "/api/voicecall/group/requestcall",
+        12434 => "/api/voicecall/group/request",
+        12435 => "/api/voicecall/group/adduser",
+        12436 => "/api/voicecall/group/answer",
+        12437 => "/api/voicecall/group/cancel",
+        12438 => "/api/voicecall/group/endcall",
+        12439 => "/api/voicecall/group/ringring",
+        12445 => "/api/voicecall/group/state",
+        12446 => "/api/voicecall/group/finish",
+        12447 => "/api/voicecall/group/notify",
+        12097 => "/api/voicecall/group/ping",
+        12098 => "/api/voicecall/group/broadcast",
+        12043 => "/api/voicecall/group/join",
+        12044 => "/api/voicecall/group/sharescreen",
+        _ => unreachable!(),
+    };
+
+    Ok((path, payload))
+}
+
+struct ActiveCallSession {
+    out_tx: mpsc::UnboundedSender<Value>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// Manages lazy spawning, encrypted Named Pipe I/O, and clean teardown of `ZaloCall.exe`.
+pub struct CallBridge {
+    exe_path: Option<PathBuf>,
+    init_payload: Option<Value>,
+    in_call: bool,
+    ev_tx: mpsc::UnboundedSender<CallBridgeEvent>,
+    active: Option<ActiveCallSession>,
+}
+
+impl CallBridge {
+    pub fn new(ev_tx: mpsc::UnboundedSender<CallBridgeEvent>) -> Self {
+        let exe_path = locate_zalo_call_exe();
+        Self {
+            exe_path,
+            init_payload: None,
+            in_call: false,
+            ev_tx,
+            active: None,
+        }
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.exe_path.is_some()
+    }
+
+    pub fn in_call(&self) -> bool {
+        self.in_call
+    }
+
+    pub fn set_in_call(&mut self, in_call: bool) {
+        self.in_call = in_call;
+    }
+
+    pub fn set_init_payload(&mut self, init_payload: Value) {
+        self.init_payload = Some(init_payload);
+    }
+
+    pub fn refresh_exe_path(&mut self) -> bool {
+        if self.exe_path.as_ref().is_some_and(|p| is_valid_nonempty_file(p)) {
+            return true;
+        }
+        self.exe_path = locate_zalo_call_exe();
+        self.exe_path.is_some()
+    }
+
+    fn reap_finished(&mut self) {
+        if let Some(ref active) = self.active {
+            if active.task.is_finished() || active.out_tx.is_closed() {
+                self.active = None;
+                self.in_call = false;
+            }
+        }
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        self.reap_finished();
+        self.active.is_some()
+    }
+
+    /// Sends a frame if `ZaloCall.exe` is currently running (used for `recvSignal`, `response`, `endCall`).
+    pub fn send_if_running(&mut self, msg: Value) -> bool {
+        self.reap_finished();
+        if let Some(ref active) = self.active {
+            return active.out_tx.send(msg).is_ok();
+        }
+        false
+    }
+
+    /// Lazily starts `ZaloCall.exe` + Named Pipe bridge if idle, then sends/queues `msg`.
+    pub fn send_and_start(&mut self, msg: Value) -> Result<(), String> {
+        self.reap_finished();
+        if self.active.is_none() {
+            if !self.refresh_exe_path() {
+                return Err(
+                    "Chưa tìm thấy ZaloCall.exe — hãy cài Zalo PC để sử dụng nghe gọi."
+                        .to_string(),
+                );
+            }
+            let exe = self.exe_path.clone().ok_or_else(|| {
+                "Chưa tìm thấy ZaloCall.exe — hãy cài Zalo PC để sử dụng nghe gọi.".to_string()
+            })?;
+            let seq = NEXT_SPAWN_SEQ.fetch_add(1, AtomicOrdering::AcqRel);
+            let pid = std::process::id();
+            let recv_pipe = format!(r"\\.\pipe\PipeLVZCallRecv_{pid}_{seq}");
+            let send_pipe = format!(r"\\.\pipe\PipeLVZCallSend_{pid}_{seq}");
+
+            let recv_server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&recv_pipe)
+                .map_err(|e| format!("Không tạo được pipe nhận cuộc gọi: {e}"))?;
+            let send_server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&send_pipe)
+                .map_err(|e| format!("Không tạo được pipe gửi cuộc gọi: {e}"))?;
+
+            let work_dir = exe.parent().unwrap_or_else(|| Path::new("."));
+            let mut cmd = tokio::process::Command::new(&exe);
+            cmd.args([&recv_pipe, &send_pipe])
+                .current_dir(work_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let child = cmd
+                .spawn()
+                .map_err(|e| format!("Không khởi chạy được ZaloCall.exe: {e}"))?;
+
+            let (out_tx, out_rx) = mpsc::unbounded_channel();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let ev_tx = self.ev_tx.clone();
+            let init_payload = self.init_payload.clone();
+            let _ = ev_tx.send(CallBridgeEvent::Log(format!(
+                "[CALL] Spawned ZaloCall.exe (seq={seq})"
+            )));
+
+            let task = tokio::spawn(run_call_session(
+                child,
+                recv_server,
+                send_server,
+                init_payload,
+                out_rx,
+                shutdown_rx,
+                ev_tx,
+            ));
+
+            self.active = Some(ActiveCallSession {
+                out_tx,
+                shutdown_tx: Some(shutdown_tx),
+                task,
+            });
+        }
+
+        if let Some(ref active) = self.active {
+            active
+                .out_tx
+                .send(msg)
+                .map_err(|_| "Kênh giao tiếp ZaloCall.exe đã đóng.".to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn shutdown(&mut self) {
+        self.in_call = false;
+        if let Some(mut active) = self.active.take() {
+            if let Some(tx) = active.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+            active.task.abort();
+        }
+    }
+}
+
+impl Drop for CallBridge {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+async fn write_encrypted_msg(
+    send_server: &mut tokio::net::windows::named_pipe::NamedPipeServer,
+    msg: &Value,
+) -> Result<(), String> {
+    let bytes = encode_wire_message(msg)?;
+    send_server
+        .write_all(&bytes)
+        .await
+        .map_err(|e| format!("Pipe write error: {e}"))?;
+    send_server
+        .flush()
+        .await
+        .map_err(|e| format!("Pipe flush error: {e}"))?;
+    Ok(())
+}
+
+async fn run_call_session(
+    mut child: tokio::process::Child,
+    mut recv_server: tokio::net::windows::named_pipe::NamedPipeServer,
+    mut send_server: tokio::net::windows::named_pipe::NamedPipeServer,
+    mut init_payload: Option<Value>,
+    mut out_rx: mpsc::UnboundedReceiver<Value>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+    ev_tx: mpsc::UnboundedSender<CallBridgeEvent>,
+) {
+    let mut exit_reason = "completed".to_string();
+
+    // Phase 1: wait up to 15s for ZaloCall.exe to connect to both Named Pipes.
+    let connected = tokio::select! {
+        _ = &mut shutdown_rx => {
+            exit_reason = "shutdown before pipe connect".to_string();
+            false
+        }
+        status = child.wait() => {
+            exit_reason = format!("ZaloCall exited early before connect: {status:?}");
+            false
+        }
+        res = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::try_join!(recv_server.connect(), send_server.connect())
+        }) => {
+            match res {
+                Ok(Ok(((), ()))) => true,
+                Ok(Err(e)) => {
+                    exit_reason = format!("Pipe connect error: {e}");
+                    false
+                }
+                Err(_) => {
+                    exit_reason = "Timed out waiting for ZaloCall.exe pipe connection (15s)".to_string();
+                    false
+                }
+            }
+        }
+    };
+
+    if connected {
+        let mut decoder = IpcFrameDecoder::new();
+        let mut read_buf = vec![0u8; 16384];
+        let mut native_ready = false;
+        let mut pending: VecDeque<Value> = VecDeque::new();
+
+        'session: loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => {
+                    exit_reason = "shutdown requested".to_string();
+                    break 'session;
+                }
+                status = child.wait() => {
+                    exit_reason = format!("ZaloCall exited: {status:?}");
+                    break 'session;
+                }
+                msg_opt = out_rx.recv() => {
+                    match msg_opt {
+                        Some(msg) => {
+                            if msg.get("command").and_then(|v| v.as_str()) == Some("init") {
+                                init_payload = Some(msg.clone());
+                            }
+                            if native_ready {
+                                if let Err(e) = write_encrypted_msg(&mut send_server, &msg).await {
+                                    exit_reason = e;
+                                    break 'session;
+                                }
+                            } else {
+                                if pending.len() >= MAX_PENDING_OUTGOING {
+                                    pending.pop_front();
+                                }
+                                pending.push_back(msg);
+                            }
+                        }
+                        None => {
+                            exit_reason = "outgoing channel closed".to_string();
+                            break 'session;
+                        }
+                    }
+                }
+                read_res = recv_server.read(&mut read_buf) => {
+                    match read_res {
+                        Ok(0) => {
+                            exit_reason = "recv pipe EOF".to_string();
+                            break 'session;
+                        }
+                        Ok(n) => {
+                            for decoded in decoder.push_bytes(&read_buf[..n]) {
+                                match decoded {
+                                    Ok(msg) => {
+                                        let mtype = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                        let mcmd = msg.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                                        let data = msg.get("data").cloned().unwrap_or(Value::Null);
+                                        match mtype {
+                                            "update" => match mcmd {
+                                                "native-ready" => {
+                                                    let _ = ev_tx.send(CallBridgeEvent::NativeReady);
+                                                    if !native_ready {
+                                                        native_ready = true;
+                                                        if let Some(ref init_msg) = init_payload {
+                                                            if let Err(e) = write_encrypted_msg(&mut send_server, init_msg).await {
+                                                                exit_reason = e;
+                                                                break 'session;
+                                                            }
+                                                        }
+                                                        while let Some(queued) = pending.pop_front() {
+                                                            if let Err(e) = write_encrypted_msg(&mut send_server, &queued).await {
+                                                                exit_reason = e;
+                                                                break 'session;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                "callState" => {
+                                                    let raw_state = data
+                                                        .get("state")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("free")
+                                                        .to_string();
+                                                    let in_call = raw_state != "free";
+                                                    let _ = ev_tx.send(CallBridgeEvent::CallStateChanged { in_call, raw_state });
+                                                }
+                                                "listDevice" => {
+                                                    let _ = ev_tx.send(CallBridgeEvent::DeviceListReceived(data));
+                                                }
+                                                other => {
+                                                    let _ = ev_tx.send(CallBridgeEvent::Log(format!(
+                                                        "[CALL] ZaloCall update: {other}"
+                                                    )));
+                                                }
+                                            },
+                                            "response" => {
+                                                if mcmd == "listDevice" {
+                                                    let _ = ev_tx.send(CallBridgeEvent::DeviceListReceived(data));
+                                                } else {
+                                                    let _ = ev_tx.send(CallBridgeEvent::Log(format!(
+                                                        "[CALL] ZaloCall response: {mcmd}"
+                                                    )));
+                                                }
+                                            }
+                                            "sendSignal" => {
+                                                if let Some(cmd_id) = msg.get("command").and_then(json_val_to_i64) {
+                                                    let _ = ev_tx.send(CallBridgeEvent::SendSignal {
+                                                        command: cmd_id,
+                                                        data,
+                                                    });
+                                                }
+                                            }
+                                            "request" => {
+                                                if mcmd == "killMe" {
+                                                    exit_reason = "ZaloCall requested killMe".to_string();
+                                                    break 'session;
+                                                }
+                                                let _ = ev_tx.send(CallBridgeEvent::Request {
+                                                    command: mcmd.to_string(),
+                                                    data,
+                                                });
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = ev_tx.send(CallBridgeEvent::Log(format!(
+                                            "[CALL] Pipe decode error: {e}"
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            exit_reason = format!("recv pipe read error: {e}");
+                            break 'session;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    let _ = ev_tx.send(CallBridgeEvent::CallStateChanged {
+        in_call: false,
+        raw_state: "free".to_string(),
+    });
+    let _ = ev_tx.send(CallBridgeEvent::Exited {
+        reason: exit_reason,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("lvz_call_test_{label}_{}_{nanos}", std::process::id()))
+    }
+
+    fn test_session() -> SessionInfo {
+        SessionInfo {
+            uid: "10001".to_string(),
+            dkey: "dkey".to_string(),
+            display_name: "Test User".to_string(),
+            phone_number: "0900000000".to_string(),
+            self_avatar_url: "https://s120-ava-talk.zdn.vn/a.jpg".to_string(),
+            send2me_id: "10001".to_string(),
+            imei: "test-imei-123".to_string(),
+            zpw_sek: "sek".to_string(),
+            zpw_enk: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+            zpw_ws: Vec::new(),
+            service_map: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn aes_ipc_matches_nodejs_vector_and_roundtrips() {
+        // Exact Node.js vector for {"type":"update","command":"native-ready","data":null}
+        let msg = r#"{"type":"update","command":"native-ready","data":null}"#;
+        let expected_hex = "d3cb1ae7deeb177344597c0813073c6c9f85fa2587a9b40fc6d1f2ddb62acf875ec47595cb1f84b9deefdd3fca27962f6f6edf608645001045f558e12ef41ea1";
+        let actual = encrypt_ipc_frame(msg).expect("encrypt");
+        assert_eq!(actual, expected_hex);
+        let decoded = decrypt_ipc_frame(&actual).expect("decrypt");
+        assert_eq!(decoded, msg);
+
+        // NUL padding stripping test
+        let padded = format!("{msg}\0\0");
+        let enc_padded = encrypt_ipc_frame(&padded).expect("encrypt padded");
+        assert_eq!(decrypt_ipc_frame(&enc_padded).unwrap(), msg);
+    }
+
+    #[test]
+    fn ipc_frame_decoder_handles_fragmentation_multi_frames_and_cap() {
+        let mut dec = IpcFrameDecoder::new();
+        let m1 = encode_wire_message(&json!({"type":"update","command":"native-ready","data":null}))
+            .unwrap();
+        let m2 = encode_wire_message(&json!({"type":"update","command":"callState","data":{"state":"calling"}}))
+            .unwrap();
+        let mut combined = m1.clone();
+        combined.extend_from_slice(&m2);
+
+        // Split right in the middle of frame 1 and frame 2
+        let split = m1.len() / 2;
+        assert!(dec.push_bytes(&combined[..split]).is_empty());
+        let res = dec.push_bytes(&combined[split..]);
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].as_ref().unwrap()["command"], "native-ready");
+        assert_eq!(res[1].as_ref().unwrap()["data"]["state"], "calling");
+
+        // Oversized unfinished frame (>4 MiB) is dropped and yields error
+        let huge = vec![b'a'; MAX_IPC_FRAME_BYTES + 8];
+        let err_res = dec.push_bytes(&huge);
+        assert_eq!(err_res.len(), 1);
+        assert!(err_res[0].is_err());
+        // Buffer cleared so subsequent valid frame still decodes cleanly
+        let ok_res = dec.push_bytes(&m1);
+        assert_eq!(ok_res.len(), 1);
+        assert_eq!(ok_res[0].as_ref().unwrap()["command"], "native-ready");
+    }
+
+    #[test]
+    fn locate_zalo_call_exe_prefers_portable_then_highest_numeric_version() {
+        let root = test_temp_dir("locate");
+        let exe_dir = root.join("lvz_bin");
+        let lad = root.join("local_app_data");
+        let z9 = lad.join("Programs").join("Zalo").join("Zalo-26.9.10").join("plugins").join("capture");
+        let z11 = lad.join("Programs").join("Zalo").join("Zalo-26.11.20").join("plugins").join("capture");
+        let z12 = lad.join("Programs").join("Zalo").join("Zalo-26.11.12").join("plugins").join("capture");
+        fs::create_dir_all(&z9).unwrap();
+        fs::create_dir_all(&z11).unwrap();
+        fs::create_dir_all(&z12).unwrap();
+        fs::write(z9.join("ZaloCall.exe"), b"old").unwrap();
+        fs::write(z12.join("ZaloCall.exe"), b"mid").unwrap();
+        fs::write(z11.join("ZaloCall.exe"), b"new").unwrap();
+
+        // Numeric tuple comparison must pick 26.11.20 over 26.9.10 (unlike lexicographic)
+        let found = locate_zalo_call_exe_in(Some(&exe_dir), Some(&lad)).unwrap();
+        assert_eq!(found, z11.join("ZaloCall.exe"));
+
+        // Portable copy beside LVZ.exe wins when present
+        let port_dir = exe_dir.join("plugins").join("capture");
+        fs::create_dir_all(&port_dir).unwrap();
+        fs::write(port_dir.join("ZaloCall.exe"), b"portable").unwrap();
+        let found_port = locate_zalo_call_exe_in(Some(&exe_dir), Some(&lad)).unwrap();
+        assert_eq!(found_port, port_dir.join("ZaloCall.exe"));
+    }
+
+    #[test]
+    fn build_make_call_payload_and_init_payload_match_schema() {
+        let sess = test_session();
+        let dir = PathBuf::from(r"C:\Temp\lvz_data");
+        let init = build_init_payload(&sess, &dir, "init");
+        assert_eq!(init["type"], "update");
+        assert_eq!(init["command"], "init");
+        assert_eq!(init["data"]["local"]["id"], "10001");
+        assert_eq!(init["data"]["clientVersion"], API_VERSION);
+        assert_eq!(init["data"]["language"], "vi");
+
+        let partners = vec![CallPartner {
+            id: "20002".to_string(),
+            avatar: "avt".to_string(),
+            name: "Peer".to_string(),
+        }];
+        assert_eq!(build_make_call_payload(&partners, false, false, None)["data"]["type"], 1);
+        assert_eq!(build_make_call_payload(&partners, false, true, None)["data"]["type"], 3);
+        let g = GroupCallInfo {
+            id: "999".to_string(),
+            name: "Team".to_string(),
+            avatar: "ga".to_string(),
+            max_users: 8,
+        };
+        let ga = build_make_call_payload(&partners, true, false, Some(&g));
+        assert_eq!(ga["data"]["type"], 5);
+        assert_eq!(ga["data"]["groupInfo"]["id"], "999");
+        let gv = build_make_call_payload(&partners, true, true, Some(&g));
+        assert_eq!(gv["data"]["type"], 6);
+    }
+
+    #[test]
+    fn build_voicecall_signal_request_maps_all_29_commands_exact_fields() {
+        let imei = "imei-xyz";
+        let sample_data = json!({
+            "calleeId": "u2",
+            "callerId": "u1",
+            "toId": "u3",
+            "uidTo": "u4",
+            "partnerId": "u5",
+            "userId": "u6",
+            "hostCall": "u7",
+            "groupId": "g8",
+            "callId": 12345,
+            "type": 1,
+            "typeRequest": 5,
+            "callType": 3,
+            "codec": "opus",
+            "rtcpAddress": "1.2.3.4:1001",
+            "rtpAddress": "1.2.3.4:1002",
+            "session": "sess-abc",
+            "status": 1,
+            "extendData": "ext-1",
+            "data": "{\"k\":1}",
+            "duration": 42,
+            "role": 1,
+            "isOnCam": true,
+            "isOnMic": false,
+            "partners": [{"id": "u2"}],
+            "joinTime": 1700000,
+            "callState": 2,
+            "audioState": 1,
+            "videoState": 0,
+            "srcJoinCall": 1,
+            "params": "p"
+        });
+
+        let expected_paths = [
+            (401, "/api/voicecall/requestcall"),
+            (416, "/api/voicecall/request"),
+            (407, "/api/voicecall/ringring"),
+            (408, "/api/voicecall/answerack"),
+            (402, "/api/voicecall/answer"),
+            (405, "/api/voicecall/cancel"),
+            (406, "/api/voicecall/logendcall"),
+            (409, "/api/voicecall/endcall"),
+            (411, "/api/voicecall/holdreq"),
+            (412, "/api/voicecall/holdresp"),
+            (413, "/api/voicecall/unholdreq"),
+            (414, "/api/voicecall/unholdresp"),
+            (12006, "/api/voicecall/conf"),
+            (12056, "/api/voicecall/requestaudio2video"),
+            (12064, "/api/voicecall/requestsharescreen"),
+            (12433, "/api/voicecall/group/requestcall"),
+            (12434, "/api/voicecall/group/request"),
+            (12435, "/api/voicecall/group/adduser"),
+            (12436, "/api/voicecall/group/answer"),
+            (12437, "/api/voicecall/group/cancel"),
+            (12438, "/api/voicecall/group/endcall"),
+            (12439, "/api/voicecall/group/ringring"),
+            (12445, "/api/voicecall/group/state"),
+            (12446, "/api/voicecall/group/finish"),
+            (12447, "/api/voicecall/group/notify"),
+            (12097, "/api/voicecall/group/ping"),
+            (12098, "/api/voicecall/group/broadcast"),
+            (12043, "/api/voicecall/group/join"),
+            (12044, "/api/voicecall/group/sharescreen"),
+        ];
+
+        for (cmd, expected_path) in expected_paths {
+            let (path, payload) = build_voicecall_signal_request(cmd, &sample_data, imei).unwrap();
+            assert_eq!(path, expected_path, "cmd={cmd}");
+            match cmd {
+                402 => {
+                    assert_eq!(payload["session_id"], "sess-abc");
+                    assert!(payload.get("session").is_none());
+                    assert_eq!(payload["subCommand"], 3);
+                    assert_eq!(payload["extendData"], "ext-1");
+                }
+                405 => assert_eq!(payload["callerId"], "u3"),
+                406 => {
+                    assert_eq!(payload["call_id"], 12345);
+                    assert_eq!(payload["partner_id"], "u5");
+                    assert_eq!(payload["logdata"], "{\"k\":1}");
+                }
+                12097 | 12098 | 12043 | 12044 => {
+                    assert!(payload.get("audiostate").is_some(), "cmd={cmd}");
+                    assert!(payload.get("videostate").is_some(), "cmd={cmd}");
+                    assert!(payload.get("audioState").is_none(), "cmd={cmd}");
+                }
+                _ => {}
+            }
+        }
+        assert!(build_voicecall_signal_request(99999, &sample_data, imei).is_err());
+    }
+
+    #[test]
+    fn prepare_voip_control_payload_filters_stale_and_attaches_incall_status() {
+        let now = 1_750_000_000_000i64;
+        let fresh = json!({
+            "act": "request",
+            "act_type": "voip",
+            "data": format!(r#"{{"callId":1,"ts":{}}}"#, now - 5_000),
+        });
+        let p_free = prepare_voip_control_payload(&fresh, false, now).unwrap();
+        assert_eq!(p_free["type"], "control");
+        assert_eq!(p_free["data"]["inCallStatus"], Value::Null);
+        assert_eq!(p_free["data"]["data"]["callId"], 1);
+
+        let p_busy = prepare_voip_control_payload(&fresh, true, now).unwrap();
+        assert_eq!(p_busy["data"]["inCallStatus"], "zalo");
+
+        let stale = json!({
+            "act": "request",
+            "act_type": "voip",
+            "data": { "callId": 1, "ts": now - 61_000 },
+        });
+        assert!(prepare_voip_control_payload(&stale, false, now).is_none());
+    }
+
+    #[ignore = "Launches real local ZaloCall.exe without placing any real call"]
+    #[test]
+    fn live_smoke_zalo_call_handshake() {
+        let exe = locate_zalo_call_exe().expect("ZaloCall.exe must be installed to run live smoke");
+        eprintln!("[SMOKE] Found ZaloCall.exe at {}", exe.display());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+            let mut bridge = CallBridge::new(ev_tx);
+            let sess = test_session();
+            let tmp = test_temp_dir("live_smoke");
+            fs::create_dir_all(&tmp).unwrap();
+            bridge.set_init_payload(build_init_payload(&sess, &tmp, "init"));
+
+            bridge
+                .send_and_start(json!({
+                    "type": "request",
+                    "command": "listDevice",
+                    "data": null,
+                }))
+                .expect("send_and_start listDevice");
+
+            let mut got_ready = false;
+            let mut got_devices = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+            while !(got_ready && got_devices) {
+                let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remain.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remain, ev_rx.recv()).await {
+                    Ok(Some(CallBridgeEvent::NativeReady)) => {
+                        eprintln!("[SMOKE] NativeReady received");
+                        got_ready = true;
+                    }
+                    Ok(Some(CallBridgeEvent::DeviceListReceived(dev))) => {
+                        eprintln!("[SMOKE] DeviceListReceived: {dev}");
+                        got_devices = true;
+                    }
+                    Ok(Some(CallBridgeEvent::Log(l))) => eprintln!("{l}"),
+                    Ok(Some(CallBridgeEvent::Exited { reason })) => {
+                        panic!("ZaloCall exited prematurely: {reason}");
+                    }
+                    Ok(Some(other)) => eprintln!("[SMOKE] Event: {other:?}"),
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+
+            bridge.shutdown();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert!(got_ready, "expected NativeReady from real ZaloCall.exe");
+            assert!(got_devices, "expected DeviceListReceived from real ZaloCall.exe");
+        });
+    }
+}

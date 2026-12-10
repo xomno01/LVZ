@@ -108,6 +108,15 @@ struct ForwardModalState {
     selected_conv_ids: HashSet<String>,
 }
 
+struct GroupCallModalState {
+    conv_id: String,
+    peer_id: String,
+    conv_name: String,
+    is_video: bool,
+    selected_uids: HashSet<String>,
+    preselected: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MobileSyncBannerKind {
     Active,
@@ -719,6 +728,10 @@ pub struct ZaloNativeApp {
     map_modal: Option<MapModalState>,
     map_search_req_id: u64,
     forward_modal: Option<ForwardModalState>,
+    group_call_modal: Option<GroupCallModalState>,
+    call_available: bool,
+    in_call: bool,
+    call_status_text: String,
     toast: Option<(String, bool, Instant)>,
 
     lightbox: Option<ImageLightboxState>,
@@ -869,6 +882,10 @@ impl ZaloNativeApp {
             map_modal: None,
             map_search_req_id: 0,
             forward_modal: None,
+            group_call_modal: None,
+            call_available: crate::call_bridge::locate_zalo_call_exe().is_some(),
+            in_call: false,
+            call_status_text: String::new(),
             toast: None,
             lightbox: None,
             scroll_to_bottom_once: false,
@@ -1005,6 +1022,10 @@ impl ZaloNativeApp {
             map_modal: None,
             map_search_req_id: 0,
             forward_modal: None,
+            group_call_modal: None,
+            call_available: false,
+            in_call: false,
+            call_status_text: String::new(),
             toast: None,
             lightbox: None,
             scroll_to_bottom_once: false,
@@ -1058,9 +1079,73 @@ impl ZaloNativeApp {
         self.lightbox.is_some()
             || self.map_modal.is_some()
             || self.forward_modal.is_some()
+            || self.group_call_modal.is_some()
             || self.show_global_search
             || self.show_accounts_modal
             || self.show_theme_modal
+    }
+
+    fn trigger_call_for_conv(&mut self, conv: &Conversation, is_video: bool) {
+        if conv.peer_id.is_empty()
+            || conv.peer_id == self.logged_uid
+            || conv.name == "Cloud của tôi"
+        {
+            self.toast = Some((
+                "Không thể thực hiện cuộc gọi cho hội thoại này.".to_string(),
+                true,
+                Instant::now(),
+            ));
+            return;
+        }
+        if !self.call_available {
+            self.toast = Some((
+                "Chưa tìm thấy ZaloCall.exe — hãy cài đặt Zalo PC để sử dụng nghe gọi."
+                    .to_string(),
+                true,
+                Instant::now(),
+            ));
+            return;
+        }
+        if self.in_call {
+            self.toast = Some(("Đang trong một cuộc gọi khác.".to_string(), true, Instant::now()));
+            return;
+        }
+        if conv.is_group {
+            let mut selected_uids = HashSet::new();
+            let mut preselected = false;
+            if let Some((_, members)) = self.group_members_cache.get(&conv.id) {
+                let others: Vec<&GroupMemberItem> = members
+                    .iter()
+                    .filter(|m| !m.uid.is_empty() && m.uid != self.logged_uid)
+                    .collect();
+                if others.len() <= 7 {
+                    for m in others {
+                        selected_uids.insert(m.uid.clone());
+                    }
+                }
+                preselected = true;
+            } else if !self.group_members_loading.contains(&conv.id) {
+                self.group_members_loading.insert(conv.id.clone());
+                let _ = self.worker.tx.send(UiCommand::LoadGroupMembers {
+                    conv_id: conv.id.clone(),
+                    peer_id: conv.peer_id.clone(),
+                });
+            }
+            self.group_call_modal = Some(GroupCallModalState {
+                conv_id: conv.id.clone(),
+                peer_id: conv.peer_id.clone(),
+                conv_name: conv.name.clone(),
+                is_video,
+                selected_uids,
+                preselected,
+            });
+        } else {
+            let _ = self.worker.tx.send(UiCommand::StartCall {
+                conv_id: conv.id.clone(),
+                peer_id: conv.peer_id.clone(),
+                is_video,
+            });
+        }
     }
 
     fn refresh_accounts_modal_cache(&mut self) {
@@ -1867,6 +1952,21 @@ impl ZaloNativeApp {
                     }
                     self.group_members_error.remove(&conv_id);
                     if !members.is_empty() || !self.group_members_cache.contains_key(&conv_id) {
+                        if let Some(modal) = &mut self.group_call_modal {
+                            if modal.conv_id == conv_id && !modal.preselected {
+                                let others: Vec<&GroupMemberItem> = members
+                                    .iter()
+                                    .filter(|m| !m.uid.is_empty() && m.uid != self.logged_uid)
+                                    .collect();
+                                if others.len() <= 7 {
+                                    modal.selected_uids.clear();
+                                    for m in others {
+                                        modal.selected_uids.insert(m.uid.clone());
+                                    }
+                                }
+                                modal.preselected = true;
+                            }
+                        }
                         self.group_members_cache
                             .insert(conv_id.clone(), (total_members, Arc::new(members)));
                         self.group_members_lru.retain(|k| k != &conv_id);
@@ -1967,6 +2067,15 @@ impl ZaloNativeApp {
                 AppEvent::ToastNotice { message, is_error } => {
                     self.toast = Some((message, is_error, Instant::now()));
                 }
+                AppEvent::CallStatusChanged {
+                    available,
+                    in_call,
+                    summary,
+                } => {
+                    self.call_available = available;
+                    self.in_call = in_call;
+                    self.call_status_text = summary;
+                }
                 AppEvent::WsStatusChanged(st) => {
                     self.ws_status = st;
                 }
@@ -2043,6 +2152,9 @@ impl ZaloNativeApp {
                     self.map_modal = None;
                     self.map_search_req_id = self.map_search_req_id.wrapping_add(1);
                     self.forward_modal = None;
+                    self.group_call_modal = None;
+                    self.in_call = false;
+                    self.call_status_text.clear();
                     self.toast = None;
                     self.expanded_links.clear();
                     self.expanded_links_order.clear();
@@ -3209,6 +3321,7 @@ impl ZaloNativeApp {
         let mut pending_forward: Option<ChatMessage> = None;
         let mut pending_delete: Option<ChatMessage> = None;
         let mut open_map_target: Option<MapCoords> = None;
+        let mut pending_callback: Option<bool> = None;
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(t.chat_bg).inner_margin(Margin::ZERO))
@@ -3230,6 +3343,18 @@ impl ZaloNativeApp {
                     .and_then(|id| self.conversations.iter().find(|c| &c.id == id))
                     .cloned();
 
+                let can_call_selected = selected.as_ref().is_some_and(|c| {
+                    !c.peer_id.is_empty()
+                        && c.peer_id != self.logged_uid
+                        && c.name != "Cloud của tôi"
+                });
+                let call_header_state = CallHeaderState {
+                    can_call: can_call_selected,
+                    is_group: selected.as_ref().is_some_and(|c| c.is_group),
+                    available: self.call_available,
+                    in_call: self.in_call,
+                };
+
                 // Header bar
                 let header_actions = render_chat_header_bar(
                     ui,
@@ -3240,6 +3365,7 @@ impl ZaloNativeApp {
                     &self.sync_status,
                     self.show_chat_search,
                     self.show_info_panel,
+                    call_header_state,
                     t,
                 );
                 if header_actions.mobile_sync {
@@ -3273,6 +3399,80 @@ impl ZaloNativeApp {
                         if let Some(conv) = selected.as_ref() {
                             self.load_active_info_tab(conv, false);
                         }
+                    }
+                }
+                if header_actions.start_audio_call {
+                    if let Some(conv) = selected.as_ref() {
+                        self.trigger_call_for_conv(conv, false);
+                    }
+                }
+                if header_actions.start_video_call {
+                    if let Some(conv) = selected.as_ref() {
+                        self.trigger_call_for_conv(conv, true);
+                    }
+                }
+
+                if self.in_call {
+                    let mut end_call_clicked = false;
+                    let call_label = if self.call_status_text.trim().is_empty() {
+                        "Đang trong cuộc gọi Zalo..."
+                    } else {
+                        self.call_status_text.as_str()
+                    };
+                    let call_stroke = Stroke::new(
+                        1.2_f32,
+                        Color32::from_rgba_unmultiplied(t.online_dot.r(), t.online_dot.g(), t.online_dot.b(), 150),
+                    );
+                    Frame::new()
+                        .fill(Color32::TRANSPARENT)
+                        .inner_margin(Margin::symmetric(16, 4))
+                        .show(ui, |ui| {
+                            let cr = CornerRadius::same(12);
+                            let slot = ui.painter().add(Shape::Noop);
+                            let br = Frame::new()
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(cr)
+                                .inner_margin(Margin::symmetric(14, 7))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new(call_label)
+                                                .size(12.0)
+                                                .strong()
+                                                .color(t.text_primary),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("Kết thúc")
+                                                            .size(11.5)
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    )
+                                                    .fill(t.error_fg)
+                                                    .corner_radius(CornerRadius::same(9)),
+                                                )
+                                                .clicked()
+                                            {
+                                                end_call_clicked = true;
+                                            }
+                                        });
+                                    });
+                                });
+                            paint_elevated_card_bg(
+                                ui.painter(),
+                                slot,
+                                br.response.rect,
+                                cr,
+                                t.card_bg,
+                                call_stroke,
+                                Some((t.shadow_color, 10, [0, 2])),
+                            );
+                        });
+                    if end_call_clicked {
+                        let _ = self.worker.tx.send(UiCommand::EndCall);
                     }
                 }
 
@@ -4024,6 +4224,7 @@ impl ZaloNativeApp {
                             &mut pending_delete,
                             &mut open_lightbox_target,
                             &mut open_map_target,
+                            &mut pending_callback,
                             &mut to_fetch_media,
                             &mut retry_media_items,
                         );
@@ -4051,6 +4252,9 @@ impl ZaloNativeApp {
                 }
                 if let Some(coords) = open_map_target {
                     self.open_map_viewer(coords);
+                }
+                if let Some(is_video) = pending_callback {
+                    self.trigger_call_for_conv(&conv, is_video);
                 }
 
                 if trigger_older_history {
@@ -5424,6 +5628,7 @@ impl ZaloNativeApp {
         pending_delete: &mut Option<ChatMessage>,
         open_lightbox: &mut Option<(String, String, String)>,
         open_map: &mut Option<MapCoords>,
+        pending_callback: &mut Option<bool>,
         to_fetch_media: &mut Vec<String>,
         retry_media: &mut Vec<(String, String, bool)>,
     ) -> Rect {
@@ -5572,6 +5777,71 @@ impl ZaloNativeApp {
                             } else {
                                 ui.label(RichText::new(&m.content).size(13.5).color(content_color));
                             }
+                        } else if m.msg_type == "chat.recommended"
+                            && m.content.starts_with("[Cuộc gọi")
+                        {
+                            let clean_title = m
+                                .content
+                                .trim_start_matches('[')
+                                .trim_end_matches(']')
+                                .trim();
+                            let is_miss = clean_title.to_lowercase().contains("nhỡ");
+                            let is_video = clean_title.to_lowercase().contains("video");
+                            let stripe_col = if is_miss { t.error_fg } else { t.accent };
+                            let card_resp = Frame::new()
+                                .fill(t.card_bg)
+                                .stroke(Stroke::new(1.0_f32, t.border))
+                                .corner_radius(CornerRadius::same(t.widget_radius))
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(300.0);
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(clean_title)
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(if is_miss {
+                                                        t.error_fg
+                                                    } else {
+                                                        content_color
+                                                    }),
+                                            );
+                                            ui.label(
+                                                RichText::new(if is_video {
+                                                    "Cuộc gọi video Zalo"
+                                                } else {
+                                                    "Cuộc gọi thoại Zalo"
+                                                })
+                                                .size(11.0)
+                                                .color(meta_color),
+                                            );
+                                        });
+                                        ui.add_space(8.0);
+                                        if paint_pill_button(
+                                            ui,
+                                            "Gọi lại",
+                                            false,
+                                            CornerRadius::same(9),
+                                            &t,
+                                        )
+                                        .on_hover_text(if is_video {
+                                            "Gọi lại video"
+                                        } else {
+                                            "Gọi lại thoại"
+                                        })
+                                        .clicked()
+                                        {
+                                            *pending_callback = Some(is_video);
+                                        }
+                                    });
+                                });
+                            let cr = card_resp.response.rect;
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(cr.min, Pos2::new(cr.left() + 3.0, cr.bottom())),
+                                CornerRadius::same(1),
+                                stripe_col,
+                            );
                         } else if let Some(coords) =
                             extract_map_coords(&m.msg_type, &m.content, &m.file_url)
                         {
@@ -7796,6 +8066,201 @@ impl ZaloNativeApp {
         }
     }
 
+    fn render_group_call_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.group_call_modal.take() else {
+            return;
+        };
+        let t = self.theme.spec();
+        let mut open = true;
+        let mut start_clicked = false;
+        let mut cancel_clicked = false;
+        let mut queue_avatars: Vec<String> = Vec::new();
+        let is_loading = self.group_members_loading.contains(&modal.conv_id);
+        let load_err = self.group_members_error.get(&modal.conv_id).cloned();
+        let members = self
+            .group_members_cache
+            .get(&modal.conv_id)
+            .map(|(_, arc_m)| Arc::clone(arc_m))
+            .unwrap_or_default();
+
+        egui::Window::new(format!("Gọi nhóm — {}", clamp_ui_text(&modal.conv_name, 36)))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(Vec2::new(430.0, 480.0))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Loại cuộc gọi:").size(12.5).color(t.text_muted));
+                    if paint_pill_button(ui, "Gọi thoại", !modal.is_video, CornerRadius::same(10), &t)
+                        .clicked()
+                    {
+                        modal.is_video = false;
+                    }
+                    if paint_pill_button(ui, "Gọi video", modal.is_video, CornerRadius::same(10), &t)
+                        .clicked()
+                    {
+                        modal.is_video = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let count = modal.selected_uids.len();
+                    ui.label(
+                        RichText::new(format!("Chọn thành viên tham gia (Đã chọn {count}/7):"))
+                            .size(12.0)
+                            .strong()
+                            .color(t.text_primary),
+                    );
+                });
+                ui.add_space(4.0);
+
+                if is_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Đang tải danh sách thành viên...").size(12.0));
+                    });
+                }
+                if let Some(err) = &load_err {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(err).size(11.5).color(t.error_fg));
+                        if !is_loading
+                            && paint_pill_button(ui, "Thử tải lại", false, CornerRadius::same(9), &t)
+                                .clicked()
+                        {
+                            self.group_members_loading.insert(modal.conv_id.clone());
+                            let _ = self.worker.tx.send(UiCommand::LoadGroupMembers {
+                                conv_id: modal.conv_id.clone(),
+                                peer_id: modal.peer_id.clone(),
+                            });
+                        }
+                    });
+                }
+
+                ScrollArea::vertical()
+                    .id_salt(("group-call-member-list", &modal.conv_id))
+                    .max_height(290.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let others: Vec<&GroupMemberItem> = members
+                            .iter()
+                            .filter(|m| !m.uid.is_empty() && m.uid != self.logged_uid)
+                            .collect();
+                        if others.is_empty() && !is_loading {
+                            ui.label(
+                                RichText::new("Chưa có dữ liệu thành viên nhóm.")
+                                    .size(12.0)
+                                    .color(t.text_muted),
+                            );
+                        }
+                        for m in others {
+                            if !m.avatar_url.is_empty()
+                                && !self.avatar_textures.contains_key(&m.avatar_url)
+                                && !self.failed_images.contains(&m.avatar_url)
+                            {
+                                queue_avatars.push(m.avatar_url.clone());
+                            }
+                            let mut checked = modal.selected_uids.contains(&m.uid);
+                            let can_check = checked || modal.selected_uids.len() < 7;
+                            ui.horizontal(|ui| {
+                                ui.add_enabled_ui(can_check, |ui| {
+                                    if ui.checkbox(&mut checked, "").changed() {
+                                        if checked && modal.selected_uids.len() < 7 {
+                                            modal.selected_uids.insert(m.uid.clone());
+                                        } else {
+                                            modal.selected_uids.remove(&m.uid);
+                                        }
+                                    }
+                                });
+                                render_avatar_with_cache(
+                                    ui,
+                                    &self.avatar_textures,
+                                    &m.avatar_url,
+                                    &m.name,
+                                    false,
+                                    26.0,
+                                    None,
+                                );
+                                ui.vertical(|ui| {
+                                    let disp = if m.name.trim().is_empty() {
+                                        m.uid.as_str()
+                                    } else {
+                                        m.name.as_str()
+                                    };
+                                    ui.label(RichText::new(disp).size(12.5).color(t.text_primary));
+                                    if !m.role.is_empty() {
+                                        ui.label(
+                                            RichText::new(&m.role).size(10.5).color(t.accent),
+                                        );
+                                    }
+                                });
+                            });
+                            ui.add_space(3.0);
+                        }
+                    });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let count = modal.selected_uids.len();
+                    if count > 0 {
+                        if paint_gradient_cta_button(
+                            ui,
+                            &format!("Bắt đầu gọi ({count})"),
+                            Vec2::new(138.0, 30.0),
+                            CornerRadius::same(10),
+                            &t,
+                        )
+                        .clicked()
+                        {
+                            start_clicked = true;
+                        }
+                    } else {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(
+                                RichText::new("Bắt đầu gọi (0)")
+                                    .color(t.text_muted)
+                                    .strong(),
+                            )
+                            .fill(t.input_bg),
+                        );
+                    }
+                    if paint_pill_button(ui, "Hủy", false, CornerRadius::same(10), &t).clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+
+        for av in queue_avatars {
+            self.request_image_once(&av, true);
+        }
+        if cancel_clicked {
+            open = false;
+        }
+        if start_clicked {
+            let ordered_ids: Vec<String> = members
+                .iter()
+                .filter(|m| modal.selected_uids.contains(&m.uid))
+                .map(|m| m.uid.clone())
+                .collect();
+            let callee_ids = if ordered_ids.is_empty() {
+                modal.selected_uids.iter().cloned().collect()
+            } else {
+                ordered_ids
+            };
+            let _ = self.worker.tx.send(UiCommand::StartGroupCall {
+                conv_id: modal.conv_id.clone(),
+                peer_id: modal.peer_id.clone(),
+                is_video: modal.is_video,
+                callee_ids,
+            });
+            open = false;
+        }
+        if open {
+            self.group_call_modal = Some(modal);
+        }
+    }
+
     fn render_toast_overlay(&self, ctx: &egui::Context) {
         let Some((text, is_error, _)) = &self.toast else {
             return;
@@ -8284,6 +8749,7 @@ impl eframe::App for ZaloNativeApp {
         let blocking_modal = self.lightbox.is_some()
             || self.map_modal.is_some()
             || self.forward_modal.is_some()
+            || self.group_call_modal.is_some()
             || self.show_accounts_modal
             || self.show_theme_modal;
 
@@ -8332,6 +8798,7 @@ impl eframe::App for ZaloNativeApp {
             || self.show_accounts_modal
             || self.map_modal.is_some()
             || self.forward_modal.is_some()
+            || self.group_call_modal.is_some()
             || self.show_global_search
             || (self.auth_phase == AuthPhase::Authenticated && self.show_chat_search);
         if self.lightbox.is_none()
@@ -8347,6 +8814,8 @@ impl eframe::App for ZaloNativeApp {
                 self.map_search_req_id = self.map_search_req_id.wrapping_add(1);
             } else if self.forward_modal.is_some() {
                 self.forward_modal = None;
+            } else if self.group_call_modal.is_some() {
+                self.group_call_modal = None;
             } else if self.show_global_search {
                 self.show_global_search = false;
             } else {
@@ -8374,6 +8843,9 @@ impl eframe::App for ZaloNativeApp {
         if self.forward_modal.is_some() {
             self.render_forward_modal(ctx);
         }
+        if self.group_call_modal.is_some() {
+            self.render_group_call_modal(ctx);
+        }
         if self.lightbox.is_some() {
             self.render_image_lightbox(ctx);
         }
@@ -8384,6 +8856,10 @@ impl eframe::App for ZaloNativeApp {
             self.render_theme_modal(ctx);
         }
         self.render_toast_overlay(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = self.worker.tx.send(UiCommand::Shutdown);
     }
 }
 
@@ -9415,6 +9891,14 @@ struct ConvListRenderOutput {
     open_info: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct CallHeaderState {
+    can_call: bool,
+    is_group: bool,
+    available: bool,
+    in_call: bool,
+}
+
 struct ChatHeaderActions {
     mobile_sync: bool,
     full_resync: bool,
@@ -9422,6 +9906,8 @@ struct ChatHeaderActions {
     test_notify: bool,
     toggle_search: bool,
     toggle_info: bool,
+    start_audio_call: bool,
+    start_video_call: bool,
     left_rect: Rect,
     right_rect: Rect,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -9927,6 +10413,7 @@ fn render_chat_header_bar(
     sync_status: &str,
     search_open: bool,
     info_open: bool,
+    call_state: CallHeaderState,
     t: ThemeSpec,
 ) -> ChatHeaderActions {
     let mut actions = ChatHeaderActions {
@@ -9936,21 +10423,24 @@ fn render_chat_header_bar(
         test_notify: false,
         toggle_search: false,
         toggle_info: false,
+        start_audio_call: false,
+        start_video_call: false,
         left_rect: Rect::NOTHING,
         right_rect: Rect::NOTHING,
         sync_btn_rect: Rect::NOTHING,
     };
 
+    let compact_pad = if ui.available_width() < 360.0 { 10 } else { 16 };
     let header_frame = Frame::new()
         .fill(t.surface_glass)
-        .inner_margin(Margin::symmetric(16, 10))
+        .inner_margin(Margin::symmetric(compact_pad, 10))
         .show(ui, |ui| {
             let header_w = ui.available_width().max(200.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(header_w, 42.0),
                 Layout::right_to_left(Align::Center),
                 |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = if header_w < 360.0 { 4.0 } else { 6.0 };
                     let mut track_right = |rect: Rect| {
                         actions.right_rect = if actions.right_rect == Rect::NOTHING {
                             rect
@@ -10131,6 +10621,115 @@ fn render_chat_header_bar(
                         track_right(find_btn.rect);
                         if find_btn.clicked() {
                             actions.toggle_search = true;
+                        }
+
+                        if call_state.can_call {
+                            let call_enabled = call_state.available && !call_state.in_call;
+                            let disabled_tip = if !call_state.available {
+                                "Chưa tìm thấy ZaloCall.exe — cài đặt Zalo PC để sử dụng nghe gọi"
+                            } else if call_state.in_call {
+                                "Đang trong cuộc gọi khác"
+                            } else {
+                                ""
+                            };
+                            let audio_tip = if call_enabled {
+                                if call_state.is_group {
+                                    "Gọi thoại nhóm"
+                                } else {
+                                    "Gọi thoại"
+                                }
+                            } else {
+                                disabled_tip
+                            };
+                            let video_tip = if call_enabled {
+                                if call_state.is_group {
+                                    "Gọi video nhóm"
+                                } else {
+                                    "Gọi video"
+                                }
+                            } else {
+                                disabled_tip
+                            };
+                            if header_w >= 540.0 {
+                                let video_btn = ui
+                                    .add_enabled_ui(call_enabled, |ui| {
+                                        paint_pill_button(
+                                            ui,
+                                            "Video",
+                                            false,
+                                            CornerRadius::same(12),
+                                            &t,
+                                        )
+                                    })
+                                    .inner
+                                    .on_hover_text(video_tip)
+                                    .on_disabled_hover_text(video_tip);
+                                track_right(video_btn.rect);
+                                if call_enabled && video_btn.clicked() {
+                                    actions.start_video_call = true;
+                                }
+
+                                let audio_btn = ui
+                                    .add_enabled_ui(call_enabled, |ui| {
+                                        paint_pill_button(
+                                            ui,
+                                            "Gọi",
+                                            false,
+                                            CornerRadius::same(12),
+                                            &t,
+                                        )
+                                    })
+                                    .inner
+                                    .on_hover_text(audio_tip)
+                                    .on_disabled_hover_text(audio_tip);
+                                track_right(audio_btn.rect);
+                                if call_enabled && audio_btn.clicked() {
+                                    actions.start_audio_call = true;
+                                }
+                            } else {
+                                let call_popup_id = ui.make_persistent_id("lvz-header-call-menu");
+                                let call_open = ui.memory(|m| m.is_popup_open(call_popup_id));
+                                let menu_tip = if call_enabled {
+                                    "Gọi thoại hoặc gọi video"
+                                } else {
+                                    disabled_tip
+                                };
+                                let call_label = if header_w < 360.0 { "Gọi" } else { "Gọi ▾" };
+                                let call_btn = ui
+                                    .add_enabled_ui(call_enabled, |ui| {
+                                        paint_pill_button(
+                                            ui,
+                                            call_label,
+                                            call_open,
+                                            CornerRadius::same(12),
+                                            &t,
+                                        )
+                                    })
+                                    .inner
+                                    .on_hover_text(menu_tip)
+                                    .on_disabled_hover_text(menu_tip);
+                                track_right(call_btn.rect);
+                                if call_enabled && call_btn.clicked() {
+                                    ui.memory_mut(|m| m.toggle_popup(call_popup_id));
+                                }
+                                egui::popup::popup_below_widget(
+                                    ui,
+                                    call_popup_id,
+                                    &call_btn,
+                                    egui::PopupCloseBehavior::CloseOnClickOutside,
+                                    |ui| {
+                                        ui.set_min_width(148.0);
+                                        if paint_popup_menu_item(ui, "Gọi thoại", &t).clicked() {
+                                            actions.start_audio_call = true;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                        if paint_popup_menu_item(ui, "Gọi video", &t).clicked() {
+                                            actions.start_video_call = true;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    },
+                                );
+                            }
                         }
                     }
 
@@ -10344,6 +10943,7 @@ mod tests {
                             "Realtime + Đã đồng bộ",
                             false,
                             false,
+                            CallHeaderState::default(),
                             t,
                         );
                         header_left = actions.left_rect;
@@ -10450,6 +11050,7 @@ mod tests {
                         "Realtime + Đã đồng bộ",
                         false,
                         true,
+                        CallHeaderState::default(),
                         t,
                     );
                     header_left = actions.left_rect;
@@ -10826,6 +11427,7 @@ mod tests {
                                     "Đang đồng bộ 120 tin",
                                     true,
                                     true,
+                                    CallHeaderState::default(),
                                     t,
                                 );
                                 header_left = actions.left_rect;
@@ -10910,6 +11512,7 @@ mod tests {
                         "Realtime + Đã đồng bộ",
                         false,
                         false,
+                        CallHeaderState::default(),
                         t,
                     );
                     sync_pos = actions.sync_btn_rect.center();
@@ -10936,6 +11539,7 @@ mod tests {
                         "Realtime + Đã đồng bộ",
                         false,
                         false,
+                        CallHeaderState::default(),
                         t,
                     );
                 });
@@ -10966,6 +11570,7 @@ mod tests {
                         "Realtime + Đã đồng bộ",
                         false,
                         false,
+                        CallHeaderState::default(),
                         t,
                     );
                 });
@@ -10996,6 +11601,7 @@ mod tests {
                         "Realtime + Đã đồng bộ",
                         false,
                         false,
+                        CallHeaderState::default(),
                         t,
                     );
                 });
@@ -11020,6 +11626,7 @@ mod tests {
                         "Realtime + Đã đồng bộ",
                         false,
                         false,
+                        CallHeaderState::default(),
                         t,
                     );
                 });
@@ -11321,6 +11928,7 @@ mod tests {
                                     "Realtime + Đã đồng bộ",
                                     false,
                                     false,
+                                    CallHeaderState::default(),
                                     t,
                                 );
                                 let canvas = ui.available_rect_before_wrap();
@@ -12037,5 +12645,76 @@ mod tests {
             Vec2::new(800.0, 600.0),
         );
         assert_eq!(clamped_zoomed, Vec2::new(448.0, -348.0));
+    }
+
+    #[test]
+    fn header_with_call_buttons_never_overlaps_on_wide_and_narrow_widths() {
+        let convs = sample_conversations();
+        let long_conv = Conversation {
+            id: convs[0].id.clone(),
+            peer_id: convs[0].peer_id.clone(),
+            name: "Nguyễn Trần Hoàng Minh Khang Long Tên Rất Dài Để Kiểm Tra Truncate".to_string(),
+            is_group: false,
+            is_pinned: false,
+            last_message: String::new(),
+            last_ts: 0,
+            unread_count: 0,
+            avatar_url: String::new(),
+        };
+        let avatar_textures = HashMap::new();
+        let t = ThemePreset::PastelAura.spec();
+        let call_state = CallHeaderState {
+            can_call: true,
+            is_group: false,
+            available: true,
+            in_call: false,
+        };
+
+        for win_w in [720.0_f32, 480.0, 340.0] {
+            let ctx = egui::Context::default();
+            install_system_fonts(&ctx, false, false);
+            let mut left_rect = Rect::NOTHING;
+            let mut right_rect = Rect::NOTHING;
+            let mut central_rect = Rect::NOTHING;
+            for _ in 0..2 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(win_w, 400.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let cp = egui::CentralPanel::default().show(ctx, |ui| {
+                            let actions = render_chat_header_bar(
+                                ui,
+                                Some(&long_conv),
+                                &avatar_textures,
+                                55.0,
+                                &WsStatus::Connected,
+                                "Realtime + Đã đồng bộ",
+                                false,
+                                false,
+                                call_state,
+                                t,
+                            );
+                            left_rect = actions.left_rect;
+                            right_rect = actions.right_rect;
+                        });
+                        central_rect = cp.response.rect;
+                    },
+                );
+            }
+            assert!(
+                left_rect.max.x <= right_rect.min.x + 1.0,
+                "w={win_w}: left ({left_rect:?}) overlapped right ({right_rect:?})"
+            );
+            assert!(
+                left_rect.width() >= 48.0,
+                "w={win_w}: title squeezed below 48px: {left_rect:?}"
+            );
+            assert!(
+                right_rect.max.x <= central_rect.max.x + 1.0,
+                "w={win_w}: right controls clipped past panel: right={right_rect:?} panel={central_rect:?}"
+            );
+        }
     }
 }

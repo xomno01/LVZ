@@ -331,6 +331,19 @@ pub enum UiCommand {
         lon: f64,
         label: String,
     },
+    StartCall {
+        conv_id: String,
+        peer_id: String,
+        is_video: bool,
+    },
+    StartGroupCall {
+        conv_id: String,
+        peer_id: String,
+        is_video: bool,
+        callee_ids: Vec<String>,
+    },
+    EndCall,
+    Shutdown,
     Logout,
 }
 
@@ -473,6 +486,11 @@ pub enum AppEvent {
     ToastNotice {
         message: String,
         is_error: bool,
+    },
+    CallStatusChanged {
+        available: bool,
+        in_call: bool,
+        summary: String,
     },
     WsStatusChanged(WsStatus),
     LoggedOut,

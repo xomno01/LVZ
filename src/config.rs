@@ -24,6 +24,11 @@ pub const DEFAULT_MEDIA_STORE_SEND2ME_DOMAIN: &str = "https://tt-files-wpa.chat.
 pub const DEFAULT_LABEL_DOMAIN: &str = "https://tt-convers-wpa.chat.zalo.me";
 pub const DEFAULT_REACTION_DOMAIN: &str = "https://tt-reaction-wpa.chat.zalo.me";
 pub const DEFAULT_STICKER_DOMAIN: &str = "https://tt-sticker-wpa.chat.zalo.me";
+pub const DEFAULT_VOICE_CALL_DOMAIN: &str = "https://voicecall-wpa.chat.zalo.me";
+
+/// Verified 16-byte AES-128-CBC key (`ZPC_SECRET_VALUES.callV2TransportAesKey`)
+/// used to encrypt/decrypt `call-v2` Named Pipe payloads with `ZaloCall.exe`.
+pub const CALL_V2_TRANSPORT_AES_KEY_B64: &str = "yjAF9oqMWl6XfXYJn9mA7w==";
 
 /// Verified 32-byte ASCII AES-256-CBC key (`ZPC_SECRET_VALUES.paramCipherKey`)
 /// used to derive `zcid` for login/QR requests (`ParamsEncryptor`).
@@ -36,7 +41,7 @@ pub const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.11.20 Chrome/150.0.0.0 Safari/537.36";
 
 pub const LVZ_PUBLIC_USER_AGENT: &str =
-    "LVZ/0.9.0 (Native Windows Desktop Client; +https://github.com/xomno01/LVZ)";
+    "LVZ/0.10.0 (Native Windows Desktop Client; +https://github.com/xomno01/LVZ)";
 
 /// Verified WebSocket command IDs (`L.k` in `default-login-main-startup-shared-worker`).
 pub mod ws_cmd {
@@ -66,6 +71,7 @@ pub mod ws_cmd {
     pub const CTRL_PUSH_CTRL: u16 = 601;
     pub const CTRL_ACTION: u16 = 602;
     pub const CTRL_PULL_CTRL: u16 = 603;
+    pub const CTRL_PULL_VOIP: u16 = 604;
     pub const CTRL_PULL_REACT: u16 = 610;
     pub const CTRL_PULL_REACT_BIG_GR: u16 = 611;
     pub const CTRL_PUSH_REACT: u16 = 612;

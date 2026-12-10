@@ -1,6 +1,7 @@
 //! Entry point for LVZ (Ultra-lightweight native Rust Zalo PC client).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod call_bridge;
 mod config;
 mod crypto;
 mod map_view;

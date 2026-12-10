@@ -709,6 +709,36 @@ impl Storage {
             .ok()
     }
 
+    pub fn get_user_name_and_avatar(&self, uid: &str) -> (String, String) {
+        let u = uid.trim();
+        if u.is_empty() {
+            return (String::new(), String::new());
+        }
+        if let Ok((n, avt)) = self.conn.query_row::<(String, String), _, _>(
+            "SELECT name, avatar_url FROM user_profiles WHERE uid = ?1 LIMIT 1",
+            params![u],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ) {
+            let name = if n.trim().is_empty() || n.trim() == u {
+                String::new()
+            } else {
+                n.trim().to_string()
+            };
+            if !name.is_empty() || !avt.trim().is_empty() {
+                return (name, avt.trim().to_string());
+            }
+        }
+        if let Some(conv) = self.get_conversation(u) {
+            let name = if conv.name.trim().is_empty() || conv.name.trim() == u {
+                String::new()
+            } else {
+                conv.name.trim().to_string()
+            };
+            return (name, conv.avatar_url.trim().to_string());
+        }
+        (String::new(), String::new())
+    }
+
     pub fn backfill_missing_sender_names(&self) -> usize {
         self.conn
             .execute(

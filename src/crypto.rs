@@ -31,7 +31,7 @@ const ZERO_IV: [u8; 16] = [0u8; 16];
 /// Hard upper bound on inflated WebSocket frame payloads (32 MiB) to stop decompression bombs.
 pub const MAX_WS_INFLATE: usize = 32 * 1024 * 1024;
 
-fn aes_cbc_encrypt(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn aes_cbc_encrypt(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
     let pos = plaintext.len();
     let mut buf = Vec::with_capacity(pos + 16);
     buf.extend_from_slice(plaintext);
@@ -55,7 +55,7 @@ fn aes_cbc_encrypt(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
     Ok(ct.to_vec())
 }
 
-fn aes_cbc_decrypt(key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn aes_cbc_decrypt(key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, String> {
     let mut buf = ciphertext.to_vec();
     let plain = match key.len() {
         16 => Aes128CbcDec::new_from_slices(key, &ZERO_IV)

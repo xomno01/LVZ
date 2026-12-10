@@ -9,13 +9,17 @@
 //!   quote/reply, reaction, undo/recall, typing, and seen status
 //! - WebSocket realtime + `qCmds` & `ctrl_qCmds` offline queue pull + OS notification events
 
+use crate::call_bridge::{
+    build_init_payload, build_make_call_payload, build_voicecall_signal_request,
+    prepare_voip_control_payload, CallBridge, CallBridgeEvent, CallPartner, GroupCallInfo,
+};
 use crate::config::{
     ws_cmd::{self, NONE_IDS_QUEUES},
     ws_sub, API_TYPE, API_VERSION, AUTH_DOMAIN, DEFAULT_CHAT_DOMAIN, DEFAULT_CONVERSATION_DOMAIN,
     DEFAULT_FILE_DOMAIN, DEFAULT_FRIEND_DOMAIN, DEFAULT_GROUP_CLOUD_DOMAIN, DEFAULT_GROUP_DOMAIN,
     DEFAULT_LABEL_DOMAIN, DEFAULT_MEDIA_STORE_DOMAIN, DEFAULT_MEDIA_STORE_SEND2ME_DOMAIN,
-    DEFAULT_PROFILE_DOMAIN, DEFAULT_REACTION_DOMAIN, DEFAULT_STICKER_DOMAIN, LVZ_PUBLIC_USER_AGENT,
-    USER_AGENT,
+    DEFAULT_PROFILE_DOMAIN, DEFAULT_REACTION_DOMAIN, DEFAULT_STICKER_DOMAIN,
+    DEFAULT_VOICE_CALL_DOMAIN, LVZ_PUBLIC_USER_AGENT, USER_AGENT,
 };
 use crate::crypto::{
     random_hex, session_decode_aes, session_encode_aes, ws_build_frame,
@@ -1492,6 +1496,7 @@ struct WorkerCtx {
     session_epoch: Arc<AtomicU64>,
     sync_in_flight: Arc<AtomicBool>,
     in_offline_retry: bool,
+    call_bridge: CallBridge,
 }
 
 enum WsControlCmd {
@@ -1554,6 +1559,17 @@ impl WorkerCtx {
     fn cancel_active_mobile_sync_flag(&mut self) {
         if let Some(active) = self.mobile_sync.take() {
             active.cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    fn update_call_bridge_init(&mut self) {
+        if let Some(sess) = &self.session {
+            let init_payload = build_init_payload(sess, &Storage::data_dir(), "init");
+            self.call_bridge.set_init_payload(init_payload);
+            if self.call_bridge.is_running() {
+                let upd = build_init_payload(sess, &Storage::data_dir(), "updateLocal");
+                let _ = self.call_bridge.send_if_running(upd);
+            }
         }
     }
 
@@ -1686,6 +1702,9 @@ async fn worker_main(
 
     let _ = std::fs::write(log_file_path(), "");
 
+    let (call_ev_tx, mut call_ev_rx) = mpsc::unbounded_channel::<CallBridgeEvent>();
+    let call_bridge = CallBridge::new(call_ev_tx);
+
     let mut ctx = WorkerCtx {
         http,
         safe_public_http,
@@ -1711,9 +1730,19 @@ async fn worker_main(
         session_epoch: Arc::new(AtomicU64::new(1)),
         sync_in_flight: Arc::new(AtomicBool::new(false)),
         in_offline_retry: false,
+        call_bridge,
     };
 
-    ctx.log(format!("[BOOT] LVZ initialized (imei={})", ctx.imei));
+    ctx.log(format!(
+        "[BOOT] LVZ initialized (imei={}, call_available={})",
+        ctx.imei,
+        ctx.call_bridge.is_available()
+    ));
+    ctx.emit(AppEvent::CallStatusChanged {
+        available: ctx.call_bridge.is_available(),
+        in_call: false,
+        summary: String::new(),
+    });
 
     // Startup LRU pruning of avatars disk cache (keeps cache <= 120 MB).
     {
@@ -2281,10 +2310,32 @@ async fn worker_main(
                             });
                         }
                     }
+                    UiCommand::StartCall { conv_id, peer_id, is_video } => {
+                        handle_start_call(&mut ctx, &conv_id, &peer_id, is_video);
+                    }
+                    UiCommand::StartGroupCall { conv_id, peer_id, is_video, callee_ids } => {
+                        handle_start_group_call(&mut ctx, &conv_id, &peer_id, is_video, &callee_ids);
+                    }
+                    UiCommand::EndCall => {
+                        let _ = ctx.call_bridge.send_if_running(json!({
+                            "type": "request",
+                            "command": "endCall",
+                            "data": null,
+                        }));
+                    }
+                    UiCommand::Shutdown => {
+                        ctx.in_offline_retry = false;
+                        ctx.cancel_qr();
+                        ctx.cancel_ws();
+                        ctx.cancel_active_mobile_sync_flag();
+                        ctx.call_bridge.shutdown();
+                        break;
+                    }
                     UiCommand::Logout => {
                         ctx.in_offline_retry = false;
                         ctx.cancel_qr();
                         ctx.cancel_ws();
+                        ctx.call_bridge.shutdown();
                         ctx.session = None;
                         if let Ok(mut active) = ctx.active_conv_id.lock() {
                             *active = None;
@@ -2293,6 +2344,11 @@ async fn worker_main(
                         if let Ok(mut st) = ctx.storage.lock() {
                             let _ = st.clear_account_data();
                         }
+                        ctx.emit(AppEvent::CallStatusChanged {
+                            available: ctx.call_bridge.is_available(),
+                            in_call: false,
+                            summary: String::new(),
+                        });
                         ctx.emit(AppEvent::WsStatusChanged(WsStatus::Disconnected));
                         ctx.emit(AppEvent::MobileSyncProgress {
                             active: false,
@@ -2302,6 +2358,9 @@ async fn worker_main(
                         start_qr_flow(&mut ctx, &internal_tx).await;
                     }
                 }
+            }
+            Some(call_ev) = call_ev_rx.recv() => {
+                handle_call_bridge_event(&mut ctx, &internal_tx, call_ev);
             }
             Some(imsg) = internal_rx.recv() => {
                 match imsg {
@@ -2319,6 +2378,7 @@ async fn worker_main(
                                     s.self_avatar_url = avatar_url;
                                 }
                             }
+                            ctx.update_call_bridge_init();
                         }
                     }
                     InternalMsg::AutoRetrySessionLogin { attempt, epoch } => {
@@ -2497,11 +2557,26 @@ async fn worker_main(
                             ctx.mobile_sync = None;
                         }
                     }
+                    InternalMsg::VoipControlReceived { ctrl, epoch } => {
+                        if ctx.current_epoch() == epoch && ctx.session.is_some() {
+                            handle_incoming_voip_control(&mut ctx, &ctrl);
+                        }
+                    }
+                    InternalMsg::CallRecvSignal { command, data, epoch } => {
+                        if ctx.current_epoch() == epoch {
+                            let _ = ctx.call_bridge.send_if_running(json!({
+                                "type": "recvSignal",
+                                "command": command,
+                                "data": data,
+                            }));
+                        }
+                    }
                 }
             }
             else => break,
         }
     }
+    ctx.call_bridge.shutdown();
 }
 
 enum InternalMsg {
@@ -2544,6 +2619,536 @@ enum InternalMsg {
     },
     MobileSyncBackupReady(SyncMsgInfo),
     MobileSyncFinished(String),
+    VoipControlReceived {
+        ctrl: Value,
+        epoch: u64,
+    },
+    CallRecvSignal {
+        command: i64,
+        data: Value,
+        epoch: u64,
+    },
+}
+
+fn handle_start_call(ctx: &mut WorkerCtx, conv_id: &str, peer_id: &str, is_video: bool) {
+    let Some(sess) = ctx.session.clone() else {
+        ctx.emit(AppEvent::ToastNotice {
+            message: "Cần đăng nhập trước khi gọi điện.".to_string(),
+            is_error: true,
+        });
+        return;
+    };
+    let peer_clean = peer_id.trim();
+    if peer_clean.is_empty() || peer_clean == sess.uid || (!sess.send2me_id.is_empty() && peer_clean == sess.send2me_id) {
+        ctx.emit(AppEvent::ToastNotice {
+            message: "Không thể gọi cho cuộc trò chuyện này.".to_string(),
+            is_error: true,
+        });
+        return;
+    }
+    if ctx.call_bridge.in_call() {
+        ctx.emit(AppEvent::ToastNotice {
+            message: "Đang trong một cuộc gọi khác.".to_string(),
+            is_error: true,
+        });
+        return;
+    }
+
+    let (partner_name, partner_avatar) = ctx
+        .storage
+        .lock()
+        .ok()
+        .map(|st| {
+            let conv_opt = st.get_conversation(conv_id);
+            let (pname, pavt) = st.get_user_name_and_avatar(peer_clean);
+            let name = conv_opt
+                .as_ref()
+                .map(|c| c.name.trim())
+                .filter(|n| !n.is_empty() && *n != peer_clean)
+                .map(str::to_string)
+                .or(if pname.is_empty() { None } else { Some(pname) })
+                .unwrap_or_else(|| peer_clean.to_string());
+            let avt = conv_opt
+                .as_ref()
+                .map(|c| c.avatar_url.trim())
+                .filter(|a| !a.is_empty())
+                .map(str::to_string)
+                .unwrap_or(pavt);
+            (name, avt)
+        })
+        .unwrap_or_else(|| (peer_clean.to_string(), String::new()));
+
+    ctx.update_call_bridge_init();
+    let partner = CallPartner {
+        id: peer_clean.to_string(),
+        avatar: partner_avatar,
+        name: partner_name.clone(),
+    };
+    let payload = build_make_call_payload(&[partner], false, is_video, None);
+    if let Err(err) = ctx.call_bridge.send_and_start(payload) {
+        ctx.log(format!("[CALL] StartCall error: {err}"));
+        ctx.emit(AppEvent::ToastNotice {
+            message: err,
+            is_error: true,
+        });
+    } else {
+        ctx.log(format!(
+            "[CALL] Initiating 1-1 {} call to {} ({})",
+            if is_video { "video" } else { "audio" },
+            partner_name,
+            peer_clean
+        ));
+    }
+}
+
+fn handle_start_group_call(
+    ctx: &mut WorkerCtx,
+    conv_id: &str,
+    peer_id: &str,
+    is_video: bool,
+    callee_ids: &[String],
+) {
+    let Some(sess) = ctx.session.clone() else {
+        ctx.emit(AppEvent::ToastNotice {
+            message: "Cần đăng nhập trước khi gọi nhóm.".to_string(),
+            is_error: true,
+        });
+        return;
+    };
+    if ctx.call_bridge.in_call() {
+        ctx.emit(AppEvent::ToastNotice {
+            message: "Đang trong một cuộc gọi khác.".to_string(),
+            is_error: true,
+        });
+        return;
+    }
+
+    let mut seen = HashSet::new();
+    let mut chosen = Vec::new();
+    for uid in callee_ids {
+        let u = uid.trim();
+        if u.is_empty() || u == sess.uid || !seen.insert(u.to_string()) {
+            continue;
+        }
+        chosen.push(u.to_string());
+        if chosen.len() >= 7 {
+            break;
+        }
+    }
+    if chosen.is_empty() {
+        ctx.emit(AppEvent::ToastNotice {
+            message: "Hãy chọn ít nhất 1 thành viên để gọi nhóm.".to_string(),
+            is_error: true,
+        });
+        return;
+    }
+
+    let raw_gid = peer_id.trim().trim_start_matches('g').to_string();
+    let (group_name, group_avatar, partners) = ctx
+        .storage
+        .lock()
+        .ok()
+        .map(|st| {
+            let conv_opt = st.get_conversation(conv_id);
+            let gname = conv_opt
+                .as_ref()
+                .map(|c| c.name.trim())
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| raw_gid.clone());
+            let gavt = conv_opt
+                .as_ref()
+                .map(|c| c.avatar_url.trim().to_string())
+                .unwrap_or_default();
+            let list = chosen
+                .iter()
+                .map(|uid| {
+                    let (uname, uavt) = st.get_user_name_and_avatar(uid);
+                    CallPartner {
+                        id: uid.clone(),
+                        avatar: uavt,
+                        name: if uname.is_empty() { uid.clone() } else { uname },
+                    }
+                })
+                .collect::<Vec<_>>();
+            (gname, gavt, list)
+        })
+        .unwrap_or_else(|| {
+            let list = chosen
+                .iter()
+                .map(|uid| CallPartner {
+                    id: uid.clone(),
+                    avatar: String::new(),
+                    name: uid.clone(),
+                })
+                .collect();
+            (raw_gid.clone(), String::new(), list)
+        });
+
+    let group_info = GroupCallInfo {
+        id: raw_gid,
+        name: group_name.clone(),
+        avatar: group_avatar,
+        max_users: 8,
+    };
+
+    ctx.update_call_bridge_init();
+    let payload = build_make_call_payload(&partners, true, is_video, Some(&group_info));
+    if let Err(err) = ctx.call_bridge.send_and_start(payload) {
+        ctx.log(format!("[CALL] StartGroupCall error: {err}"));
+        ctx.emit(AppEvent::ToastNotice {
+            message: err,
+            is_error: true,
+        });
+    } else {
+        ctx.log(format!(
+            "[CALL] Initiating group {} call to {} ({} members)",
+            if is_video { "video" } else { "audio" },
+            group_name,
+            partners.len()
+        ));
+    }
+}
+
+fn handle_incoming_voip_control(ctx: &mut WorkerCtx, ctrl: &Value) {
+    let Some(wire_msg) = prepare_voip_control_payload(ctrl, ctx.call_bridge.in_call(), now_ms()) else {
+        return;
+    };
+    let act = wire_msg["data"]["act"].as_str().unwrap_or("").to_string();
+    let is_incoming_req = act == "request" || act == "group_request";
+    if is_incoming_req {
+        let inner = &wire_msg["data"]["data"];
+        let caller_uid = inner
+            .get("uidN")
+            .or_else(|| inner.get("callerId"))
+            .or_else(|| inner.get("userId"))
+            .map(val_to_str)
+            .unwrap_or_default();
+        let caller_name = ctx
+            .storage
+            .lock()
+            .ok()
+            .and_then(|st| st.get_user_name(&caller_uid))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                inner
+                    .get("dName")
+                    .or_else(|| inner.get("name"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_else(|| {
+                if caller_uid.is_empty() {
+                    "Liên hệ Zalo".to_string()
+                } else {
+                    caller_uid.clone()
+                }
+            });
+        let call_type = inner
+            .get("callType")
+            .or_else(|| inner.get("type"))
+            .and_then(val_to_i64)
+            .unwrap_or(0);
+        let is_video = matches!(call_type, 3 | 6);
+        let is_group = act == "group_request" || matches!(call_type, 5 | 6);
+        let body = match (is_group, is_video) {
+            (true, true) => format!("{caller_name} đang gọi video nhóm cho bạn"),
+            (true, false) => format!("{caller_name} đang gọi thoại nhóm cho bạn"),
+            (false, true) => format!("{caller_name} đang gọi video cho bạn"),
+            (false, false) => format!("{caller_name} đang gọi thoại cho bạn"),
+        };
+        ctx.emit(AppEvent::NotifyUser {
+            title: "Cuộc gọi Zalo đến".to_string(),
+            body,
+        });
+    }
+
+    ctx.update_call_bridge_init();
+    if let Err(err) = ctx.call_bridge.send_and_start(wire_msg) {
+        ctx.log(format!("[CALL] Incoming VoIP control failed ({act}): {err}"));
+        if is_incoming_req {
+            ctx.emit(AppEvent::ToastNotice {
+                message: err,
+                is_error: true,
+            });
+        }
+    }
+}
+
+fn handle_call_bridge_event(
+    ctx: &mut WorkerCtx,
+    internal_tx: &mpsc::UnboundedSender<InternalMsg>,
+    ev: CallBridgeEvent,
+) {
+    match ev {
+        CallBridgeEvent::NativeReady => {
+            ctx.log("[CALL] ZaloCall.exe native-ready");
+        }
+        CallBridgeEvent::DeviceListReceived(dev) => {
+            let mic = dev
+                .get("defaultAudInputDevice")
+                .and_then(|d| d.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("none");
+            let spk = dev
+                .get("defaultAudOutputDevice")
+                .and_then(|d| d.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("none");
+            let cam = dev
+                .get("defaultVidDevice")
+                .and_then(|d| d.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("none");
+            ctx.log(format!("[CALL] Devices: mic='{mic}', spk='{spk}', cam='{cam}'"));
+        }
+        CallBridgeEvent::Log(line) => {
+            ctx.log(line);
+        }
+        CallBridgeEvent::CallStateChanged { in_call, raw_state } => {
+            ctx.call_bridge.set_in_call(in_call);
+            let summary = if in_call {
+                match raw_state.as_str() {
+                    "calling" | "dialing" => "Đang đổ chuông...".to_string(),
+                    "ringing" | "incoming" => "Có cuộc gọi đến...".to_string(),
+                    _ => format!("Đang trong cuộc gọi ({raw_state})"),
+                }
+            } else {
+                String::new()
+            };
+            ctx.emit(AppEvent::CallStatusChanged {
+                available: ctx.call_bridge.is_available(),
+                in_call,
+                summary,
+            });
+        }
+        CallBridgeEvent::SendSignal { command, data } => {
+            if let Some(sess) = ctx.session.clone() {
+                let deps = ctx.deps();
+                let itx = internal_tx.clone();
+                tokio::spawn(async move {
+                    execute_voicecall_signal(deps, sess, itx, command, data).await;
+                });
+            } else {
+                ctx.log(format!("[CALL] Dropped sendSignal cmd={command}: logged out"));
+            }
+        }
+        CallBridgeEvent::Request { command, data } => match command.as_str() {
+            "getAliasName" => {
+                let noised_id = data.get("noisedId").map(val_to_str).unwrap_or_default();
+                let alias_name = ctx
+                    .storage
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.get_user_name(&noised_id))
+                    .unwrap_or_default();
+                let _ = ctx.call_bridge.send_if_running(json!({
+                    "type": "response",
+                    "command": "getAliasName",
+                    "data": {
+                        "noisedId": noised_id,
+                        "aliasName": alias_name,
+                    }
+                }));
+            }
+            "serverTime" => {
+                let _ = ctx.call_bridge.send_if_running(json!({
+                    "type": "response",
+                    "command": "serverTime",
+                    "data": {
+                        "timestamp": now_ms(),
+                    }
+                }));
+            }
+            "popup" => {
+                let header = data.get("header").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let content = data.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let msg = match (header.is_empty(), content.is_empty()) {
+                    (false, false) => format!("{header}: {content}"),
+                    (false, true) => header.to_string(),
+                    (true, false) => content.to_string(),
+                    (true, true) => "Thông báo cuộc gọi từ ZaloCall".to_string(),
+                };
+                ctx.emit(AppEvent::ToastNotice {
+                    message: msg,
+                    is_error: false,
+                });
+            }
+            "addUser" | "addFriend" => {
+                let _ = ctx.call_bridge.send_if_running(json!({
+                    "type": "response",
+                    "command": "addUser",
+                    "data": {
+                        "groupId": Value::Null,
+                        "calleeIds": [],
+                    }
+                }));
+                ctx.emit(AppEvent::ToastNotice {
+                    message: "Hãy chọn thành viên từ hộp thoại Gọi nhóm trong LVZ.".to_string(),
+                    is_error: false,
+                });
+            }
+            other => {
+                ctx.log(format!("[CALL] ZaloCall request: {other}"));
+            }
+        },
+        CallBridgeEvent::Exited { reason } => {
+            ctx.call_bridge.set_in_call(false);
+            ctx.log(format!("[CALL] ZaloCall.exe exited ({reason})"));
+            ctx.emit(AppEvent::CallStatusChanged {
+                available: ctx.call_bridge.is_available(),
+                in_call: false,
+                summary: String::new(),
+            });
+        }
+    }
+}
+
+async fn execute_voicecall_signal(
+    deps: WorkerDeps,
+    session: SessionInfo,
+    internal_tx: mpsc::UnboundedSender<InternalMsg>,
+    command: i64,
+    data: Value,
+) {
+    let (path, payload) = match build_voicecall_signal_request(command, &data, &session.imei) {
+        Ok(v) => v,
+        Err(e) => {
+            deps.log(format!("[CALL] sendSignal cmd={command} skipped: {e}"));
+            return;
+        }
+    };
+    let enc = match session_encode_aes(&session.zpw_enk, &payload.to_string()) {
+        Ok(e) => e,
+        Err(e) => {
+            deps.log(format!("[CALL] sendSignal cmd={command} encrypt err: {e}"));
+            return;
+        }
+    };
+    let domain = session.domain_for("voice_call", DEFAULT_VOICE_CALL_DOMAIN);
+    let url = format!("{domain}{path}");
+    let retry_delays_ms: &[u64] = if command == 406 {
+        &[0, 2000, 5000, 10000]
+    } else {
+        &[0]
+    };
+
+    let mut last_err = String::new();
+    for (idx, delay_ms) in retry_delays_ms.iter().enumerate() {
+        if *delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(*delay_ms)).await;
+        }
+        if !deps.is_current_session() {
+            return;
+        }
+
+        let resp_res = deps
+            .http
+            .get(&url)
+            .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+            .query(&[
+                ("zpw_ver", API_VERSION.to_string()),
+                ("zpw_type", API_TYPE.to_string()),
+                ("params", enc.clone()),
+            ])
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await;
+
+        let resp = match resp_res {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("HTTP error: {e}");
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            last_err = format!("HTTP {}", resp.status());
+            if command == 406 && idx + 1 < retry_delays_ms.len() {
+                continue;
+            }
+            break;
+        }
+        let body = match resp.text().await {
+            Ok(b) => b,
+            Err(e) => {
+                last_err = format!("Read error: {e}");
+                continue;
+            }
+        };
+        let root: Value = match serde_json::from_str(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = format!("JSON error: {e}");
+                break;
+            }
+        };
+        let outer_ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
+        if outer_ec != 0 {
+            let em = root
+                .get("error_message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            last_err = format!("outer error_code={outer_ec} {em}").trim().to_string();
+            if command == 406 && (outer_ec == 112 || outer_ec == -112) && idx + 1 < retry_delays_ms.len() {
+                continue;
+            }
+            break;
+        }
+
+        let resp_data = match root.get("data") {
+            Some(Value::String(enc_s)) if !enc_s.trim().is_empty() => {
+                let dec = match session_decode_aes(&session.zpw_enk, enc_s) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        last_err = format!("Decrypt error: {e}");
+                        break;
+                    }
+                };
+                let inner: Value = match serde_json::from_str(&dec) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        last_err = format!("Inner JSON error: {e}");
+                        break;
+                    }
+                };
+                let inner_ec = inner.get("error_code").and_then(val_to_i64).unwrap_or(0);
+                if inner_ec != 0 {
+                    let em = inner
+                        .get("error_message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    last_err = format!("error_code={inner_ec} {em}").trim().to_string();
+                    if command == 406 && (inner_ec == 112 || inner_ec == -112) && idx + 1 < retry_delays_ms.len() {
+                        continue;
+                    }
+                    break;
+                }
+                inner.get("data").cloned().unwrap_or(Value::Null)
+            }
+            Some(other) => other.clone(),
+            None => Value::Null,
+        };
+
+        if deps.is_current_session() {
+            deps.log(format!("[CALL] sendSignal cmd={command} ({path}) ok"));
+            let _ = internal_tx.send(InternalMsg::CallRecvSignal {
+                command,
+                data: resp_data,
+                epoch: deps.captured_epoch,
+            });
+        }
+        return;
+    }
+
+    deps.log(format!("[CALL] sendSignal cmd={command} ({path}) failed: {last_err}"));
+    if matches!(command, 401 | 416 | 12433 | 12434) && deps.is_current_session() {
+        deps.emit_if_current(AppEvent::ToastNotice {
+            message: format!("Không gửi được tín hiệu cuộc gọi ({last_err})."),
+            is_error: true,
+        });
+    }
 }
 
 fn spawn_image_fetch(deps: &WorkerDeps, url: String, is_avatar: bool) {
@@ -3722,6 +4327,12 @@ async fn activate_session(
     }
 
     ctx.session = Some(session.clone());
+    ctx.update_call_bridge_init();
+    ctx.emit(AppEvent::CallStatusChanged {
+        available: ctx.call_bridge.is_available(),
+        in_call: ctx.call_bridge.in_call(),
+        summary: String::new(),
+    });
 
     let (ws_cancel_tx, ws_cancel_rx) = oneshot::channel();
     ctx.ws_cancel = Some(ws_cancel_tx);
@@ -9622,7 +10233,8 @@ async fn run_ws_loop(
                                         || cmd == ws_cmd::CTRL_PULL_REACT_BIG_GR
                                         || cmd == ws_cmd::CTRL_PUSH_CLEAR_REACT
                                         || cmd == ws_cmd::CTRL_PUSH_CTRL
-                                        || cmd == ws_cmd::CTRL_PULL_CTRL;
+                                        || cmd == ws_cmd::CTRL_PULL_CTRL
+                                        || cmd == ws_cmd::CTRL_PULL_VOIP;
 
                                     if is_ctrl {
                                         let meta = process_control_frame(
@@ -9888,6 +10500,13 @@ fn process_control_frame(
     let inner = decode_inner_envelope(session, outer);
     let root = inner.get("data").unwrap_or(&inner);
 
+    if root.get("act_type").and_then(|v| v.as_str()) == Some("voip") && root.get("controls").is_none() {
+        let _ = internal_tx.send(InternalMsg::VoipControlReceived {
+            ctrl: root.clone(),
+            epoch: captured_epoch,
+        });
+    }
+
     let clear_entries = parse_clear_unreads_entries(root);
     if !clear_entries.is_empty() && is_current() {
         if let Ok(mut st) = storage.lock() {
@@ -10003,6 +10622,27 @@ fn process_control_frame(
                 Some(other) => other.clone(),
                 None => content_val.clone(),
             };
+
+            if act_type == "voip" {
+                let mut ctrl_obj = match content_val.clone() {
+                    Value::Object(m) => m,
+                    _ => serde_json::Map::new(),
+                };
+                ctrl_obj
+                    .entry("act".to_string())
+                    .or_insert_with(|| Value::String(act.to_string()));
+                ctrl_obj
+                    .entry("act_type".to_string())
+                    .or_insert_with(|| Value::String("voip".to_string()));
+                if !data_obj.is_null() {
+                    ctrl_obj.insert("data".to_string(), data_obj.clone());
+                }
+                let _ = internal_tx.send(InternalMsg::VoipControlReceived {
+                    ctrl: Value::Object(ctrl_obj),
+                    epoch: captured_epoch,
+                });
+                continue;
+            }
 
             if act == "transfer_after_login" {
                 transfer_signal_seen = true;
@@ -10810,11 +11450,7 @@ fn parse_rich_content(
         "chat.recommended" => {
             let action = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
             if action.contains("call") {
-                if action.contains("miss") {
-                    "[Cuộc gọi nhỡ]".to_string()
-                } else {
-                    "[Cuộc gọi]".to_string()
-                }
+                format_call_recommended_text(&obj, params_val.as_ref(), title)
             } else if action.contains("user") || action.contains("phone") {
                 match title {
                     Some(t) => format!("[Danh thiếp] {t}"),
@@ -10852,6 +11488,81 @@ fn parse_rich_content(
     };
 
     (text, thumb_url, file_url, None)
+}
+
+pub(crate) fn format_call_recommended_text(
+    obj: &Value,
+    params_val: Option<&Value>,
+    title: Option<&str>,
+) -> String {
+    let action = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let desc = obj
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let raw_dur = obj
+        .get("duration")
+        .or_else(|| params_val.and_then(|p| p.get("duration")))
+        .and_then(val_to_i64)
+        .unwrap_or(0);
+    let secs = if raw_dur > 86_400 {
+        (raw_dur + 500) / 1000
+    } else {
+        raw_dur
+    };
+    let dur_str = if secs > 0 {
+        format_duration_ms(secs * 1000)
+    } else {
+        String::new()
+    };
+
+    let call_type = params_val
+        .and_then(|p| p.get("callType").or_else(|| p.get("type")))
+        .and_then(val_to_i64)
+        .unwrap_or(0);
+    let is_video_param = params_val
+        .and_then(|p| p.get("isVideo"))
+        .map(|v| v == &Value::Bool(true) || val_to_i64(v).unwrap_or(0) == 1)
+        .unwrap_or(false);
+    let title_l = title.unwrap_or("").to_ascii_lowercase();
+    let desc_l = desc.to_ascii_lowercase();
+    let action_l = action.to_ascii_lowercase();
+    let is_video = is_video_param
+        || matches!(call_type, 3 | 6)
+        || action_l.contains("video")
+        || title_l.contains("video")
+        || desc_l.contains("video");
+
+    let is_miss = action_l.contains("miss");
+    let base = if is_miss {
+        if is_video {
+            "Cuộc gọi video nhỡ"
+        } else {
+            "Cuộc gọi nhỡ"
+        }
+    } else if action_l.contains("receive") {
+        if is_video {
+            "Cuộc gọi video đến"
+        } else {
+            "Cuộc gọi đến"
+        }
+    } else if action_l.contains("calling") {
+        if is_video {
+            "Cuộc gọi video đi"
+        } else {
+            "Cuộc gọi đi"
+        }
+    } else if is_video {
+        "Cuộc gọi video"
+    } else {
+        "Cuộc gọi"
+    };
+
+    if !is_miss && !dur_str.is_empty() {
+        format!("[{base} • {dur_str}]")
+    } else {
+        format!("[{base}]")
+    }
 }
 
 fn parse_syncmsg_info_control(data_obj: &Value) -> Option<SyncMsgInfo> {
@@ -13349,5 +14060,117 @@ mod tests {
         let mut notified = RecentNotifiedIds::new();
         assert!(notified.insert_if_new("conv1:msg1".to_string()));
         assert!(!notified.insert_if_new("conv1:msg1".to_string()));
+    }
+
+    #[test]
+    fn process_control_frame_routes_voip_and_formats_call_messages() {
+        let st = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+        let sess = SessionInfo {
+            uid: "10001".to_string(),
+            dkey: String::new(),
+            display_name: "Me".to_string(),
+            phone_number: String::new(),
+            self_avatar_url: String::new(),
+            send2me_id: String::new(),
+            imei: "imei-test".to_string(),
+            zpw_sek: "sek".to_string(),
+            zpw_enk: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+            zpw_ws: Vec::new(),
+            service_map: HashMap::new(),
+        };
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let (internal_tx, mut internal_rx) = mpsc::unbounded_channel();
+        let async_files = Arc::new(AsyncFileWaiterHub::default());
+        let session_epoch = Arc::new(AtomicU64::new(7));
+
+        let now = now_ms();
+        let frame = json!({
+            "error_code": 0,
+            "data": {
+                "lastActionId": "9001",
+                "more": false,
+                "controls": [
+                    {
+                        "controlId": "c1",
+                        "content": {
+                            "act": "group_request",
+                            "act_type": "voip",
+                            "data": format!(r#"{{"callId":888,"uidN":"20002","callType":6,"ts":{now}}}"#)
+                        }
+                    }
+                ]
+            }
+        });
+        let meta = process_control_frame(
+            &sess,
+            &frame,
+            &st,
+            &event_tx,
+            &repaint,
+            &internal_tx,
+            &async_files,
+            &session_epoch,
+            7,
+        );
+        assert_eq!(meta.last_action_id.as_deref(), Some("9001"));
+
+        let imsg = internal_rx.try_recv().expect("expected VoipControlReceived");
+        match imsg {
+            InternalMsg::VoipControlReceived { ctrl, epoch } => {
+                assert_eq!(epoch, 7);
+                assert_eq!(ctrl["act"], "group_request");
+                assert_eq!(ctrl["act_type"], "voip");
+                assert_eq!(ctrl["data"]["callId"], 888);
+            }
+            _ => panic!("expected InternalMsg::VoipControlReceived"),
+        }
+        assert!(
+            internal_rx.try_recv().is_err(),
+            "voip group_request must not trigger UnknownGroupsDiscovered"
+        );
+
+        let calling_raw = json!({
+            "uidFrom": "10001",
+            "idTo": "20002",
+            "msgId": "5001",
+            "msgType": "chat.recommended",
+            "content": {
+                "action": "recommened.calling",
+                "duration": 75,
+                "title": "Cuộc gọi video đi",
+                "params": r#"{"callType":3}"#
+            }
+        });
+        let parsed_calling = parse_ws_msg(&calling_raw, false, "10001").unwrap();
+        assert_eq!(parsed_calling.content, "[Cuộc gọi video đi • 1:15]");
+
+        let recv_raw = json!({
+            "uidFrom": "20002",
+            "idTo": "10001",
+            "msgId": "5002",
+            "msgType": "chat.recommended",
+            "content": {
+                "action": "recommened.receivecall",
+                "duration": 12,
+                "title": "Cuộc gọi đến"
+            }
+        });
+        let parsed_recv = parse_ws_msg(&recv_raw, false, "10001").unwrap();
+        assert_eq!(parsed_recv.content, "[Cuộc gọi đến • 0:12]");
+
+        let miss_raw = json!({
+            "uidFrom": "20002",
+            "idTo": "10001",
+            "msgId": "5003",
+            "msgType": "chat.recommended",
+            "content": {
+                "action": "recommened.misscall",
+                "duration": 0,
+                "title": "Cuộc gọi nhỡ"
+            }
+        });
+        let parsed_miss = parse_ws_msg(&miss_raw, false, "10001").unwrap();
+        assert_eq!(parsed_miss.content, "[Cuộc gọi nhỡ]");
     }
 }
