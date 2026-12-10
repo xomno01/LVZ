@@ -2,6 +2,7 @@
 //! rich text tokenizer (URLs, Unicode emoji clusters, Zalo classic shortcodes),
 //! CJK/Hangul detection, and categorized emoji catalog.
 
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
@@ -89,13 +90,22 @@ const WIC_BITMAP_CACHE_ON_LOAD: u32 = 0x2;
 const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
 const D2D1_ALPHA_MODE_PREMULTIPLIED: u32 = 1;
 const D2D1_FACTORY_TYPE_SINGLE_THREADED: u32 = 0;
+const D2D1_DRAW_TEXT_OPTIONS_CLIP: u32 = 0x0000_0002;
 const D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT: u32 = 0x0000_0004;
+// Verified from Windows SDK 10.0.26100.0 `winerror.h` line 59599.
+const D2DERR_RECREATE_TARGET: i32 = 0x8899_000Cu32 as i32;
 const DWRITE_FACTORY_TYPE_SHARED: u32 = 0;
 const DWRITE_FONT_WEIGHT_NORMAL: u32 = 400;
 const DWRITE_FONT_STYLE_NORMAL: u32 = 0;
 const DWRITE_FONT_STRETCH_NORMAL: u32 = 5;
 const DWRITE_TEXT_ALIGNMENT_CENTER: u32 = 2;
 const DWRITE_PARAGRAPH_ALIGNMENT_CENTER: u32 = 2;
+// Verified from Windows SDK 10.0.26100.0 `dwrite.h` line 1812 (`IDWriteTextFormat::SetWordWrapping`, slot 5).
+const DWRITE_WORD_WRAPPING_NO_WRAP: u32 = 1;
+
+const MAX_EMOJI_CLUSTER_CODEPOINTS: usize = 16;
+const MAX_EMOJI_CLUSTER_ZWJ_JOINS: usize = 8;
+const MAX_NEGATIVE_CACHE: usize = 512;
 
 #[link(name = "ole32")]
 extern "system" {
@@ -160,6 +170,8 @@ pub struct ColorEmojiRenderer {
     dwrite_factory: *mut c_void,
     text_format: *mut c_void,
     scratch_bgra: Vec<u8>,
+    failed_cache: HashSet<String>,
+    failed_order: VecDeque<String>,
 }
 
 impl Drop for ColorEmojiRenderer {
@@ -202,6 +214,8 @@ impl ColorEmojiRenderer {
             dwrite_factory: null_mut(),
             text_format: null_mut(),
             scratch_bgra: vec![0u8; (size as usize) * (size as usize) * 4],
+            failed_cache: HashSet::new(),
+            failed_order: VecDeque::new(),
         };
 
         unsafe {
@@ -247,56 +261,10 @@ impl ColorEmojiRenderer {
                 return None;
             }
 
-            let rt_props = D2D1RenderTargetProperties {
-                rtype: 0,
-                pixel_format: D2D1PixelFormat {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpi_x: 96.0,
-                dpi_y: 96.0,
-                usage: 0,
-                min_level: 0,
-            };
-            // ID2D1Factory::CreateWicBitmapRenderTarget (slot 13)
-            let create_rt: unsafe extern "system" fn(
-                *mut c_void,
-                *mut c_void,
-                *const D2D1RenderTargetProperties,
-                *mut *mut c_void,
-            ) -> i32 = std::mem::transmute(com_slot(renderer.d2d_factory, 13));
-            let hr = create_rt(
-                renderer.d2d_factory,
-                renderer.wic_bitmap,
-                &rt_props,
-                &mut renderer.d2d_rt,
-            );
-            if hr < 0 || renderer.d2d_rt.is_null() {
-                return None;
-            }
-
-            let brush_color = D2D1ColorF {
-                r: 1.0,
-                g: 1.0,
-                b: 1.0,
-                a: 1.0,
-            };
-            // ID2D1RenderTarget::CreateSolidColorBrush (slot 8)
-            let create_brush: unsafe extern "system" fn(
-                *mut c_void,
-                *const D2D1ColorF,
-                *const c_void,
-                *mut *mut c_void,
-            ) -> i32 = std::mem::transmute(com_slot(renderer.d2d_rt, 8));
-            let hr = create_brush(
-                renderer.d2d_rt,
-                &brush_color,
-                null_mut(),
-                &mut renderer.brush,
-            );
-            if hr < 0 || renderer.brush.is_null() {
-                return None;
-            }
+            let (rt, brush) =
+                Self::create_render_target_and_brush(renderer.d2d_factory, renderer.wic_bitmap)?;
+            renderer.d2d_rt = rt;
+            renderer.brush = brush;
 
             let hr = DWriteCreateFactory(
                 DWRITE_FACTORY_TYPE_SHARED,
@@ -337,20 +305,145 @@ impl ColorEmojiRenderer {
                 return None;
             }
 
-            // IDWriteTextFormat::SetTextAlignment (slot 3), SetParagraphAlignment (slot 4)
+            // IDWriteTextFormat::SetTextAlignment (slot 3), SetParagraphAlignment (slot 4),
+            // SetWordWrapping (slot 5) — prevents wide fallback glyphs (e.g. "VN") from wrapping.
             let set_talign: unsafe extern "system" fn(*mut c_void, u32) -> i32 =
                 std::mem::transmute(com_slot(renderer.text_format, 3));
             let set_palign: unsafe extern "system" fn(*mut c_void, u32) -> i32 =
                 std::mem::transmute(com_slot(renderer.text_format, 4));
+            let set_wrap: unsafe extern "system" fn(*mut c_void, u32) -> i32 =
+                std::mem::transmute(com_slot(renderer.text_format, 5));
             let _ = set_talign(renderer.text_format, DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = set_palign(renderer.text_format, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = set_wrap(renderer.text_format, DWRITE_WORD_WRAPPING_NO_WRAP);
         }
 
         Some(renderer)
     }
 
+    unsafe fn create_render_target_and_brush(
+        d2d_factory: *mut c_void,
+        wic_bitmap: *mut c_void,
+    ) -> Option<(*mut c_void, *mut c_void)> {
+        if d2d_factory.is_null() || wic_bitmap.is_null() {
+            return None;
+        }
+        let rt_props = D2D1RenderTargetProperties {
+            rtype: 0,
+            pixel_format: D2D1PixelFormat {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alpha_mode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpi_x: 96.0,
+            dpi_y: 96.0,
+            usage: 0,
+            min_level: 0,
+        };
+        // ID2D1Factory::CreateWicBitmapRenderTarget (slot 13)
+        let mut d2d_rt: *mut c_void = null_mut();
+        let create_rt: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const D2D1RenderTargetProperties,
+            *mut *mut c_void,
+        ) -> i32 = std::mem::transmute(com_slot(d2d_factory, 13));
+        let hr = create_rt(d2d_factory, wic_bitmap, &rt_props, &mut d2d_rt);
+        if hr < 0 || d2d_rt.is_null() {
+            return None;
+        }
+
+        let brush_color = D2D1ColorF {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        // ID2D1RenderTarget::CreateSolidColorBrush (slot 8)
+        let mut brush: *mut c_void = null_mut();
+        let create_brush: unsafe extern "system" fn(
+            *mut c_void,
+            *const D2D1ColorF,
+            *const c_void,
+            *mut *mut c_void,
+        ) -> i32 = std::mem::transmute(com_slot(d2d_rt, 8));
+        let hr = create_brush(d2d_rt, &brush_color, null_mut(), &mut brush);
+        if hr < 0 || brush.is_null() {
+            com_release(d2d_rt);
+            return None;
+        }
+        Some((d2d_rt, brush))
+    }
+
+    fn recreate_render_target(&mut self) -> bool {
+        unsafe {
+            let old_brush = std::mem::replace(&mut self.brush, null_mut());
+            let old_rt = std::mem::replace(&mut self.d2d_rt, null_mut());
+            com_release(old_brush);
+            com_release(old_rt);
+            if let Some((rt, brush)) =
+                Self::create_render_target_and_brush(self.d2d_factory, self.wic_bitmap)
+            {
+                self.d2d_rt = rt;
+                self.brush = brush;
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    fn record_failed(&mut self, emoji: &str) {
+        if self.failed_cache.insert(emoji.to_string()) {
+            self.failed_order.push_back(emoji.to_string());
+            while self.failed_order.len() > MAX_NEGATIVE_CACHE {
+                if let Some(old) = self.failed_order.pop_front() {
+                    self.failed_cache.remove(&old);
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_once(&self, utf16: &[u16], rect: &D2D1RectF, clear_color: &D2D1ColorF) -> i32 {
+        let begin_draw: unsafe extern "system" fn(*mut c_void) =
+            std::mem::transmute(com_slot(self.d2d_rt, 48));
+        let clear_rt: unsafe extern "system" fn(*mut c_void, *const D2D1ColorF) =
+            std::mem::transmute(com_slot(self.d2d_rt, 47));
+        let draw_text: unsafe extern "system" fn(
+            *mut c_void,
+            *const u16,
+            u32,
+            *mut c_void,
+            *const D2D1RectF,
+            *mut c_void,
+            u32,
+            u32,
+        ) = std::mem::transmute(com_slot(self.d2d_rt, 27));
+        let end_draw: unsafe extern "system" fn(*mut c_void, *mut u64, *mut u64) -> i32 =
+            std::mem::transmute(com_slot(self.d2d_rt, 49));
+
+        begin_draw(self.d2d_rt);
+        clear_rt(self.d2d_rt, clear_color);
+        draw_text(
+            self.d2d_rt,
+            utf16.as_ptr(),
+            utf16.len() as u32,
+            self.text_format,
+            rect,
+            self.brush,
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            0,
+        );
+        end_draw(self.d2d_rt, null_mut(), null_mut())
+    }
+
     pub fn render_rgba(&mut self, emoji: &str) -> Option<(usize, usize, Vec<u8>)> {
-        if emoji.is_empty() {
+        if emoji.is_empty()
+            || emoji.chars().count() > MAX_EMOJI_CLUSTER_CODEPOINTS
+            || self.failed_cache.contains(emoji)
+        {
+            return None;
+        }
+        if (self.d2d_rt.is_null() || self.brush.is_null()) && !self.recreate_render_target() {
             return None;
         }
         let utf16: Vec<u16> = emoji.encode_utf16().collect();
@@ -369,22 +462,17 @@ impl ColorEmojiRenderer {
         };
 
         unsafe {
-            let begin_draw: unsafe extern "system" fn(*mut c_void) =
-                std::mem::transmute(com_slot(self.d2d_rt, 48));
-            let clear_rt: unsafe extern "system" fn(*mut c_void, *const D2D1ColorF) =
-                std::mem::transmute(com_slot(self.d2d_rt, 47));
-            let draw_text: unsafe extern "system" fn(
-                *mut c_void,
-                *const u16,
-                u32,
-                *mut c_void,
-                *const D2D1RectF,
-                *mut c_void,
-                u32,
-                u32,
-            ) = std::mem::transmute(com_slot(self.d2d_rt, 27));
-            let end_draw: unsafe extern "system" fn(*mut c_void, *mut u64, *mut u64) -> i32 =
-                std::mem::transmute(com_slot(self.d2d_rt, 49));
+            let mut hr_end = self.draw_once(&utf16, &rect, &clear_color);
+            if hr_end == D2DERR_RECREATE_TARGET {
+                if !self.recreate_render_target() {
+                    return None;
+                }
+                hr_end = self.draw_once(&utf16, &rect, &clear_color);
+            }
+            if hr_end < 0 {
+                return None;
+            }
+
             let copy_pixels: unsafe extern "system" fn(
                 *mut c_void,
                 *const c_void,
@@ -392,24 +480,6 @@ impl ColorEmojiRenderer {
                 u32,
                 *mut u8,
             ) -> i32 = std::mem::transmute(com_slot(self.wic_bitmap, 7));
-
-            begin_draw(self.d2d_rt);
-            clear_rt(self.d2d_rt, &clear_color);
-            draw_text(
-                self.d2d_rt,
-                utf16.as_ptr(),
-                utf16.len() as u32,
-                self.text_format,
-                &rect,
-                self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                0,
-            );
-            let hr_end = end_draw(self.d2d_rt, null_mut(), null_mut());
-            if hr_end < 0 {
-                return None;
-            }
-
             let stride = self.size * 4;
             let buf_len = (self.size as usize) * (stride as usize);
             let hr_cp = copy_pixels(
@@ -446,6 +516,7 @@ impl ColorEmojiRenderer {
         }
 
         if !any_visible {
+            self.record_failed(emoji);
             return None;
         }
         Some((self.size as usize, self.size as usize, rgba))
@@ -697,7 +768,13 @@ fn scan_emoji_cluster(rest: &str) -> Option<usize> {
         return None;
     }
 
+    let mut codepoints = 1usize;
+    let mut zwj_joins = 0usize;
+
     loop {
+        if codepoints >= MAX_EMOJI_CLUSTER_CODEPOINTS {
+            break;
+        }
         let tail = &rest[end..];
         if let Some(ch) = tail.chars().next() {
             if ch == '\u{FE0F}'
@@ -706,9 +783,13 @@ fn scan_emoji_cluster(rest: &str) -> Option<usize> {
                 || matches!(ch as u32, 0xE0020..=0xE007F)
             {
                 end += ch.len_utf8();
+                codepoints += 1;
                 continue;
             }
-            if ch == '\u{200D}' {
+            if ch == '\u{200D}'
+                && zwj_joins < MAX_EMOJI_CLUSTER_ZWJ_JOINS
+                && codepoints + 2 <= MAX_EMOJI_CLUSTER_CODEPOINTS
+            {
                 let after_zwj = &tail[ch.len_utf8()..];
                 if let Some(next_ch) = after_zwj.chars().next() {
                     if is_emoji_base_char(next_ch)
@@ -716,6 +797,8 @@ fn scan_emoji_cluster(rest: &str) -> Option<usize> {
                         || is_emoji_modifier(next_ch)
                     {
                         end += ch.len_utf8() + next_ch.len_utf8();
+                        codepoints += 2;
+                        zwj_joins += 1;
                         continue;
                     }
                 }
@@ -1054,5 +1137,66 @@ mod tests {
         assert!(!contains_cjk("Xin chào Việt Nam 😂"));
         assert!(contains_hangul("안녕하세요"));
         assert!(!contains_hangul("你好"));
+    }
+
+    #[test]
+    fn scan_emoji_cluster_caps_extreme_zwj_and_modifier_chains() {
+        let mut huge_zwj = String::from("😀");
+        for _ in 0..400 {
+            huge_zwj.push('\u{200D}');
+            huge_zwj.push('😀');
+        }
+        let len = scan_emoji_cluster(&huge_zwj).expect("leading emoji must scan");
+        let cluster = &huge_zwj[..len];
+        let cp_count = cluster.chars().count();
+        let zwj_count = cluster.chars().filter(|&c| c == '\u{200D}').count();
+        assert!(
+            cp_count <= MAX_EMOJI_CLUSTER_CODEPOINTS,
+            "cluster codepoints {cp_count} exceeded cap {MAX_EMOJI_CLUSTER_CODEPOINTS}"
+        );
+        assert!(
+            zwj_count <= MAX_EMOJI_CLUSTER_ZWJ_JOINS,
+            "cluster ZWJ count {zwj_count} exceeded cap {MAX_EMOJI_CLUSTER_ZWJ_JOINS}"
+        );
+
+        let mut huge_vs16 = String::from("😀");
+        for _ in 0..400 {
+            huge_vs16.push('\u{FE0F}');
+        }
+        let vs_len = scan_emoji_cluster(&huge_vs16).expect("emoji + VS16 must scan");
+        assert!(huge_vs16[..vs_len].chars().count() <= MAX_EMOJI_CLUSTER_CODEPOINTS);
+
+        // Tokenizer must never produce an unbounded RichToken::Emoji even on adversarial ZWJ spam
+        let tokens = tokenize_rich_text(&huge_zwj);
+        for tok in tokens {
+            if let RichToken::Emoji(e) = tok {
+                assert!(e.chars().count() <= MAX_EMOJI_CLUSTER_CODEPOINTS);
+                assert!(e.chars().filter(|&c| c == '\u{200D}').count() <= MAX_EMOJI_CLUSTER_ZWJ_JOINS);
+            }
+        }
+
+        // Legitimate complex multi-codepoint emojis must remain intact
+        for valid in ["👨‍👩‍👧‍👦", "❤️‍🔥", "🇻🇳", "1️⃣", "👩🏽‍💻"] {
+            let l = scan_emoji_cluster(valid)
+                .unwrap_or_else(|| panic!("expected valid emoji cluster for {valid}"));
+            assert_eq!(l, valid.len(), "valid emoji {valid} must not be truncated");
+        }
+    }
+
+    #[test]
+    fn negative_cache_records_invisible_glyphs_and_stays_bounded() {
+        let mut renderer = ColorEmojiRenderer::new(48)
+            .expect("Windows 10/11 Direct2D + WIC + DirectWrite color emoji renderer should init");
+        // Zero-width space produces no visible ink pixels -> returns None and populates negative cache
+        assert!(renderer.render_rgba("\u{200B}").is_none());
+        assert!(renderer.failed_cache.contains("\u{200B}"));
+        assert!(renderer.render_rgba("\u{200B}").is_none());
+
+        // Eviction keeps failed_cache strictly bounded by MAX_NEGATIVE_CACHE
+        for i in 0..(MAX_NEGATIVE_CACHE + 64) {
+            renderer.record_failed(&format!("bad_{i}"));
+        }
+        assert!(renderer.failed_cache.len() <= MAX_NEGATIVE_CACHE);
+        assert_eq!(renderer.failed_cache.len(), renderer.failed_order.len());
     }
 }

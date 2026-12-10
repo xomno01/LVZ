@@ -21,6 +21,8 @@ use std::ptr;
 
 const MAX_DECOMPRESSED_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_V2_FILES: usize = 50_000;
+const MAX_V2_FILENAME_BYTES: usize = 4096;
+const MAX_LZMA_DICT_BYTES: u32 = 64 * 1024 * 1024;
 
 struct BoundedWriter {
     buf: Vec<u8>,
@@ -45,15 +47,106 @@ impl Write for BoundedWriter {
     }
 }
 
-struct InMemorySqlite<'a> {
-    conn: Connection,
-    was_wal_header: bool,
-    _owned_buf: Option<Box<[u8]>>,
-    _backing: std::marker::PhantomData<&'a [u8]>,
+struct TocFileWriter {
+    toc: Vec<(String, usize)>,
+    files: Vec<(String, Vec<u8>)>,
+    cur_idx: usize,
+    cur_buf: Vec<u8>,
+    total_written: usize,
+    limit: usize,
 }
 
-impl<'a> InMemorySqlite<'a> {
-    fn open_read_only(bytes: &'a [u8]) -> Result<Self, String> {
+impl TocFileWriter {
+    fn new(toc: Vec<(String, usize)>, limit: usize) -> Self {
+        let cap = toc.len();
+        let mut w = Self {
+            toc,
+            files: Vec::with_capacity(cap),
+            cur_idx: 0,
+            cur_buf: Vec::new(),
+            total_written: 0,
+            limit,
+        };
+        w.flush_zero_sized();
+        w
+    }
+
+    fn flush_zero_sized(&mut self) {
+        while self.cur_idx < self.toc.len() && self.toc[self.cur_idx].1 == 0 {
+            let name = std::mem::take(&mut self.toc[self.cur_idx].0);
+            self.files.push((name, Vec::new()));
+            self.cur_idx += 1;
+        }
+    }
+}
+
+impl Write for TocFileWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let next = self.total_written.saturating_add(data.len());
+        if next > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("decompressed payload exceeds {} bytes limit", self.limit),
+            ));
+        }
+        let mut rem = data;
+        while !rem.is_empty() && self.cur_idx < self.toc.len() {
+            let target_sz = self.toc[self.cur_idx].1;
+            if self.cur_buf.is_empty() && target_sz > 0 {
+                self.cur_buf.reserve(target_sz.min(4 * 1024 * 1024));
+            }
+            let need = target_sz - self.cur_buf.len();
+            let take = need.min(rem.len());
+            self.cur_buf.extend_from_slice(&rem[..take]);
+            rem = &rem[take..];
+            if self.cur_buf.len() == target_sz {
+                let name = std::mem::take(&mut self.toc[self.cur_idx].0);
+                let buf = std::mem::take(&mut self.cur_buf);
+                self.files.push((name, buf));
+                self.cur_idx += 1;
+                self.flush_zero_sized();
+            }
+        }
+        self.total_written = next;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn validate_lzma_header(data: &[u8]) -> Result<(), String> {
+    if data.len() < 13 {
+        return Err(format!("LZMA header truncated ({} bytes < 13)", data.len()));
+    }
+    if data[0] >= 225 {
+        return Err(format!("Invalid LZMA properties byte: {}", data[0]));
+    }
+    let dict_size = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+    if dict_size > MAX_LZMA_DICT_BYTES {
+        return Err(format!(
+            "LZMA dictionary size {dict_size} exceeds {MAX_LZMA_DICT_BYTES} bytes limit"
+        ));
+    }
+    let unpacked_size = u64::from_le_bytes([
+        data[5], data[6], data[7], data[8], data[9], data[10], data[11], data[12],
+    ]);
+    if unpacked_size != u64::MAX && unpacked_size > MAX_DECOMPRESSED_BYTES as u64 {
+        return Err(format!(
+            "LZMA declared uncompressed size {unpacked_size} exceeds {MAX_DECOMPRESSED_BYTES} bytes limit"
+        ));
+    }
+    Ok(())
+}
+
+struct InMemorySqlite {
+    conn: Connection,
+    was_wal_header: bool,
+}
+
+impl InMemorySqlite {
+    fn open_read_only(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < 100 || !bytes.starts_with(b"SQLite format 3\0") {
             return Err("Invalid SQLite header".to_string());
         }
@@ -61,27 +154,39 @@ impl<'a> InMemorySqlite<'a> {
             .len()
             .try_into()
             .map_err(|_| "SQLite buffer too large".to_string())?;
+        let alloc_sz: rusqlite::ffi::sqlite3_uint64 = bytes
+            .len()
+            .try_into()
+            .map_err(|_| "SQLite buffer too large".to_string())?;
         let is_wal = bytes[18] == 2 || bytes[19] == 2;
-        let (owned_buf, data_ptr) = if is_wal {
-            // Patch SQLite format write/read version bytes (WAL=2 -> rollback=1) in a copied
-            // buffer so SQLite's memdb VFS (`xShmMap=0`) does not fail with SQLITE_CANTOPEN.
-            let mut owned = bytes.to_vec().into_boxed_slice();
-            owned[18] = 1;
-            owned[19] = 1;
-            let ptr = owned.as_mut_ptr();
-            (Some(owned), ptr)
-        } else {
-            (None, bytes.as_ptr().cast_mut())
-        };
         let conn = Connection::open_in_memory().map_err(|e| format!("open_in_memory: {e}"))?;
+
+        // Allocate SQLite-owned memory via sqlite3_malloc64 and transfer ownership via
+        // SQLITE_DESERIALIZE_FREEONCLOSE (SQLite frees it on both close and internal deserialize
+        // errors), completely eliminating Rust Box/Stacked-Borrows aliasing UB.
+        let raw_buf = unsafe { rusqlite::ffi::sqlite3_malloc64(alloc_sz) } as *mut u8;
+        if raw_buf.is_null() {
+            return Err(format!("sqlite3_malloc64 failed for {alloc_sz} bytes"));
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), raw_buf, bytes.len());
+            if is_wal {
+                // Patch SQLite format write/read version bytes (WAL=2 -> rollback=1) so SQLite's
+                // memdb VFS (`xShmMap=0`) does not fail with SQLITE_CANTOPEN.
+                *raw_buf.add(18) = 1;
+                *raw_buf.add(19) = 1;
+            }
+        }
+        let flags = rusqlite::ffi::SQLITE_DESERIALIZE_FREEONCLOSE
+            | rusqlite::ffi::SQLITE_DESERIALIZE_READONLY;
         let rc = unsafe {
             rusqlite::ffi::sqlite3_deserialize(
                 conn.handle(),
                 c"main".as_ptr(),
-                data_ptr,
+                raw_buf,
                 sz,
                 sz,
-                rusqlite::ffi::SQLITE_DESERIALIZE_READONLY,
+                flags,
             )
         };
         if rc != rusqlite::ffi::SQLITE_OK {
@@ -90,8 +195,6 @@ impl<'a> InMemorySqlite<'a> {
         Ok(Self {
             conn,
             was_wal_header: is_wal,
-            _owned_buf: owned_buf,
-            _backing: std::marker::PhantomData,
         })
     }
 }
@@ -359,13 +462,15 @@ impl RsaSyncKeyPair {
         if ct.is_empty() {
             return Err("Empty encrypted_key".to_string());
         }
+        let ct_len = u32::try_from(ct.len())
+            .map_err(|_| "encrypted_key exceeds u32 length".to_string())?;
 
         let mut cb_out = 0u32;
         let st = unsafe {
             BCryptDecrypt(
                 self.key_handle,
                 ct.as_ptr(),
-                ct.len() as u32,
+                ct_len,
                 ptr::null(),
                 ptr::null_mut(),
                 0,
@@ -385,7 +490,7 @@ impl RsaSyncKeyPair {
             BCryptDecrypt(
                 self.key_handle,
                 ct.as_ptr(),
-                ct.len() as u32,
+                ct_len,
                 ptr::null(),
                 ptr::null_mut(),
                 0,
@@ -481,23 +586,19 @@ pub fn decrypt_and_extract_v2(
     let n = hex_upper.len().min(32);
     key32[..n].copy_from_slice(&hex_upper.as_bytes()[..n]);
 
-    let mut decrypted = Vec::with_capacity(encrypted.len());
-    for chunk in encrypted.chunks(65_536) {
+    // Decrypt in-place per 65,536-byte chunk without allocating extra per-chunk staging buffers.
+    let mut decrypted = encrypted.to_vec();
+    for chunk in decrypted.chunks_mut(65_536) {
         let full_len = (chunk.len() / 16) * 16;
         if full_len > 0 {
-            let mut buf = chunk[..full_len].to_vec();
             let iv = [0u8; 16];
             let mut dec = Aes256CbcDec::new(
                 GenericArray::from_slice(&key32),
                 GenericArray::from_slice(&iv),
             );
-            for block in buf.as_chunks_mut::<16>().0 {
+            for block in chunk[..full_len].as_chunks_mut::<16>().0 {
                 dec.decrypt_block_mut(GenericArray::from_mut_slice(block));
             }
-            decrypted.extend_from_slice(&buf);
-        }
-        if full_len < chunk.len() {
-            decrypted.extend_from_slice(&chunk[full_len..]);
         }
     }
 
@@ -548,7 +649,8 @@ pub fn decrypt_and_extract_v2(
             decrypted[pos + 3],
         ]) as usize;
         pos += 4;
-        if name_len > 128 || pos + name_len + 4 > total_len {
+        let entry_end = pos.checked_add(name_len).and_then(|v| v.checked_add(4));
+        if name_len > MAX_V2_FILENAME_BYTES || entry_end.is_none_or(|end| end > total_len) {
             return Err(format!("invalid V2 header name_len={name_len}"));
         }
         let name = String::from_utf8_lossy(&decrypted[pos..pos + name_len])
@@ -580,41 +682,49 @@ pub fn decrypt_and_extract_v2(
         return Ok(toc.into_iter().map(|(name, _)| (name, Vec::new())).collect());
     }
 
-    let decompressed = {
+    // Stream XZ decompression directly into per-file output buffers (no intermediate full-archive
+    // copy, cutting peak extraction RAM in half).
+    let expected_files = toc.len();
+    let writer = {
         let mut compressed = &decrypted[pos..total_len];
-        let mut writer = BoundedWriter {
-            buf: Vec::with_capacity(expected_uncompressed_total.min(64 * 1024 * 1024)),
-            limit: MAX_DECOMPRESSED_BYTES,
-        };
-        while !compressed.is_empty() && writer.buf.len() < expected_uncompressed_total {
+        let mut writer = TocFileWriter::new(toc, MAX_DECOMPRESSED_BYTES);
+        while !compressed.is_empty() && writer.total_written < expected_uncompressed_total {
+            // XZ spec section 2.2 allows 4-byte NUL stream padding between concatenated streams.
+            while compressed.len() >= 4 && compressed[..4] == [0, 0, 0, 0] {
+                compressed = &compressed[4..];
+            }
+            if compressed.is_empty() {
+                break;
+            }
             let before_in = compressed.len();
-            let before_out = writer.buf.len();
-            lzma_rs::xz_decompress(&mut compressed, &mut writer)
-                .map_err(|e| format!("XZ decompress fail: {e}"))?;
-            if compressed.len() >= before_in && writer.buf.len() <= before_out {
+            let before_out = writer.total_written;
+            match lzma_rs::xz_decompress(&mut compressed, &mut writer) {
+                Ok(()) => {}
+                Err(lzma_rs::error::Error::XzError(ref msg))
+                    if msg == "Unexpected data after last XZ block"
+                        && compressed.len() < before_in
+                        && writer.total_written >= before_out =>
+                {
+                    // Single-stream lzma-rs decoder verified footer CRC + YZ magic and left
+                    // remaining concatenated XZ streams / 4-byte NUL padding in `compressed`.
+                }
+                Err(e) => return Err(format!("XZ decompress fail: {e}")),
+            }
+            if compressed.len() >= before_in && writer.total_written <= before_out {
                 return Err("XZ decompress stalled without making progress".to_string());
             }
         }
-        writer.buf
+        writer
     };
     drop(decrypted);
 
-    if decompressed.len() < expected_uncompressed_total {
+    if writer.total_written < expected_uncompressed_total || writer.files.len() < expected_files {
         return Err(format!(
             "Decompressed stream truncated: got {}, expected {}",
-            decompressed.len(),
-            expected_uncompressed_total
+            writer.total_written, expected_uncompressed_total
         ));
     }
-
-    let mut files = Vec::with_capacity(toc.len());
-    let mut cursor = 0usize;
-    for (name, sz) in toc {
-        let end = cursor + sz;
-        files.push((name, decompressed[cursor..end].to_vec()));
-        cursor = end;
-    }
-    Ok(files)
+    Ok(writer.files)
 }
 
 /// Decrypts & extracts Format-0 CrossDB archives (`db_format == 0`).
@@ -625,7 +735,8 @@ pub fn decrypt_and_extract_v2(
 /// 3. Header: `[4B skip][64B md5_xor][16B iv][ciphertext...][1B last_block_len]`
 ///    where `iv = 68..84`, `ct = 84..`. When `ct.len() % 16 == 1`, the final byte is `last_len & 0x0F`
 ///    (0 meaning 16 valid bytes in the final 16-byte AES-128-CBC block).
-/// 4. If `ct.len() % 16 == 0`, standard PKCS#7 unpadding is applied if valid.
+/// 4. If `ct.len() % 16 == 0`, raw LZMA decompression is attempted first (preventing false-positive
+///    truncation when unpadded LZMA ends with `0x01`), falling back to PKCS#7 unpadding if needed.
 pub fn decrypt_and_extract_v0(
     encrypted: &[u8],
     raw_aes_key_bytes: &[u8],
@@ -658,36 +769,53 @@ pub fn decrypt_and_extract_v0(
         dec.decrypt_block_mut(GenericArray::from_mut_slice(block));
     }
 
+    let try_lzma = |slice: &[u8]| -> Result<Vec<u8>, String> {
+        validate_lzma_header(slice)?;
+        let mut writer = BoundedWriter {
+            buf: Vec::new(),
+            limit: MAX_DECOMPRESSED_BYTES,
+        };
+        let mut reader = Cursor::new(slice);
+        lzma_rs::lzma_decompress(&mut reader, &mut writer)
+            .map_err(|e| format!("V0 LZMA decompress fail: {e}"))?;
+        Ok(writer.buf)
+    };
+
     if let Some(keep_last) = trailer_last_len {
         let keep_total = decrypted.len() - 16 + keep_last;
         decrypted.truncate(keep_total);
-    } else if let Some(&pad) = decrypted.last() {
-        let pad_len = pad as usize;
-        if (1..=16).contains(&pad_len)
-            && decrypted.len() >= pad_len
-            && decrypted[decrypted.len() - pad_len..]
-                .iter()
-                .all(|&b| b == pad)
-        {
-            decrypted.truncate(decrypted.len() - pad_len);
-        }
+        return try_lzma(&decrypted);
     }
 
-    let mut writer = BoundedWriter {
-        buf: Vec::new(),
-        limit: MAX_DECOMPRESSED_BYTES,
-    };
-    let mut reader = Cursor::new(&decrypted);
-    lzma_rs::lzma_decompress(&mut reader, &mut writer)
-        .map_err(|e| format!("V0 LZMA decompress fail: {e}"))?;
-    Ok(writer.buf)
+    // Try raw LZMA first so an unpadded stream whose length % 16 == 0 and final byte is 0x01
+    // is never corrupted by opportunistic PKCS#7 unpadding.
+    match try_lzma(&decrypted) {
+        Ok(buf) => Ok(buf),
+        Err(raw_err) => {
+            if let Some(&pad) = decrypted.last() {
+                let pad_len = pad as usize;
+                if (1..=16).contains(&pad_len)
+                    && decrypted.len() > pad_len
+                    && decrypted[decrypted.len() - pad_len..]
+                        .iter()
+                        .all(|&b| b == pad)
+                {
+                    let unpadded = &decrypted[..decrypted.len() - pad_len];
+                    if let Ok(buf) = try_lzma(unpadded) {
+                        return Ok(buf);
+                    }
+                }
+            }
+            Err(raw_err)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BinNetAttach {
     pub attach_type: String,
     pub cat_id: i32,
-    pub id: i32,
+    pub id: i64,
     pub ext_info: String,
     pub child_number: i32,
     pub action: String,
@@ -703,7 +831,7 @@ pub struct BinNetAttach {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BinNetQuote {
-    pub owner_id: i32,
+    pub owner_id: i64,
     pub cli_msg_id: i64,
     pub global_msg_id: i64,
     pub cli_msg_type: i32,
@@ -718,7 +846,7 @@ pub struct BinNetQuote {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BinNetMention {
     pub mtype: i32,
-    pub uid: i32,
+    pub uid: i64,
     pub pos: i32,
     pub len: i32,
 }
@@ -765,7 +893,8 @@ fn iter_tlv(mut data: &[u8]) -> Vec<(u32, &[u8])> {
 
 fn be_i32(b: &[u8]) -> Option<i32> {
     if b.len() >= 4 {
-        Some(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        let tail = &b[b.len() - 4..];
+        Some(i32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]))
     } else if !b.is_empty() {
         let mut arr = [0u8; 4];
         let start = 4 - b.len();
@@ -778,8 +907,9 @@ fn be_i32(b: &[u8]) -> Option<i32> {
 
 fn be_i64(b: &[u8]) -> Option<i64> {
     if b.len() >= 8 {
+        let tail = &b[b.len() - 8..];
         Some(i64::from_be_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7],
         ]))
     } else if b.len() == 4 {
         Some(i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as i64)
@@ -804,7 +934,7 @@ fn parse_binnet_attach(blob: &[u8]) -> BinNetAttach {
         match tag {
             40 => a.attach_type = be_str(val),
             41 => a.cat_id = be_i32(val).unwrap_or(0),
-            42 => a.id = be_i32(val).unwrap_or(0),
+            42 => a.id = be_i64(val).unwrap_or(0),
             43 => a.ext_info = be_str(val),
             44 => a.child_number = be_i32(val).unwrap_or(0),
             45 => a.action = be_str(val),
@@ -826,7 +956,7 @@ fn parse_binnet_quote(blob: &[u8]) -> BinNetQuote {
     let mut q = BinNetQuote::default();
     for (tag, val) in iter_tlv(blob) {
         match tag {
-            80 => q.owner_id = be_i32(val).unwrap_or(0),
+            80 => q.owner_id = be_i64(val).unwrap_or(0),
             81 => q.cli_msg_id = be_i64(val).unwrap_or(0),
             82 => q.global_msg_id = be_i64(val).unwrap_or(0),
             83 => q.cli_msg_type = be_i32(val).unwrap_or(0),
@@ -847,7 +977,7 @@ fn parse_binnet_mention(blob: &[u8]) -> BinNetMention {
     for (tag, val) in iter_tlv(blob) {
         match tag {
             100 => m.mtype = be_i32(val).unwrap_or(0),
-            101 => m.uid = be_i32(val).unwrap_or(0),
+            101 => m.uid = be_i64(val).unwrap_or(0),
             102 => m.pos = be_i32(val).unwrap_or(0),
             103 => m.len = be_i32(val).unwrap_or(0),
             _ => {}
@@ -1300,10 +1430,42 @@ fn query_v1_chat_content(
     Ok(())
 }
 
+struct TempWalStageDir {
+    path: std::path::PathBuf,
+}
+
+impl TempWalStageDir {
+    fn create() -> Result<Self, String> {
+        let base = crate::storage::Storage::data_dir().join("tmp_sync");
+        let dir = base.join(format!("wal_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create wal stage dir: {e}"))?;
+        Ok(Self { path: dir })
+    }
+}
+
+impl Drop for TempWalStageDir {
+    fn drop(&mut self) {
+        for attempt in 0..5u8 {
+            match std::fs::remove_dir_all(&self.path) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) if attempt < 4 => {
+                    std::thread::sleep(std::time::Duration::from_millis(25 * (attempt as u64 + 1)));
+                }
+                Err(_) => break,
+            }
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+}
+
 fn process_v1_single_db(
     fname: &str,
     bytes: &[u8],
-    sidecar_files: &HashMap<String, Vec<u8>>,
+    wal_bytes_opt: Option<&[u8]>,
+    shm_bytes_opt: Option<&[u8]>,
     stats: &mut ExtractV1Stats,
     all: &mut Vec<RawCrossMsg>,
 ) {
@@ -1322,34 +1484,35 @@ fn process_v1_single_db(
         return;
     }
 
-    let wal_key = format!("{fname_lower}-wal");
-    if let Some(wal_bytes) = sidecar_files.get(&wal_key) {
+    if let Some(wal_bytes) = wal_bytes_opt {
         stats.wal_companions += 1;
-        let shm_key = format!("{fname_lower}-shm");
         let wal_disk_name = format!("{fname}-wal");
         let shm_disk_name = format!("{fname}-shm");
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "lvz_crossdb_wal_{}_{}",
-            std::process::id(),
-            stats.db_files
-        ));
+        let stage = match TempWalStageDir::create() {
+            Ok(s) => s,
+            Err(e) => {
+                stats.open_errors += 1;
+                if stats.first_error.is_none() {
+                    stats.first_error = Some(e);
+                }
+                return;
+            }
+        };
         let res: Result<(), (bool, String)> = (|| {
-            std::fs::create_dir_all(&tmp_dir)
-                .map_err(|e| (true, format!("create wal dir: {e}")))?;
-            let db_path = tmp_dir.join(fname);
+            let db_path = stage.path.join(fname);
             std::fs::write(&db_path, bytes)
                 .map_err(|e| (true, format!("write db: {e}")))?;
-            std::fs::write(tmp_dir.join(&wal_disk_name), wal_bytes)
+            std::fs::write(stage.path.join(&wal_disk_name), wal_bytes)
                 .map_err(|e| (true, format!("write wal: {e}")))?;
-            if let Some(shm_bytes) = sidecar_files.get(&shm_key) {
-                let _ = std::fs::write(tmp_dir.join(&shm_disk_name), shm_bytes);
+            if let Some(shm_bytes) = shm_bytes_opt {
+                let _ = std::fs::write(stage.path.join(&shm_disk_name), shm_bytes);
             }
             let conn = Connection::open(&db_path)
                 .map_err(|e| (true, format!("open wal db: {e}")))?;
             query_v1_chat_content(&conn, &owner_plain_id, is_group, all)
                 .map_err(|e| (false, e))
         })();
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        drop(stage);
         if let Err((is_open_err, e)) = res {
             if is_open_err {
                 stats.open_errors += 1;
@@ -1393,24 +1556,28 @@ pub fn extract_raw_rows_v1_with_stats(
     let mut all = Vec::new();
     let mut stats = ExtractV1Stats::default();
 
-    let mut sidecar_files: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut sidecar_files: HashMap<String, &[u8]> = HashMap::new();
     for (raw_name, bytes) in files {
         let fname_lower = normalized_crossdb_basename(raw_name).to_ascii_lowercase();
         if (fname_lower.ends_with(".db-wal") || fname_lower.ends_with(".db-shm")) && !bytes.is_empty()
         {
-            sidecar_files.insert(fname_lower, bytes.clone());
+            sidecar_files.insert(fname_lower, bytes.as_slice());
         }
     }
 
     for (raw_name, bytes) in files {
         stats.total_files += 1;
         let fname = normalized_crossdb_basename(raw_name);
-        process_v1_single_db(fname, bytes, &sidecar_files, &mut stats, &mut all);
+        let fname_lower = fname.to_ascii_lowercase();
+        let wal_opt = sidecar_files.get(&format!("{fname_lower}-wal")).copied();
+        let shm_opt = sidecar_files.get(&format!("{fname_lower}-shm")).copied();
+        process_v1_single_db(fname, bytes, wal_opt, shm_opt, &mut stats, &mut all);
     }
     Ok((all, stats))
 }
 
-/// Consuming variant that frees each `.db` buffer immediately after querying to keep peak RAM low.
+/// Consuming variant that frees each `.db` buffer and its WAL/SHM sidecars immediately after
+/// querying to keep peak RAM low.
 pub fn extract_raw_rows_v1_consuming(
     files: Vec<(String, Vec<u8>)>,
 ) -> Result<(Vec<RawCrossMsg>, ExtractV1Stats), String> {
@@ -1434,7 +1601,19 @@ pub fn extract_raw_rows_v1_consuming(
     }
 
     for (fname, bytes) in db_entries {
-        process_v1_single_db(&fname, &bytes, &sidecar_files, &mut stats, &mut all);
+        let fname_lower = fname.to_ascii_lowercase();
+        let wal_bytes = sidecar_files.remove(&format!("{fname_lower}-wal"));
+        let shm_bytes = sidecar_files.remove(&format!("{fname_lower}-shm"));
+        process_v1_single_db(
+            &fname,
+            &bytes,
+            wal_bytes.as_deref(),
+            shm_bytes.as_deref(),
+            &mut stats,
+            &mut all,
+        );
+        drop(wal_bytes);
+        drop(shm_bytes);
         drop(bytes);
     }
     Ok((all, stats))
@@ -1517,7 +1696,7 @@ pub fn extract_raw_rows_v0(db_bytes: &[u8]) -> Result<Vec<RawCrossMsg>, String> 
     for item in rows.flatten() {
         let (
             raw_owner_id,
-            sender_plain_id,
+            raw_sender_id,
             sender_name,
             raw_msg_type,
             global_msg_id,
@@ -1527,6 +1706,7 @@ pub fn extract_raw_rows_v0(db_bytes: &[u8]) -> Result<Vec<RawCrossMsg>, String> 
             ts_ms,
         ) = item;
         let (owner_plain_id, prefix_grp) = normalize_v0_owner_id(&raw_owner_id);
+        let (sender_plain_id, _) = normalize_v0_owner_id(&raw_sender_id);
         if owner_plain_id.is_empty() {
             continue;
         }
@@ -1540,10 +1720,12 @@ pub fn extract_raw_rows_v0(db_bytes: &[u8]) -> Result<Vec<RawCrossMsg>, String> 
         } else {
             raw_msg_type
         };
-        let attach_json = if attach_raw.trim().starts_with('{') {
-            serde_json::from_str::<Value>(attach_raw.trim()).ok()
-        } else if text.trim().starts_with('{') {
-            serde_json::from_str::<Value>(text.trim()).ok()
+        let attach_trim = attach_raw.trim();
+        let text_trim = text.trim();
+        let attach_json = if attach_trim.starts_with('{') || attach_trim.starts_with('[') {
+            serde_json::from_str::<Value>(attach_trim).ok()
+        } else if text_trim.starts_with('{') || text_trim.starts_with('[') {
+            serde_json::from_str::<Value>(text_trim).ok()
         } else {
             None
         };
@@ -1621,15 +1803,21 @@ fn json_first_url(obj: &Value, keys: &[&str]) -> String {
 }
 
 fn json_first_image_url(obj: &Value, keys: &[&str]) -> String {
+    let mut jxl_fallback = String::new();
     for &k in keys {
         if let Some(s) = obj.get(k).and_then(|v| v.as_str()) {
             let u = clean_http_url(s);
-            if !u.is_empty() && !crate::protocol::is_jxl_url(&u) {
-                return u;
+            if !u.is_empty() && crate::url_guard::is_valid_image_url(&u) {
+                if !crate::protocol::is_jxl_url(&u) {
+                    return u;
+                }
+                if jxl_fallback.is_empty() {
+                    jxl_fallback = u;
+                }
             }
         }
     }
-    json_first_url(obj, keys)
+    jxl_fallback
 }
 
 fn json_val_i64(v: &Value) -> Option<i64> {
@@ -1640,12 +1828,9 @@ fn json_val_i64(v: &Value) -> Option<i64> {
     }
 }
 
-fn json_val_f64(v: &Value) -> Option<f64> {
-    match v {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse::<f64>().ok(),
-        _ => None,
-    }
+fn is_photo_or_gif_type(msg_type: &str) -> bool {
+    matches!(msg_type, "chat.photo" | "chat.doodle" | "chat.gif" | "photo")
+        || msg_type.starts_with("chat.photo.")
 }
 
 fn is_valid_cross_id(raw: &str) -> bool {
@@ -1673,15 +1858,27 @@ struct ResolvedAttach {
     lat_lon: Option<(f64, f64)>,
 }
 
-fn resolve_attach_fields(att: &BinNetAttach, raw_text: &str) -> ResolvedAttach {
+fn resolve_attach_fields(att: &BinNetAttach, raw_text: &str, msg_type: &str) -> ResolvedAttach {
+    let is_photo_gif = is_photo_or_gif_type(msg_type);
+    let init_thumb = clean_http_url(&att.thumb);
     let mut out = ResolvedAttach {
-        id: att.id as i64,
+        id: att.id,
         action: att.action.trim().to_string(),
         title: att.title.trim().to_string(),
         description: att.description.trim().to_string(),
         href: clean_http_url(&att.href),
-        thumb: clean_http_url(&att.thumb),
+        thumb: if crate::url_guard::is_valid_image_url(&init_thumb) {
+            init_thumb
+        } else {
+            String::new()
+        },
         ..Default::default()
+    };
+
+    let thumb_keys: &[&str] = if is_photo_gif {
+        &["thumb", "thumbUrl", "hdThumb", "normalUrl", "coverUrl", "previewUrl", "oriUrl"]
+    } else {
+        &["thumb", "thumbUrl", "hdThumb", "coverUrl", "previewUrl"]
     };
 
     let params_json = parse_json_obj_str(&att.params);
@@ -1741,10 +1938,7 @@ fn resolve_attach_fields(att: &BinNetAttach, raw_text: &str) -> ResolvedAttach {
                 );
             }
             if out.thumb.is_empty() || crate::protocol::is_jxl_url(&out.thumb) {
-                let cand = json_first_image_url(
-                    layer,
-                    &["thumb", "thumbUrl", "hdThumb", "normalUrl", "coverUrl", "previewUrl", "oriUrl"],
-                );
+                let cand = json_first_image_url(layer, thumb_keys);
                 if !cand.is_empty()
                     && (out.thumb.is_empty()
                         || (crate::protocol::is_jxl_url(&out.thumb) && !crate::protocol::is_jxl_url(&cand)))
@@ -1769,20 +1963,7 @@ fn resolve_attach_fields(att: &BinNetAttach, raw_text: &str) -> ResolvedAttach {
                 }
             }
             if out.lat_lon.is_none() {
-                let lat = layer
-                    .get("lat")
-                    .or_else(|| layer.get("latitude"))
-                    .and_then(json_val_f64);
-                let lon = layer
-                    .get("lo")
-                    .or_else(|| layer.get("lon"))
-                    .or_else(|| layer.get("longitude"))
-                    .and_then(json_val_f64);
-                if let (Some(la), Some(lo)) = (lat, lon) {
-                    if crate::map_view::is_valid_lat_lon(la, lo) {
-                        out.lat_lon = Some((la, lo));
-                    }
-                }
+                out.lat_lon = crate::storage::extract_json_lat_lon(layer);
             }
         }
     }
@@ -1797,14 +1978,25 @@ fn resolve_attach_fields(att: &BinNetAttach, raw_text: &str) -> ResolvedAttach {
         }
     }
 
+    if !out.thumb.is_empty()
+        && !crate::storage::is_valid_thumb_url_for_msg(msg_type, &out.thumb, &out.href)
+    {
+        out.thumb.clear();
+    }
+
     out
 }
 
-fn attach_from_json(att: &Value) -> BinNetAttach {
+fn attach_from_json(att: &Value, msg_type: &str) -> BinNetAttach {
     let params_str = match att.get("params") {
         Some(Value::String(s)) => s.clone(),
         Some(other @ Value::Object(_)) => other.to_string(),
         _ => String::new(),
+    };
+    let thumb_keys: &[&str] = if is_photo_or_gif_type(msg_type) {
+        &["thumb", "thumbUrl", "hdThumb", "normalUrl", "coverUrl", "previewUrl", "oriUrl"]
+    } else {
+        &["thumb", "thumbUrl", "hdThumb", "coverUrl", "previewUrl"]
     };
     BinNetAttach {
         attach_type: att.get("type").and_then(|v| v.as_str()).unwrap_or("").to_string(),
@@ -1813,15 +2005,106 @@ fn attach_from_json(att: &Value) -> BinNetAttach {
             .get("id")
             .or_else(|| att.get("stickerId"))
             .and_then(json_val_i64)
-            .unwrap_or(0) as i32,
+            .unwrap_or(0),
+        ext_info: att.to_string(),
         action: att.get("action").and_then(|v| v.as_str()).unwrap_or("").to_string(),
         params: params_str,
         title: json_first_str(att, &["title", "fileName", "file_name"]).to_string(),
         href: json_first_url(att, &["hdUrl", "oriUrl", "href", "url", "src_url", "normalUrl"]),
-        thumb: json_first_image_url(att, &["thumb", "thumbUrl", "hdThumb", "normalUrl"]),
+        thumb: json_first_image_url(att, thumb_keys),
         description: json_first_str(att, &["description", "desc"]).to_string(),
         ..Default::default()
     }
+}
+
+fn clean_quote_body(raw_msg: &str, raw_attach: &str) -> String {
+    let qmsg = raw_msg.trim();
+    if !qmsg.is_empty() {
+        if qmsg.starts_with('{') {
+            if let Some(obj) = parse_json_obj_str(qmsg) {
+                let nested_params = obj.get("params").and_then(|v| match v {
+                    Value::Object(_) => Some(v.clone()),
+                    Value::String(s) => parse_json_obj_str(s),
+                    _ => None,
+                });
+                for layer in [Some(&obj), nested_params.as_ref()].into_iter().flatten() {
+                    let t = json_first_str(
+                        layer,
+                        &[
+                            "title",
+                            "msg",
+                            "text",
+                            "description",
+                            "desc",
+                            "fileName",
+                            "file_name",
+                            "href",
+                        ],
+                    );
+                    if !t.is_empty() && !t.starts_with('{') {
+                        return t.to_string();
+                    }
+                }
+                return "[Đính kèm]".to_string();
+            }
+        }
+        return qmsg.to_string();
+    }
+    let qatt = raw_attach.trim();
+    if !qatt.is_empty() {
+        if let Some(qatt_json) = parse_json_obj_str(qatt) {
+            let qt = json_first_str(
+                &qatt_json,
+                &["title", "description", "fileName", "file_name", "href"],
+            );
+            if !qt.is_empty() && !qt.starts_with('{') {
+                return qt.to_string();
+            }
+        }
+        return "[Đính kèm]".to_string();
+    }
+    String::new()
+}
+
+fn cross_row_fingerprint(conv_id: &str, sender_id: &str, raw: &RawCrossMsg, att_idx: usize) -> u64 {
+    // Deterministic 64-bit FNV-1a over distinguishing row fields so chunked conversion calls
+    // never collide on per-chunk index counters.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(conv_id.as_bytes());
+    mix(sender_id.as_bytes());
+    mix(&raw.ts_ms.to_le_bytes());
+    mix(raw.msg_type_str.as_bytes());
+    mix(raw.global_msg_id.trim().as_bytes());
+    mix(raw.cli_msg_id.trim().as_bytes());
+    mix(raw.text.as_bytes());
+    mix(&(att_idx as u64).to_le_bytes());
+    if let Some(bn) = &raw.bin_net {
+        for att in &bn.attachs {
+            mix(att.attach_type.as_bytes());
+            mix(&att.id.to_le_bytes());
+            mix(att.href.as_bytes());
+            mix(att.thumb.as_bytes());
+            mix(att.title.as_bytes());
+            mix(att.params.as_bytes());
+        }
+        if let Some(q) = &bn.quote {
+            mix(&q.global_msg_id.to_le_bytes());
+            mix(&q.cli_msg_id.to_le_bytes());
+            mix(q.msg.as_bytes());
+        }
+    }
+    if let Some(aj) = &raw.attach_json {
+        mix(aj.to_string().as_bytes());
+    }
+    h
 }
 
 pub struct ConvertedCrossResult {
@@ -1844,8 +2127,9 @@ pub fn convert_cross_msgs_to_chat_messages(
     let mut unknown_senders = HashSet::new();
     let mut used_keys: HashSet<(String, String)> = HashSet::with_capacity(raw_msgs.len());
     let mut unmapped_conv_fallback_msgs = 0usize;
+    let norm_self_uid = normalize_v0_owner_id(raw_self_uid).0;
 
-    for (idx, raw) in raw_msgs.iter().enumerate() {
+    for raw in raw_msgs {
         let oid_clean = raw.owner_plain_id.trim();
         if oid_clean.is_empty() || oid_clean == "0" {
             continue;
@@ -1870,18 +2154,19 @@ pub fn convert_cross_msgs_to_chat_messages(
             }
         };
 
-        let is_self = (!raw_self_uid.is_empty() && raw.sender_plain_id == raw_self_uid)
-            || raw.sender_plain_id == "0";
+        let sender_plain = normalize_v0_owner_id(&raw.sender_plain_id).0;
+        let is_self = (!norm_self_uid.is_empty() && sender_plain == norm_self_uid)
+            || sender_plain == "0";
         let sender_id = if is_self {
             self_noise_uid.to_string()
         } else {
             noise_map
                 .uid_map
-                .get(&raw.sender_plain_id)
+                .get(&sender_plain)
                 .cloned()
-                .unwrap_or_else(|| raw.sender_plain_id.clone())
+                .unwrap_or_else(|| sender_plain.clone())
         };
-        if !is_self && !sender_id.is_empty() && sender_id != raw.sender_plain_id {
+        if !is_self && !sender_id.is_empty() && sender_id != sender_plain {
             unknown_senders.insert(sender_id.clone());
         }
 
@@ -1897,7 +2182,8 @@ pub fn convert_cross_msgs_to_chat_messages(
         } else if is_valid_cross_id(&raw.cli_msg_id) {
             raw.cli_msg_id.trim().to_string()
         } else {
-            format!("mb-{}-{idx}", raw.ts_ms)
+            let fp = cross_row_fingerprint(&conv_id, &sender_id, raw, 0);
+            format!("mb-{}-{fp:016x}", raw.ts_ms)
         };
         let cli_msg_id = if is_valid_cross_id(&raw.cli_msg_id) {
             raw.cli_msg_id.trim().to_string()
@@ -1910,23 +2196,7 @@ pub fn convert_cross_msgs_to_chat_messages(
         if let Some(bn) = &raw.bin_net {
             attach_list.extend(bn.attachs.iter().cloned());
             if let Some(q) = &bn.quote {
-                let qmsg = q.msg.trim();
-                let qbody = if !qmsg.is_empty() {
-                    qmsg.to_string()
-                } else if !q.attach.trim().is_empty() {
-                    if let Some(qatt_json) = parse_json_obj_str(&q.attach) {
-                        let qt = json_first_str(&qatt_json, &["title", "description", "href"]);
-                        if !qt.is_empty() {
-                            qt.to_string()
-                        } else {
-                            "[Đính kèm]".to_string()
-                        }
-                    } else {
-                        "[Đính kèm]".to_string()
-                    }
-                } else {
-                    String::new()
-                };
+                let qbody = clean_quote_body(&q.msg, &q.attach);
                 if !qbody.is_empty() {
                     let who = if !q.from_d.trim().is_empty() {
                         q.from_d.trim()
@@ -1940,36 +2210,80 @@ pub fn convert_cross_msgs_to_chat_messages(
         if attach_list.is_empty() {
             if let Some(aj) = &raw.attach_json {
                 if let Some(q) = aj.get("quote") {
-                    let qmsg = q.get("msg").and_then(|v| v.as_str()).unwrap_or("").trim();
-                    if !qmsg.is_empty() {
+                    let qmsg = q.get("msg").and_then(|v| v.as_str()).unwrap_or("");
+                    let qatt_str = match q.get("attach") {
+                        Some(Value::String(s)) => s.clone(),
+                        Some(other @ Value::Object(_)) => other.to_string(),
+                        _ => String::new(),
+                    };
+                    let qbody = clean_quote_body(qmsg, &qatt_str);
+                    if !qbody.is_empty() {
                         let who = q
                             .get("fromD")
                             .and_then(|v| v.as_str())
-                            .unwrap_or("Trả lời")
-                            .trim();
-                        quote_preview = format!("{who}: {qmsg}");
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Trả lời");
+                        quote_preview = format!("{who}: {qbody}");
                     }
                 }
                 if let Some(att) = aj.get("attach") {
-                    attach_list.push(attach_from_json(att));
+                    match att {
+                        Value::Array(arr) => {
+                            for item in arr {
+                                if item.is_object() {
+                                    attach_list.push(attach_from_json(item, &raw.msg_type_str));
+                                }
+                            }
+                        }
+                        Value::String(s) => {
+                            let st = s.trim();
+                            if st.starts_with('[') {
+                                if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(st) {
+                                    for item in arr {
+                                        if item.is_object() {
+                                            attach_list
+                                                .push(attach_from_json(&item, &raw.msg_type_str));
+                                        }
+                                    }
+                                }
+                            } else if let Some(obj) = parse_json_obj_str(st) {
+                                attach_list.push(attach_from_json(&obj, &raw.msg_type_str));
+                            }
+                        }
+                        Value::Object(_) => {
+                            attach_list.push(attach_from_json(att, &raw.msg_type_str));
+                        }
+                        _ => {}
+                    }
+                } else if let Value::Array(arr) = aj {
+                    for item in arr {
+                        if item.is_object() {
+                            attach_list.push(attach_from_json(item, &raw.msg_type_str));
+                        }
+                    }
                 } else if aj.get("href").is_some()
                     || aj.get("oriUrl").is_some()
                     || aj.get("hdUrl").is_some()
                     || aj.get("thumb").is_some()
                     || aj.get("title").is_some()
                     || aj.get("lat").is_some()
+                    || aj.get("latitude").is_some()
+                    || aj.get("location").is_some()
+                    || aj.get("geo").is_some()
+                    || aj.get("params").is_some()
                     || aj.get("id").is_some()
                 {
-                    attach_list.push(attach_from_json(aj));
+                    attach_list.push(attach_from_json(aj, &raw.msg_type_str));
                 }
             } else if raw.text.trim().starts_with('{') {
                 if let Some(tj) = parse_json_obj_str(&raw.text) {
-                    attach_list.push(attach_from_json(&tj));
+                    attach_list.push(attach_from_json(&tj, &raw.msg_type_str));
                 }
             }
         }
 
-        let raw_text_is_json = raw.text.trim().starts_with('{');
+        let raw_text_is_json = raw.text.trim().starts_with('{') || raw.text.trim().starts_with('[');
         let plain_caption = if raw_text_is_json {
             ""
         } else {
@@ -1977,7 +2291,13 @@ pub fn convert_cross_msgs_to_chat_messages(
         };
         let expand_multi = matches!(
             raw.msg_type_str.as_str(),
-            "chat.photo" | "chat.doodle" | "chat.gif" | "chat.video.msg" | "chat.video.live.msg" | "share.file"
+            "chat.photo"
+                | "chat.doodle"
+                | "chat.gif"
+                | "chat.video.msg"
+                | "chat.video.live.msg"
+                | "share.file"
+                | "chat.file"
         ) && attach_list.len() > 1;
 
         let att_slots: Vec<Option<BinNetAttach>> = if expand_multi {
@@ -1993,12 +2313,18 @@ pub fn convert_cross_msgs_to_chat_messages(
                 format!("{base_msg_id}#att{att_idx}")
             };
             if !used_keys.insert((conv_id.clone(), msg_id.clone())) {
-                let disambig = if has_valid_global && att_idx == 0 {
-                    format!("{msg_id}-d{idx}")
+                let fp = cross_row_fingerprint(&conv_id, &sender_id, raw, att_idx);
+                let tag = if has_valid_global && att_idx == 0 {
+                    'd'
                 } else {
-                    format!("{msg_id}-r{idx}")
+                    'r'
                 };
-                used_keys.insert((conv_id.clone(), disambig.clone()));
+                let mut disambig = format!("{msg_id}-{tag}{fp:08x}");
+                let mut seq = 1u32;
+                while !used_keys.insert((conv_id.clone(), disambig.clone())) {
+                    disambig = format!("{msg_id}-{tag}{fp:08x}-{seq}");
+                    seq = seq.saturating_add(1);
+                }
                 msg_id = disambig;
             }
             let row_cli_id = if att_idx == 0 {
@@ -2009,7 +2335,7 @@ pub fn convert_cross_msgs_to_chat_messages(
 
             let resolved = attach_opt
                 .as_ref()
-                .map(|att| resolve_attach_fields(att, &raw.text));
+                .map(|att| resolve_attach_fields(att, &raw.text, &raw.msg_type_str));
 
             let mut thumb_url = String::new();
             let mut file_url = String::new();
@@ -2024,7 +2350,9 @@ pub fn convert_cross_msgs_to_chat_messages(
                         raw.text.clone()
                     } else if let Some(r) = &resolved {
                         file_url = r.href.clone();
-                        thumb_url = r.thumb.clone();
+                        if crate::storage::is_valid_thumb_url_for_msg(&msg_type, &r.thumb, &file_url) {
+                            thumb_url = r.thumb.clone();
+                        }
                         if !r.title.is_empty() {
                             r.title.clone()
                         } else if !r.description.is_empty() {
@@ -2046,7 +2374,7 @@ pub fn convert_cross_msgs_to_chat_messages(
                                 r.id
                             );
                             sticker_refs.push((conv_id.clone(), msg_id.clone(), r.id));
-                        } else if !r.thumb.is_empty() {
+                        } else if crate::url_guard::is_valid_image_url(&r.thumb) {
                             thumb_url = r.thumb.clone();
                         }
                     }
@@ -2055,9 +2383,13 @@ pub fn convert_cross_msgs_to_chat_messages(
                 "chat.photo" | "chat.doodle" => {
                     let mut label = String::new();
                     if let Some(r) = &resolved {
-                        thumb_url = r.thumb.clone();
                         file_url = r.href.clone();
-                        if thumb_url.is_empty() {
+                        if crate::storage::is_valid_thumb_url_for_msg(&msg_type, &r.thumb, &file_url) {
+                            thumb_url = r.thumb.clone();
+                        }
+                        if thumb_url.is_empty()
+                            && crate::storage::is_valid_thumb_url_for_msg(&msg_type, &file_url, &file_url)
+                        {
                             thumb_url = file_url.clone();
                         }
                         if file_url.is_empty() {
@@ -2073,7 +2405,9 @@ pub fn convert_cross_msgs_to_chat_messages(
                         let u = extract_first_http_url(plain_caption);
                         if !u.is_empty() {
                             file_url = u.clone();
-                            if thumb_url.is_empty() {
+                            if thumb_url.is_empty()
+                                && crate::storage::is_valid_thumb_url_for_msg(&msg_type, &u, &u)
+                            {
                                 thumb_url = u;
                             }
                         }
@@ -2091,10 +2425,12 @@ pub fn convert_cross_msgs_to_chat_messages(
                         format!("[Hình ảnh] {label}")
                     }
                 }
-                "share.file" => {
+                "share.file" | "chat.file" => {
                     if let Some(r) = &resolved {
                         file_url = r.href.clone();
-                        thumb_url = r.thumb.clone();
+                        if crate::storage::is_valid_thumb_url_for_msg(&msg_type, &r.thumb, &file_url) {
+                            thumb_url = r.thumb.clone();
+                        }
                         let title = if !r.title.is_empty() {
                             r.title.as_str()
                         } else {
@@ -2117,8 +2453,10 @@ pub fn convert_cross_msgs_to_chat_messages(
                     let mut head = "[Video]".to_string();
                     let mut label = String::new();
                     if let Some(r) = &resolved {
-                        thumb_url = r.thumb.clone();
                         file_url = r.href.clone();
+                        if crate::storage::is_valid_thumb_url_for_msg(&msg_type, &r.thumb, &file_url) {
+                            thumb_url = r.thumb.clone();
+                        }
                         if file_url.is_empty() {
                             file_url = thumb_url.clone();
                         }
@@ -2159,9 +2497,13 @@ pub fn convert_cross_msgs_to_chat_messages(
                 }
                 "chat.gif" => {
                     if let Some(r) = &resolved {
-                        thumb_url = r.thumb.clone();
                         file_url = r.href.clone();
-                        if thumb_url.is_empty() {
+                        if crate::storage::is_valid_thumb_url_for_msg(&msg_type, &r.thumb, &file_url) {
+                            thumb_url = r.thumb.clone();
+                        }
+                        if thumb_url.is_empty()
+                            && crate::storage::is_valid_thumb_url_for_msg(&msg_type, &file_url, &file_url)
+                        {
                             thumb_url = file_url.clone();
                         }
                         if file_url.is_empty() {
@@ -2195,9 +2537,7 @@ pub fn convert_cross_msgs_to_chat_messages(
                             } else {
                                 extract_first_http_url(plain_caption)
                             };
-                            if !r.thumb.is_empty()
-                                && crate::protocol::is_valid_image_url(&r.thumb, &file_url)
-                            {
+                            if crate::storage::is_valid_thumb_url_for_msg(&msg_type, &r.thumb, &file_url) {
                                 thumb_url = r.thumb.clone();
                             }
                             let caption = if !plain_caption.is_empty() {
@@ -2226,9 +2566,7 @@ pub fn convert_cross_msgs_to_chat_messages(
                         } else {
                             extract_first_http_url(plain_caption)
                         };
-                        if !r.thumb.is_empty()
-                            && crate::protocol::is_valid_image_url(&r.thumb, &file_url)
-                        {
+                        if crate::storage::is_valid_thumb_url_for_msg(&msg_type, &r.thumb, &file_url) {
                             thumb_url = r.thumb.clone();
                         }
                     } else if !plain_caption.is_empty() {
@@ -2254,10 +2592,15 @@ pub fn convert_cross_msgs_to_chat_messages(
                 }
                 "chat.location.new" => {
                     if let Some(r) = &resolved {
-                        file_url = if !r.href.is_empty() {
+                        let href_has_coords = !r.href.is_empty()
+                            && crate::map_view::extract_map_coords("chat.location.new", "", &r.href)
+                                .is_some();
+                        file_url = if href_has_coords {
                             r.href.clone()
                         } else if let Some((la, lo)) = r.lat_lon {
                             crate::map_view::google_maps_url(la, lo)
+                        } else if !r.href.is_empty() {
+                            r.href.clone()
                         } else {
                             extract_first_http_url(plain_caption)
                         };
@@ -2273,6 +2616,13 @@ pub fn convert_cross_msgs_to_chat_messages(
                         }
                     } else if !plain_caption.is_empty() {
                         file_url = extract_first_http_url(plain_caption);
+                        if file_url.is_empty() {
+                            if let Some(coords) =
+                                crate::map_view::extract_map_coords("chat.location.new", plain_caption, "")
+                            {
+                                file_url = crate::map_view::google_maps_url(coords.lat, coords.lon);
+                            }
+                        }
                         format!("[Vị trí] {plain_caption}")
                     } else {
                         "[Vị trí]".to_string()
@@ -2281,7 +2631,9 @@ pub fn convert_cross_msgs_to_chat_messages(
                 "chat.ecard" | "group.poll" | "chat.todo" => {
                     if let Some(r) = &resolved {
                         file_url = r.href.clone();
-                        thumb_url = r.thumb.clone();
+                        if crate::storage::is_valid_thumb_url_for_msg(&msg_type, &r.thumb, &file_url) {
+                            thumb_url = r.thumb.clone();
+                        }
                         let label = if !plain_caption.is_empty() {
                             plain_caption
                         } else if !r.title.is_empty() {
@@ -2308,7 +2660,9 @@ pub fn convert_cross_msgs_to_chat_messages(
                 _ => {
                     if let Some(r) = &resolved {
                         file_url = r.href.clone();
-                        thumb_url = r.thumb.clone();
+                        if crate::storage::is_valid_thumb_url_for_msg(&msg_type, &r.thumb, &file_url) {
+                            thumb_url = r.thumb.clone();
+                        }
                     }
                     if !plain_caption.is_empty() {
                         plain_caption.to_string()
@@ -3054,5 +3408,388 @@ mod tests {
 
         let oa = res.messages.iter().find(|m| m.conv_id == "888888").unwrap();
         assert_eq!(oa.content, "Kept unmapped OA");
+    }
+
+    #[test]
+    fn p0_5_v0_rejects_oversized_lzma_dictionary_before_decompress() {
+        type Aes128CbcEnc = cbc::Encryptor<Aes128>;
+
+        // Craft a 13-byte LZMA header declaring a 128 MiB dictionary (> 64 MiB cap)
+        let mut fake_lzma = vec![0u8; 32];
+        fake_lzma[0] = 0x5d; // standard lc=3, lp=0, pb=2
+        fake_lzma[1..5].copy_from_slice(&(128u32 * 1024 * 1024).to_le_bytes());
+        fake_lzma[5..13].copy_from_slice(&1024u64.to_le_bytes());
+
+        let raw_key = b"dict-bomb-test-key";
+        let pass_b64 = B64.encode(raw_key);
+        let md5_hex = format!("{:x}", Md5::digest(pass_b64.as_bytes()));
+        let key16 = &md5_hex.as_bytes()[..16];
+        let iv = [0x11u8; 16];
+
+        let mut ct = fake_lzma.clone();
+        let mut enc = Aes128CbcEnc::new(GenericArray::from_slice(key16), GenericArray::from_slice(&iv));
+        for block in ct.as_chunks_mut::<16>().0 {
+            enc.encrypt_block_mut(GenericArray::from_mut_slice(block));
+        }
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&[0u8; 64]);
+        payload.extend_from_slice(&iv);
+        payload.extend_from_slice(&ct);
+
+        let err = decrypt_and_extract_v0(&payload, raw_key).unwrap_err();
+        assert!(
+            err.contains("dictionary size") && err.contains("limit"),
+            "expected LZMA dict cap rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn p1_18_binnet_64bit_integers_and_v0_trailing_0x01_no_false_pkcs7_strip() {
+        // 1. BinNet 8-byte 64-bit owner_id, uid, id (both > i32::MAX and < 2^32) + be_i32 on 8 bytes
+        let big_owner: i64 = 5_123_456_789;
+        let small_8b_uid: i64 = 777;
+        let big_attach_id: i64 = 9_876_543_210;
+
+        let mut att = Vec::new();
+        put_tlv(&mut att, 41, &42i64.to_be_bytes()); // 8-byte small i32 -> must read low 4 bytes (42, not 0!)
+        put_tlv(&mut att, 42, &big_attach_id.to_be_bytes());
+
+        let mut quote = Vec::new();
+        put_tlv(&mut quote, 80, &big_owner.to_be_bytes());
+        put_tlv(
+            &mut quote,
+            86,
+            r#"{"title":"Ảnh hóa đơn","href":"https://example.org/bill.jpg"}"#.as_bytes(),
+        );
+        put_tlv(&mut quote, 88, b"Bob");
+
+        let mut mention = Vec::new();
+        put_tlv(&mut mention, 101, &small_8b_uid.to_be_bytes());
+
+        let mut root = Vec::new();
+        put_tlv(&mut root, 6, &att);
+        put_tlv(&mut root, 7, &quote);
+        put_tlv(&mut root, 8, &mention);
+
+        let parsed = parse_bin_net(&root);
+        assert_eq!(parsed.attachs[0].cat_id, 42);
+        assert_eq!(parsed.attachs[0].id, big_attach_id);
+        assert_eq!(parsed.quote.as_ref().unwrap().owner_id, big_owner);
+        assert_eq!(parsed.mentions[0].uid, small_8b_uid);
+
+        // Clean quote.msg JSON (P2-9)
+        let raw_q = RawCrossMsg {
+            owner_plain_id: "1001".to_string(),
+            is_group: false,
+            sender_plain_id: "1001".to_string(),
+            sender_name: "Bob".to_string(),
+            msg_type_str: "webchat".to_string(),
+            global_msg_id: "9001".to_string(),
+            cli_msg_id: "9001".to_string(),
+            text: "Xem nhé".to_string(),
+            ts_ms: 1000,
+            bin_net: Some(parsed),
+            attach_json: None,
+        };
+        let conv_q = convert_cross_msgs_to_chat_messages(&[raw_q], "999", "999", "Me", &ZNoiseMap::default());
+        assert_eq!(conv_q.messages[0].quote_preview, "Bob: Ảnh hóa đơn");
+
+        // 2. V0 unpadded LZMA whose exact consumed length % 16 == 0 and final byte == 0x01
+        //    (verifying that stripping the trailing 0x01 fails, while raw-LZMA-first succeeds).
+        type Aes128CbcEnc = cbc::Encryptor<Aes128>;
+        let mut chosen: Option<(Vec<u8>, Vec<u8>)> = None;
+        for seed in 0u64..2048 {
+            let len = 20usize + (seed as usize % 64);
+            let mut state = seed
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(0xBF58_476D_1CE4_E5B9);
+            let mut plain = Vec::with_capacity(len);
+            for _ in 0..len {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                plain.push((state >> 56) as u8);
+            }
+            let opts = lzma_rs::compress::Options {
+                unpacked_size: lzma_rs::compress::UnpackedSize::WriteToHeader(Some(
+                    plain.len() as u64,
+                )),
+            };
+            let mut lzma_buf = Vec::new();
+            lzma_rs::lzma_compress_with_options(&mut Cursor::new(&plain), &mut lzma_buf, &opts)
+                .unwrap();
+            let mut cur = Cursor::new(&lzma_buf);
+            let mut decoded = Vec::new();
+            if lzma_rs::lzma_decompress(&mut cur, &mut decoded).is_ok() && decoded == plain {
+                let consumed = cur.position() as usize;
+                if consumed >= 16 && consumed.is_multiple_of(16) {
+                    // RangeDecoder's final consumed byte is the LSB of `code` (within a >=2^24 range),
+                    // so a real LZMA encoder can emit 0x01 there while stripping it triggers UnexpectedEof.
+                    let mut exact = lzma_buf[..consumed].to_vec();
+                    exact[consumed - 1] = 0x01;
+                    let mut recheck = Vec::new();
+                    let raw_ok = lzma_rs::lzma_decompress(&mut Cursor::new(&exact), &mut recheck)
+                        .is_ok()
+                        && recheck == plain;
+                    let stripped_fails = lzma_rs::lzma_decompress(
+                        &mut Cursor::new(&exact[..consumed - 1]),
+                        &mut Vec::new(),
+                    )
+                    .is_err();
+                    if raw_ok && stripped_fails {
+                        chosen = Some((plain, exact));
+                        break;
+                    }
+                }
+            }
+        }
+        let (plain_01, lzma_01) = chosen
+            .expect("should produce a 16-byte-aligned LZMA stream ending in required 0x01 byte");
+        let raw_key = b"v0-0x01-test-key";
+        let pass_b64 = B64.encode(raw_key);
+        let md5_hex = format!("{:x}", Md5::digest(pass_b64.as_bytes()));
+        let key16 = &md5_hex.as_bytes()[..16];
+        let iv = [0x24u8; 16];
+        let mut ct = lzma_01;
+        let mut enc = Aes128CbcEnc::new(GenericArray::from_slice(key16), GenericArray::from_slice(&iv));
+        for block in ct.as_chunks_mut::<16>().0 {
+            enc.encrypt_block_mut(GenericArray::from_mut_slice(block));
+        }
+        let mut encrypted = Vec::new();
+        encrypted.extend_from_slice(&0u32.to_le_bytes());
+        encrypted.extend_from_slice(&[0u8; 64]);
+        encrypted.extend_from_slice(&iv);
+        encrypted.extend_from_slice(&ct);
+
+        let recovered = decrypt_and_extract_v0(&encrypted, raw_key)
+            .expect("unpadded LZMA ending in 0x01 must not be falsely PKCS#7 stripped");
+        assert_eq!(recovered, plain_01);
+
+        // 3. Genuine PKCS#7-padded V0 stream (EOS-marked LZMA) still succeeds via PKCS#7 fallback
+        use cbc::cipher::block_padding::Pkcs7;
+        let mut eos_lzma = Vec::new();
+        lzma_rs::lzma_compress(&mut Cursor::new(&plain_01), &mut eos_lzma).unwrap();
+        let pt_len = eos_lzma.len();
+        eos_lzma.resize(pt_len + 16, 0);
+        let ct_pkcs7 =
+            Aes128CbcEnc::new(GenericArray::from_slice(key16), GenericArray::from_slice(&iv))
+                .encrypt_padded_mut::<Pkcs7>(&mut eos_lzma, pt_len)
+                .unwrap();
+        let mut enc_pkcs7 = Vec::new();
+        enc_pkcs7.extend_from_slice(&0u32.to_le_bytes());
+        enc_pkcs7.extend_from_slice(&[0u8; 64]);
+        enc_pkcs7.extend_from_slice(&iv);
+        enc_pkcs7.extend_from_slice(ct_pkcs7);
+        let recovered_pkcs7 = decrypt_and_extract_v0(&enc_pkcs7, raw_key)
+            .expect("PKCS#7-padded V0 stream must still succeed via fallback");
+        assert_eq!(recovered_pkcs7, plain_01);
+    }
+
+    #[test]
+    fn p1_2_p1_12_p1_13_p1_17_p2_9_cross_sync_media_coords_chunks_and_v0_normalization() {
+        // 1. Cross-chunk deterministic synthetic IDs never collide across separate chunk calls
+        let row_chunk_a = RawCrossMsg {
+            owner_plain_id: "1001".to_string(),
+            is_group: false,
+            sender_plain_id: "1001".to_string(),
+            sender_name: "Alice".to_string(),
+            msg_type_str: "webchat".to_string(),
+            global_msg_id: "0".to_string(),
+            cli_msg_id: "0".to_string(),
+            text: "Chunk A message".to_string(),
+            ts_ms: 1700000000000,
+            bin_net: None,
+            attach_json: None,
+        };
+        let row_chunk_b = RawCrossMsg {
+            text: "Chunk B message".to_string(),
+            ..row_chunk_a.clone()
+        };
+        let map = ZNoiseMap::default();
+        let res_a = convert_cross_msgs_to_chat_messages(&[row_chunk_a], "999", "999", "Me", &map);
+        let res_b = convert_cross_msgs_to_chat_messages(&[row_chunk_b], "999", "999", "Me", &map);
+        assert_ne!(
+            res_a.messages[0].msg_id, res_b.messages[0].msg_id,
+            "separate chunks at idx=0 must produce distinct synthetic IDs"
+        );
+
+        // 2. P1-2: Non-image thumb URLs (dlfl.vn, .mp4, x.com, normalUrl/oriUrl on share.file) rejected
+        let mut bad_file_att = Vec::new();
+        put_tlv(&mut bad_file_att, 47, b"archive.zip");
+        put_tlv(&mut bad_file_att, 48, b"https://file-stal-14.dlfl.vn/gr/abc");
+        put_tlv(
+            &mut bad_file_att,
+            46,
+            br#"{"oriUrl":"https://file-stal-14.dlfl.vn/gr/abc","normalUrl":"https://cdn.example/clip.mp4"}"#,
+        );
+        let mut bad_file_bin = Vec::new();
+        put_tlv(&mut bad_file_bin, 6, &bad_file_att);
+
+        let mut bad_rec_att = Vec::new();
+        put_tlv(&mut bad_rec_att, 47, b"Tweet");
+        put_tlv(&mut bad_rec_att, 48, b"https://x.com/user/status/999");
+        put_tlv(&mut bad_rec_att, 49, b"https://x.com/user/status/999");
+        let mut bad_rec_bin = Vec::new();
+        put_tlv(&mut bad_rec_bin, 6, &bad_rec_att);
+
+        // 3. P1-13: Stringified & nested geo coords + V0 latitude/params + P2-9 chat.file multi-attach
+        let loc_v0_json: Value = serde_json::from_str(
+            r#"{"latitude":"10.7769","lng":"106.7009","title":"Nhà Thờ Đức Bà"}"#,
+        )
+        .unwrap();
+        let loc_geo_json: Value = serde_json::from_str(
+            r#"{"params":{"geo":{"lat":"21.0285","lon":"105.8542"}},"title":"Hà Nội"}"#,
+        )
+        .unwrap();
+        let multi_chat_file_json: Value = serde_json::from_str(
+            r#"{"attach":[{"title":"a.pdf","href":"https://cdn.example/a.pdf"},{"title":"b.pdf","href":"https://cdn.example/b.pdf"}]}"#,
+        )
+        .unwrap();
+
+        let rows = vec![
+            RawCrossMsg {
+                owner_plain_id: "1001".to_string(),
+                is_group: false,
+                sender_plain_id: "u1001".to_string(), // P1-17 u-prefix sender normalized
+                sender_name: "Alice".to_string(),
+                msg_type_str: "share.file".to_string(),
+                global_msg_id: "101".to_string(),
+                cli_msg_id: "101".to_string(),
+                text: String::new(),
+                ts_ms: 1000,
+                bin_net: Some(parse_bin_net(&bad_file_bin)),
+                attach_json: None,
+            },
+            RawCrossMsg {
+                owner_plain_id: "1001".to_string(),
+                is_group: false,
+                sender_plain_id: "u999".to_string(), // matches raw_self_uid="999" after u-strip
+                sender_name: String::new(),
+                msg_type_str: "chat.recommended".to_string(),
+                global_msg_id: "102".to_string(),
+                cli_msg_id: "102".to_string(),
+                text: String::new(),
+                ts_ms: 2000,
+                bin_net: Some(parse_bin_net(&bad_rec_bin)),
+                attach_json: None,
+            },
+            RawCrossMsg {
+                owner_plain_id: "1001".to_string(),
+                is_group: false,
+                sender_plain_id: "1001".to_string(),
+                sender_name: "Alice".to_string(),
+                msg_type_str: "chat.location.new".to_string(),
+                global_msg_id: "103".to_string(),
+                cli_msg_id: "103".to_string(),
+                text: String::new(),
+                ts_ms: 3000,
+                bin_net: None,
+                attach_json: Some(loc_v0_json),
+            },
+            RawCrossMsg {
+                owner_plain_id: "1001".to_string(),
+                is_group: false,
+                sender_plain_id: "1001".to_string(),
+                sender_name: "Alice".to_string(),
+                msg_type_str: "chat.location.new".to_string(),
+                global_msg_id: "104".to_string(),
+                cli_msg_id: "104".to_string(),
+                text: String::new(),
+                ts_ms: 4000,
+                bin_net: None,
+                attach_json: Some(loc_geo_json),
+            },
+            RawCrossMsg {
+                owner_plain_id: "1001".to_string(),
+                is_group: false,
+                sender_plain_id: "1001".to_string(),
+                sender_name: "Alice".to_string(),
+                msg_type_str: "chat.file".to_string(),
+                global_msg_id: "105".to_string(),
+                cli_msg_id: "105".to_string(),
+                text: String::new(),
+                ts_ms: 5000,
+                bin_net: None,
+                attach_json: Some(multi_chat_file_json),
+            },
+        ];
+
+        let mut zmap = ZNoiseMap::default();
+        zmap.uid_map.insert("1001".to_string(), "1000000000000001001".to_string());
+        let res = convert_cross_msgs_to_chat_messages(&rows, "999", "1000000000000000999", "Me", &zmap);
+
+        let f_msg = res.messages.iter().find(|m| m.msg_id == "101").unwrap();
+        assert_eq!(f_msg.thumb_url, "", "dlfl.vn / mp4 must not populate share.file thumb_url");
+        assert_eq!(f_msg.sender_id, "1000000000000001001", "u1001 must normalize for znoise");
+
+        let rec_msg = res.messages.iter().find(|m| m.msg_id == "102").unwrap();
+        assert!(rec_msg.is_self, "u999 must normalize to match raw_self_uid");
+        assert_eq!(rec_msg.thumb_url, "", "x.com webpage URL must not populate thumb_url");
+
+        let loc1 = res.messages.iter().find(|m| m.msg_id == "103").unwrap();
+        assert_eq!(loc1.file_url, "https://maps.google.com/?q=10.776900,106.700900");
+        assert_eq!(loc1.content, "[Vị trí] Nhà Thờ Đức Bà");
+
+        let loc2 = res.messages.iter().find(|m| m.msg_id == "104").unwrap();
+        assert_eq!(loc2.file_url, "https://maps.google.com/?q=21.028500,105.854200");
+        assert_eq!(loc2.content, "[Vị trí] Hà Nội");
+
+        let chat_files: Vec<&ChatMessage> = res.messages.iter().filter(|m| m.msg_type == "chat.file").collect();
+        assert_eq!(chat_files.len(), 2, "chat.file V0 attach array must expand multi-attach");
+        assert_eq!(chat_files[0].file_url, "https://cdn.example/a.pdf");
+        assert_eq!(chat_files[1].file_url, "https://cdn.example/b.pdf");
+    }
+
+    #[test]
+    fn p2_9_v2_handles_long_filename_and_xz_4byte_nul_stream_padding() {
+        let long_name = format!("{}/100001.db", "nested_folder_segment".repeat(8));
+        assert!(long_name.len() > 128, "filename exceeds legacy 128-byte cap");
+        let f1_data = b"part-one-sqlite-payload".to_vec();
+        let f2_data = b"part-two-sqlite-payload".to_vec();
+
+        let mut xz1 = Vec::new();
+        lzma_rs::xz_compress(&mut Cursor::new(&f1_data), &mut xz1).unwrap();
+        let mut xz2 = Vec::new();
+        lzma_rs::xz_compress(&mut Cursor::new(&f2_data), &mut xz2).unwrap();
+
+        let mut compressed_concat = Vec::new();
+        compressed_concat.extend_from_slice(&xz1);
+        compressed_concat.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]); // 8-byte XZ NUL stream padding
+        compressed_concat.extend_from_slice(&xz2);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&2u32.to_be_bytes());
+        for (nm, dt) in [(long_name.as_str(), &f1_data), ("200002.db", &f2_data)] {
+            body.extend_from_slice(&(nm.len() as u32).to_be_bytes());
+            body.extend_from_slice(nm.as_bytes());
+            body.extend_from_slice(&(dt.len() as u32).to_be_bytes());
+        }
+        body.extend_from_slice(&compressed_concat);
+
+        let total_len = 14 + body.len();
+        let hash = xxhash32(&body, 0);
+        let mut container = Vec::new();
+        container.extend_from_slice(b"ZDB4.0");
+        container.extend_from_slice(&(total_len as u32).to_be_bytes());
+        container.extend_from_slice(&hash.to_be_bytes());
+        container.extend_from_slice(&body);
+        while container.len() % 16 != 0 {
+            container.push(0);
+        }
+
+        let raw_key = [0x55u8; 16];
+        let hex_upper = hex::encode_upper(raw_key);
+        let key32 = hex_upper.as_bytes();
+        let iv = [0u8; 16];
+        let mut enc = Aes256CbcEnc::new(GenericArray::from_slice(key32), GenericArray::from_slice(&iv));
+        for block in container.as_chunks_mut::<16>().0 {
+            enc.encrypt_block_mut(GenericArray::from_mut_slice(block));
+        }
+
+        let extracted = decrypt_and_extract_v2(&container, &raw_key).expect("V2 extract with long path + XZ NUL padding");
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0].0, long_name);
+        assert_eq!(extracted[0].1, f1_data);
+        assert_eq!(extracted[1].0, "200002.db");
+        assert_eq!(extracted[1].1, f2_data);
     }
 }

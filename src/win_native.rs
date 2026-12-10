@@ -1,33 +1,58 @@
 //! Native Windows OS integrations with zero Electron/Chromium/child-process overhead:
-//! - System tray + native Windows Toast/Balloon notifications (`Shell_NotifyIconW`)
+//! - DLL search-order hardening (`SetDefaultDllDirectories`) & error dialogs (`MessageBoxW`)
+//! - Per-profile single-instance Win32 named mutex (`ProfileInstanceGuard`)
+//! - System tray + native Windows Toast/Balloon notifications (`Shell_NotifyIconW`) with
+//!   `TaskbarCreated` recovery & click-to-restore
 //! - Sound alert (`MessageBeep`) + Taskbar highlight (`FlashWindowEx`)
-//! - Native file pickers (`GetOpenFileNameW`)
+//! - Safe COM STA file pickers (`IFileOpenDialog` / `IFileSaveDialog`) with hardened fallback
 //! - Clipboard screenshot / image paste (`arboard` -> PNG)
+//! - Win32 DPAPI (`CryptProtectData` / `CryptUnprotectData`)
 
 use image::{ImageFormat, RgbaImage};
+use std::ffi::{c_void, OsString};
 use std::io::Cursor;
+use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
-    GetLastError, LocalFree, BOOL, HLOCAL, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, HWND,
+    LPARAM, LRESULT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
 };
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows_sys::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleW, SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcessId, GetCurrentThreadId,
+};
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
-    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, FNERR_BUFFERTOOSMALL, OFN_EXPLORER,
+    OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+    FileOpenDialog, FileSaveDialog, Shell_NotifyIconW, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
+    FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, NIF_ICON, NIF_INFO, NIF_MESSAGE,
+    NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NIN_SELECT,
+    NOTIFYICONDATAW, SIGDN_FILESYSPATH,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FlashWindowEx,
-    GetWindowThreadProcessId, HWND_MESSAGE, IDI_APPLICATION, IsWindowVisible, LoadIconW,
-    RegisterClassW, FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FlashWindowEx, GetSystemMetrics,
+    GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, LoadIconW, LoadImageW, MessageBoxW, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, FLASHWINFO,
+    FLASHW_TIMERNOFG, FLASHW_TRAY, GWLP_USERDATA, GWL_EXSTYLE, GW_OWNER, HICON, IDI_APPLICATION,
+    IMAGE_ICON, LR_SHARED, MB_ICONERROR, MB_OK, SM_CXSMICON, SM_CYSMICON, SW_RESTORE, WM_APP,
+    WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
 
 #[link(name = "user32")]
@@ -36,6 +61,20 @@ extern "system" {
 }
 
 const TRAY_ICON_ID: u32 = 1001;
+const WM_TRAYICON: u32 = WM_APP + 1;
+// Verified from Windows SDK 10.0.26100.0 `shellapi.h`: NIN_KEYSELECT = NIN_SELECT | NINF_KEY (1).
+const NIN_KEYSELECT_VAL: u32 = NIN_SELECT | 1;
+// Verified from Windows SDK 10.0.26100.0 `winerror.h`: HRESULT_FROM_WIN32(ERROR_CANCELLED = 1223).
+const HRESULT_ERROR_CANCELLED: i32 = 0x8007_04C7u32 as i32;
+
+// Verified from Windows SDK 10.0.26100.0 `ShObjIdl_core.h`:
+// - IID_IFileOpenDialog: {d57c7288-d4ad-4768-be02-9d969532d960}
+// - IID_IFileSaveDialog: {84bccd23-5fde-4cdb-aea4-af64b83d78ab}
+const IID_IFILE_OPEN_DIALOG: GUID = GUID::from_u128(0xd57c7288_d4ad_4768_be02_9d969532d960);
+const IID_IFILE_SAVE_DIALOG: GUID = GUID::from_u128(0x84bccd23_5fde_4cdb_aea4_af64b83d78ab);
+
+static ACTIVE_TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
+static FILE_DIALOG_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 fn utf16_fixed<const N: usize>(s: &str, out: &mut [u16; N]) {
     out.fill(0);
@@ -44,6 +83,9 @@ fn utf16_fixed<const N: usize>(s: &str, out: &mut [u16; N]) {
     }
     let mut idx = 0usize;
     for ch in s.chars() {
+        if ch == '\0' {
+            continue;
+        }
         let mut tmp = [0u16; 2];
         let units = ch.encode_utf16(&mut tmp);
         if idx + units.len() >= N {
@@ -57,7 +99,227 @@ fn utf16_fixed<const N: usize>(s: &str, out: &mut [u16; N]) {
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+    s.encode_utf16()
+        .filter(|&u| u != 0)
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Restricts Windows dynamic DLL search order to `%SystemRoot%\System32` (CWE-427 mitigation)
+/// so CWD or downloaded folders are never searched for delay-loaded DLLs.
+pub fn harden_dll_search_order() {
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
+/// Displays a native Win32 error dialog (`MessageBoxW` with `MB_ICONERROR | MB_OK`).
+pub fn show_error_dialog(title: &str, message: &str) {
+    let title_w = to_wide_null(title);
+    let msg_w = to_wide_null(message);
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            msg_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+/// Best-effort removal of the active process tray icon during panic/abort so no orphan icon remains.
+pub fn cleanup_tray_icon_on_abort() {
+    let raw = ACTIVE_TRAY_HWND.swap(0, Ordering::AcqRel);
+    if raw != 0 {
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = raw as HWND;
+            nid.uID = TRAY_ICON_ID;
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+}
+
+fn canonical_profile_key(profile: Option<&str>) -> String {
+    let raw = profile.map_or("", str::trim);
+    if raw.is_empty() || raw.eq_ignore_ascii_case("default") {
+        return "default".to_string();
+    }
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if clean.is_empty() || clean == "default" {
+        "default".to_string()
+    } else {
+        clean
+    }
+}
+
+fn profile_mutex_name(profile: Option<&str>) -> String {
+    format!("Local\\LVZ_Profile_{}", canonical_profile_key(profile))
+}
+
+fn strip_unread_prefix(title: &str) -> &str {
+    if let Some(after_open) = title.strip_prefix('(') {
+        if let Some((digits, rest)) = after_open.split_once(") ") {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return rest;
+            }
+        }
+    }
+    title
+}
+
+fn window_title_matches_profile(title: &str, profile: Option<&str>) -> bool {
+    let rest = strip_unread_prefix(title.trim());
+    let key = canonical_profile_key(profile);
+    if key == "default" {
+        rest == "LVZ" || rest.starts_with("LVZ —") || rest.starts_with("LVZ -")
+    } else {
+        let prefix = format!("lvz [{key}]");
+        let rest_lower = rest.to_ascii_lowercase();
+        rest_lower == prefix || rest_lower.starts_with(&format!("{prefix} "))
+    }
+}
+
+struct FindProfileWindowCtx {
+    self_pid: u32,
+    profile_key: String,
+    found: HWND,
+}
+
+unsafe extern "system" fn enum_find_profile_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam as *mut FindProfileWindowCtx);
+    let mut win_pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut win_pid);
+    if win_pid == ctx.self_pid || IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    if !GetWindow(hwnd, GW_OWNER).is_null() {
+        return 1;
+    }
+    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex_style & WS_EX_TOOLWINDOW) != 0 {
+        return 1;
+    }
+    let mut title_buf = [0u16; 256];
+    let len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+    if len <= 0 {
+        return 1;
+    }
+    let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+    let target = if ctx.profile_key == "default" {
+        None
+    } else {
+        Some(ctx.profile_key.as_str())
+    };
+    if window_title_matches_profile(&title, target) {
+        ctx.found = hwnd;
+        return 0;
+    }
+    1
+}
+
+fn activate_existing_profile_window(profile: Option<&str>) {
+    unsafe {
+        let mut ctx = FindProfileWindowCtx {
+            self_pid: GetCurrentProcessId(),
+            profile_key: canonical_profile_key(profile),
+            found: null_mut(),
+        };
+        EnumWindows(
+            Some(enum_find_profile_window),
+            &mut ctx as *mut FindProfileWindowCtx as LPARAM,
+        );
+        if !ctx.found.is_null() {
+            if IsIconic(ctx.found) != 0 {
+                ShowWindow(ctx.found, SW_RESTORE);
+            }
+            SetForegroundWindow(ctx.found);
+        }
+    }
+}
+
+/// Process-lifetime Win32 named mutex guard preventing two LVZ instances from sharing the same
+/// profile DB, session tokens, and WebSocket connection concurrently.
+pub struct ProfileInstanceGuard {
+    handle: HANDLE,
+}
+
+impl ProfileInstanceGuard {
+    /// Acquires `Local\LVZ_Profile_<lowercase_canonical>`.
+    /// Returns `Ok(Some(guard))` if this process is the sole owner for the profile,
+    /// `Ok(None)` if another instance is already running (after activating its window),
+    /// or `Err(...)` if `CreateMutexW` fails.
+    pub fn acquire(profile: Option<&str>) -> Result<Option<Self>, String> {
+        let mutex_name = profile_mutex_name(profile);
+        let name_w = to_wide_null(&mutex_name);
+        unsafe {
+            let handle = CreateMutexW(null(), 0, name_w.as_ptr());
+            let last_err = GetLastError();
+            if handle.is_null() {
+                return Err(format!(
+                    "CreateMutexW({mutex_name}) thất bại (Win32 error {last_err})"
+                ));
+            }
+            if last_err == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                activate_existing_profile_window(profile);
+                return Ok(None);
+            }
+            Ok(Some(Self { handle }))
+        }
+    }
+}
+
+impl Drop for ProfileInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = null_mut();
+        }
+    }
+}
+
+struct TrayWindowState {
+    tray_added: AtomicBool,
+    hicon_raw: usize,
+    taskbar_created_msg: u32,
+    tip_utf16: [u16; 128],
+}
+
+unsafe fn add_tray_icon_raw(hwnd: HWND, state: &TrayWindowState) -> bool {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_ID;
+    nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = state.hicon_raw as HICON;
+    nid.szTip = state.tip_utf16;
+    let ok = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+    state.tray_added.store(ok, Ordering::Release);
+    if ok {
+        ACTIVE_TRAY_HWND.store(hwnd as usize, Ordering::Release);
+    }
+    ok
+}
+
+fn restore_and_focus_self_window() {
+    let hwnd = find_self_window_hwnd();
+    if !hwnd.is_null() {
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
+        }
+    }
 }
 
 unsafe extern "system" fn tray_wnd_proc(
@@ -66,14 +328,42 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TrayWindowState;
+    if msg == WM_NCDESTROY {
+        if !ptr.is_null() {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Arc::from_raw(ptr));
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    if !ptr.is_null() {
+        let state = &*ptr;
+        if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+            state.tray_added.store(false, Ordering::Release);
+            let _ = add_tray_icon_raw(hwnd, state);
+            return 0;
+        }
+        if msg == WM_TRAYICON {
+            let event = (lparam as u32) & 0xFFFF;
+            if matches!(
+                event,
+                WM_LBUTTONUP
+                    | WM_LBUTTONDBLCLK
+                    | NIN_BALLOONUSERCLICK
+                    | NIN_SELECT
+                    | NIN_KEYSELECT_VAL
+            ) {
+                restore_and_focus_self_window();
+                return 0;
+            }
+        }
+    }
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 pub struct WinNotifier {
     hwnd: HWND,
-    tray_added: bool,
-    hicon: *mut core::ffi::c_void,
-    tip_label: String,
+    state: Arc<TrayWindowState>,
     creator_tid: u32,
 }
 
@@ -83,8 +373,14 @@ impl WinNotifier {
             Some(p) => format!("LVZ [{p}]"),
             None => "LVZ".to_string(),
         };
+        let mut tip_utf16 = [0u16; 128];
+        utf16_fixed(&tip_label, &mut tip_utf16);
+
         unsafe {
             let hinst = GetModuleHandleW(null_mut());
+            let taskbar_created_w = to_wide_null("TaskbarCreated");
+            let taskbar_created_msg = RegisterWindowMessageW(taskbar_created_w.as_ptr());
+
             let cls_name = to_wide_null("LVZTrayMsgWnd");
             let wc = WNDCLASSW {
                 style: 0,
@@ -100,29 +396,53 @@ impl WinNotifier {
             };
             RegisterClassW(&wc);
 
+            // Hidden top-level window (WS_OVERLAPPED without WS_VISIBLE, parent = NULL) so it
+            // receives HWND_BROADCAST `TaskbarCreated` when explorer.exe restarts.
             let hwnd = CreateWindowExW(
                 0,
                 cls_name.as_ptr(),
                 cls_name.as_ptr(),
+                WS_OVERLAPPED,
                 0,
                 0,
                 0,
                 0,
-                0,
-                HWND_MESSAGE,
+                null_mut(),
                 null_mut(),
                 hinst,
                 null_mut(),
             );
-            let mut hicon = LoadIconW(hinst, std::ptr::without_provenance::<u16>(1));
+
+            let sm_cx = GetSystemMetrics(SM_CXSMICON).max(16);
+            let sm_cy = GetSystemMetrics(SM_CYSMICON).max(16);
+            let mut hicon: HICON = LoadImageW(
+                hinst,
+                std::ptr::without_provenance::<u16>(1),
+                IMAGE_ICON,
+                sm_cx,
+                sm_cy,
+                LR_SHARED,
+            );
+            if hicon.is_null() {
+                hicon = LoadIconW(hinst, std::ptr::without_provenance::<u16>(1));
+            }
             if hicon.is_null() {
                 hicon = LoadIconW(null_mut(), IDI_APPLICATION);
             }
+
+            let state = Arc::new(TrayWindowState {
+                tray_added: AtomicBool::new(false),
+                hicon_raw: hicon as usize,
+                taskbar_created_msg,
+                tip_utf16,
+            });
+            if !hwnd.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(Arc::clone(&state)) as isize);
+            }
+
             let mut notifier = Self {
                 hwnd,
-                tray_added: false,
-                hicon,
-                tip_label,
+                state,
                 creator_tid: GetCurrentThreadId(),
             };
             notifier.ensure_tray_icon();
@@ -131,26 +451,17 @@ impl WinNotifier {
     }
 
     fn ensure_tray_icon(&mut self) {
-        if self.hwnd.is_null() || self.tray_added {
+        if self.hwnd.is_null() || self.state.tray_added.load(Ordering::Acquire) {
             return;
         }
         unsafe {
-            let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-            nid.hWnd = self.hwnd;
-            nid.uID = TRAY_ICON_ID;
-            nid.uFlags = NIF_ICON | NIF_TIP;
-            nid.hIcon = self.hicon;
-            utf16_fixed(&self.tip_label, &mut nid.szTip);
-            if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
-                self.tray_added = true;
-            }
+            let _ = add_tray_icon_raw(self.hwnd, &self.state);
         }
     }
 
     pub fn notify(&mut self, title: &str, body: &str, play_sound: bool) {
         self.ensure_tray_icon();
-        if self.hwnd.is_null() || !self.tray_added {
+        if self.hwnd.is_null() || !self.state.tray_added.load(Ordering::Acquire) {
             if play_sound {
                 unsafe {
                     MessageBeep(0x00000040);
@@ -164,13 +475,21 @@ impl WinNotifier {
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = self.hwnd;
             nid.uID = TRAY_ICON_ID;
-            nid.uFlags = NIF_INFO | NIF_TIP | NIF_ICON;
-            nid.hIcon = self.hicon;
+            nid.uFlags = NIF_INFO | NIF_TIP | NIF_ICON | NIF_MESSAGE;
+            nid.uCallbackMessage = WM_TRAYICON;
+            nid.hIcon = self.state.hicon_raw as HICON;
             nid.dwInfoFlags = NIIF_INFO;
-            utf16_fixed(&self.tip_label, &mut nid.szTip);
+            nid.szTip = self.state.tip_utf16;
             utf16_fixed(title, &mut nid.szInfoTitle);
             utf16_fixed(body, &mut nid.szInfo);
-            Shell_NotifyIconW(NIM_MODIFY, &nid);
+            if Shell_NotifyIconW(NIM_MODIFY, &nid) == 0 {
+                // Explorer/shell likely restarted without delivering TaskbarCreated yet; re-add and retry.
+                self.state.tray_added.store(false, Ordering::Release);
+                self.ensure_tray_icon();
+                if self.state.tray_added.load(Ordering::Acquire) {
+                    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+                }
+            }
             if play_sound {
                 MessageBeep(0x00000040);
             }
@@ -183,7 +502,13 @@ impl Drop for WinNotifier {
     fn drop(&mut self) {
         unsafe {
             if !self.hwnd.is_null() {
-                if self.tray_added {
+                let _ = ACTIVE_TRAY_HWND.compare_exchange(
+                    self.hwnd as usize,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+                if self.state.tray_added.swap(false, Ordering::AcqRel) {
                     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
                     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
                     nid.hWnd = self.hwnd;
@@ -192,6 +517,8 @@ impl Drop for WinNotifier {
                 }
                 if GetCurrentThreadId() == self.creator_tid {
                     DestroyWindow(self.hwnd);
+                } else {
+                    PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
                 }
             }
         }
@@ -200,7 +527,8 @@ impl Drop for WinNotifier {
 
 struct FindHwndCtx {
     pid: u32,
-    found: HWND,
+    best: HWND,
+    fallback: HWND,
 }
 
 unsafe extern "system" fn enum_find_self_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -208,8 +536,15 @@ unsafe extern "system" fn enum_find_self_window(hwnd: HWND, lparam: LPARAM) -> B
     let mut win_pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, &mut win_pid);
     if win_pid == ctx.pid && IsWindowVisible(hwnd) != 0 {
-        ctx.found = hwnd;
-        return 0;
+        if ctx.fallback.is_null() {
+            ctx.fallback = hwnd;
+        }
+        let is_unowned = GetWindow(hwnd, GW_OWNER).is_null();
+        let is_tool = (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW) != 0;
+        if is_unowned && !is_tool {
+            ctx.best = hwnd;
+            return 0;
+        }
     }
     1
 }
@@ -218,13 +553,18 @@ pub fn find_self_window_hwnd() -> HWND {
     unsafe {
         let mut ctx = FindHwndCtx {
             pid: GetCurrentProcessId(),
-            found: null_mut(),
+            best: null_mut(),
+            fallback: null_mut(),
         };
         EnumWindows(
             Some(enum_find_self_window),
             &mut ctx as *mut FindHwndCtx as LPARAM,
         );
-        ctx.found
+        if !ctx.best.is_null() {
+            ctx.best
+        } else {
+            ctx.fallback
+        }
     }
 }
 
@@ -244,46 +584,380 @@ pub fn flash_app_window() {
     }
 }
 
-pub fn pick_file_dialog(title: &str, filter_pairs: &[(&str, &str)]) -> Option<PathBuf> {
+struct DialogFlightGuard;
+
+impl DialogFlightGuard {
+    fn try_acquire() -> Option<Self> {
+        FILE_DIALOG_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for DialogFlightGuard {
+    fn drop(&mut self) {
+        FILE_DIALOG_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+#[repr(C)]
+struct ComDlgFilterSpec {
+    psz_name: *const u16,
+    psz_spec: *const u16,
+}
+
+struct ComStaGuard;
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+
+struct ComPtr(*mut c_void);
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(com_slot(self.0, 2));
+                let _ = release(self.0);
+            }
+            self.0 = null_mut();
+        }
+    }
+}
+
+struct CoTaskMemStr(*mut u16);
+
+impl Drop for CoTaskMemStr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CoTaskMemFree(self.0 as *const c_void);
+            }
+            self.0 = null_mut();
+        }
+    }
+}
+
+#[inline]
+unsafe fn com_slot(obj: *mut c_void, idx: usize) -> *const c_void {
+    let vtbl = *(obj as *const *const *const c_void);
+    *vtbl.add(idx)
+}
+
+enum ComDialogOutcome {
+    Selected(PathBuf),
+    Cancelled,
+    ComUnavailable,
+}
+
+fn sanitize_filter_pairs(filter_pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    filter_pairs
+        .iter()
+        .filter_map(|(label, pat)| {
+            let clean_label: String = label.chars().filter(|&c| c != '\0').collect();
+            let clean_pat: String = pat.chars().filter(|&c| c != '\0').collect();
+            if clean_pat.trim().is_empty() {
+                None
+            } else {
+                let final_label = if clean_label.trim().is_empty() {
+                    clean_pat.clone()
+                } else {
+                    clean_label
+                };
+                Some((final_label, clean_pat))
+            }
+        })
+        .collect()
+}
+
+fn build_legacy_filter_utf16(filter_pairs: &[(&str, &str)]) -> Option<Vec<u16>> {
+    let clean = sanitize_filter_pairs(filter_pairs);
+    if clean.is_empty() {
+        return None;
+    }
     let mut filter_utf16: Vec<u16> = Vec::new();
-    for (label, pat) in filter_pairs {
+    for (label, pat) in clean {
         filter_utf16.extend(label.encode_utf16());
         filter_utf16.push(0);
         filter_utf16.extend(pat.encode_utf16());
         filter_utf16.push(0);
     }
     filter_utf16.push(0);
+    Some(filter_utf16)
+}
+
+fn sanitize_save_png_filename(default_name: &str) -> String {
+    let sanitized = crate::url_guard::sanitize_filename_component(default_name);
+    if sanitized.trim().is_empty() {
+        "lvz-image.png".to_string()
+    } else if sanitized.to_ascii_lowercase().ends_with(".png") {
+        sanitized
+    } else {
+        format!("{sanitized}.png")
+    }
+}
+
+fn run_com_file_dialog_sta(
+    is_save: bool,
+    title: String,
+    filters: Vec<(String, String)>,
+    default_name: Option<String>,
+    default_ext: Option<String>,
+) -> ComDialogOutcome {
+    unsafe {
+        let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        if hr == S_OK || hr == S_FALSE {
+            let _guard = ComStaGuard;
+            return com_file_dialog_inner(
+                is_save,
+                &title,
+                &filters,
+                default_name.as_deref(),
+                default_ext.as_deref(),
+            );
+        }
+        if hr == RPC_E_CHANGED_MODE {
+            // Current thread is already MTA; run COM file dialog on a dedicated STA thread.
+            return std::thread::spawn(move || {
+                let sub_hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+                if sub_hr != S_OK && sub_hr != S_FALSE {
+                    return ComDialogOutcome::ComUnavailable;
+                }
+                let _guard = ComStaGuard;
+                com_file_dialog_inner(
+                    is_save,
+                    &title,
+                    &filters,
+                    default_name.as_deref(),
+                    default_ext.as_deref(),
+                )
+            })
+            .join()
+            .unwrap_or(ComDialogOutcome::ComUnavailable);
+        }
+        ComDialogOutcome::ComUnavailable
+    }
+}
+
+unsafe fn com_file_dialog_inner(
+    is_save: bool,
+    title: &str,
+    filters: &[(String, String)],
+    default_name: Option<&str>,
+    default_ext: Option<&str>,
+) -> ComDialogOutcome {
+    let clsid = if is_save {
+        &FileSaveDialog
+    } else {
+        &FileOpenDialog
+    };
+    let iid = if is_save {
+        &IID_IFILE_SAVE_DIALOG
+    } else {
+        &IID_IFILE_OPEN_DIALOG
+    };
+
+    let mut dlg_raw: *mut c_void = null_mut();
+    let hr = CoCreateInstance(clsid, null_mut(), CLSCTX_INPROC_SERVER, iid, &mut dlg_raw);
+    if hr < 0 || dlg_raw.is_null() {
+        return ComDialogOutcome::ComUnavailable;
+    }
+    let dlg = ComPtr(dlg_raw);
+
+    // Verified against Windows SDK 10.0.26100.0 `ShObjIdl_core.h` `IFileDialogVtbl`:
+    // 3=Show, 4=SetFileTypes, 5=SetFileTypeIndex, 9=SetOptions, 10=GetOptions,
+    // 15=SetFileName, 17=SetTitle, 20=GetResult, 22=SetDefaultExtension.
+    let get_options: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
+        std::mem::transmute(com_slot(dlg.0, 10));
+    let set_options: unsafe extern "system" fn(*mut c_void, u32) -> i32 =
+        std::mem::transmute(com_slot(dlg.0, 9));
+    let mut opts: u32 = 0;
+    if get_options(dlg.0, &mut opts) >= 0 {
+        opts |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+        if is_save {
+            opts |= FOS_OVERWRITEPROMPT;
+        } else {
+            opts |= FOS_FILEMUSTEXIST;
+        }
+        let _ = set_options(dlg.0, opts);
+    }
+
+    if !filters.is_empty() {
+        let wide_pairs: Vec<(Vec<u16>, Vec<u16>)> = filters
+            .iter()
+            .map(|(label, pat)| (to_wide_null(label), to_wide_null(pat)))
+            .collect();
+        let specs: Vec<ComDlgFilterSpec> = wide_pairs
+            .iter()
+            .map(|(label_w, pat_w)| ComDlgFilterSpec {
+                psz_name: label_w.as_ptr(),
+                psz_spec: pat_w.as_ptr(),
+            })
+            .collect();
+        let set_file_types: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *const ComDlgFilterSpec,
+        ) -> i32 = std::mem::transmute(com_slot(dlg.0, 4));
+        if set_file_types(dlg.0, specs.len() as u32, specs.as_ptr()) >= 0 {
+            let set_file_type_index: unsafe extern "system" fn(*mut c_void, u32) -> i32 =
+                std::mem::transmute(com_slot(dlg.0, 5));
+            let _ = set_file_type_index(dlg.0, 1);
+        }
+    }
 
     let title_w = to_wide_null(title);
-    let mut file_buf = vec![0u16; 4096];
+    let set_title: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 =
+        std::mem::transmute(com_slot(dlg.0, 17));
+    let _ = set_title(dlg.0, title_w.as_ptr());
 
-    unsafe {
-        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
-        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-        ofn.hwndOwner = find_self_window_hwnd();
-        ofn.lpstrFilter = filter_utf16.as_ptr();
-        ofn.nFilterIndex = 1;
-        ofn.lpstrFile = file_buf.as_mut_ptr();
-        ofn.nMaxFile = file_buf.len() as u32;
-        ofn.lpstrTitle = title_w.as_ptr();
-        ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if let Some(name) = default_name {
+        let name_w = to_wide_null(name);
+        let set_file_name: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 =
+            std::mem::transmute(com_slot(dlg.0, 15));
+        let _ = set_file_name(dlg.0, name_w.as_ptr());
+    }
 
-        if GetOpenFileNameW(&mut ofn) != 0 {
-            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
-            if end > 0 {
-                let path_str = String::from_utf16_lossy(&file_buf[..end]);
-                return Some(PathBuf::from(path_str));
+    if let Some(ext) = default_ext {
+        let ext_w = to_wide_null(ext);
+        let set_def_ext: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 =
+            std::mem::transmute(com_slot(dlg.0, 22));
+        let _ = set_def_ext(dlg.0, ext_w.as_ptr());
+    }
+
+    // Pass hwndOwner = NULL to avoid cross-thread AttachThreadInput modal deadlocks.
+    let show: unsafe extern "system" fn(*mut c_void, HWND) -> i32 =
+        std::mem::transmute(com_slot(dlg.0, 3));
+    let hr_show = show(dlg.0, null_mut());
+    if hr_show == HRESULT_ERROR_CANCELLED || hr_show < 0 {
+        return ComDialogOutcome::Cancelled;
+    }
+
+    let mut item_raw: *mut c_void = null_mut();
+    let get_result: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+        std::mem::transmute(com_slot(dlg.0, 20));
+    if get_result(dlg.0, &mut item_raw) < 0 || item_raw.is_null() {
+        return ComDialogOutcome::Cancelled;
+    }
+    let item = ComPtr(item_raw);
+
+    // IShellItem::GetDisplayName (slot 5)
+    let mut path_ptr: *mut u16 = null_mut();
+    let get_display_name: unsafe extern "system" fn(*mut c_void, i32, *mut *mut u16) -> i32 =
+        std::mem::transmute(com_slot(item.0, 5));
+    if get_display_name(item.0, SIGDN_FILESYSPATH, &mut path_ptr) < 0 || path_ptr.is_null() {
+        return ComDialogOutcome::Cancelled;
+    }
+    let path_mem = CoTaskMemStr(path_ptr);
+
+    let mut len = 0usize;
+    while *path_mem.0.add(len) != 0 {
+        len += 1;
+    }
+    if len == 0 {
+        return ComDialogOutcome::Cancelled;
+    }
+    let slice = std::slice::from_raw_parts(path_mem.0, len);
+    ComDialogOutcome::Selected(PathBuf::from(OsString::from_wide(slice)))
+}
+
+fn legacy_pick_file_dialog(title: &str, filter_pairs: &[(&str, &str)]) -> Option<PathBuf> {
+    let filter_utf16 = build_legacy_filter_utf16(filter_pairs);
+    let title_w = to_wide_null(title);
+
+    for buf_len in [4096usize, 32768usize] {
+        let mut file_buf = vec![0u16; buf_len];
+        unsafe {
+            let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+            ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+            ofn.hwndOwner = null_mut();
+            ofn.lpstrFilter = filter_utf16.as_ref().map_or(null(), |v| v.as_ptr());
+            ofn.nFilterIndex = if filter_utf16.is_some() { 1 } else { 0 };
+            ofn.lpstrFile = file_buf.as_mut_ptr();
+            ofn.nMaxFile = file_buf.len() as u32;
+            ofn.lpstrTitle = title_w.as_ptr();
+            ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+            if GetOpenFileNameW(&mut ofn) != 0 {
+                let end = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                if end > 0 {
+                    return Some(PathBuf::from(OsString::from_wide(&file_buf[..end])));
+                }
+                return None;
+            }
+            let err = CommDlgExtendedError();
+            if err != FNERR_BUFFERTOOSMALL {
+                return None;
             }
         }
     }
     None
 }
 
+fn legacy_save_png_dialog(stem: &str) -> Result<Option<PathBuf>, String> {
+    let filter_utf16 = build_legacy_filter_utf16(&[("Hình ảnh PNG (*.png)", "*.png")]);
+    let mut file_buf = [0u16; 2048];
+    utf16_fixed(stem, &mut file_buf);
+
+    let title_w = to_wide_null("Lưu hình ảnh từ LVZ");
+    let def_ext_w = to_wide_null("png");
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = null_mut();
+        ofn.lpstrFilter = filter_utf16.as_ref().map_or(null(), |v| v.as_ptr());
+        ofn.nFilterIndex = if filter_utf16.is_some() { 1 } else { 0 };
+        ofn.lpstrFile = file_buf.as_mut_ptr();
+        ofn.nMaxFile = file_buf.len() as u32;
+        ofn.lpstrTitle = title_w.as_ptr();
+        ofn.lpstrDefExt = def_ext_w.as_ptr();
+        ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+        if GetSaveFileNameW(&mut ofn) != 0 {
+            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
+            if end > 0 {
+                Ok(Some(PathBuf::from(OsString::from_wide(&file_buf[..end]))))
+            } else {
+                Ok(None)
+            }
+        } else {
+            let err = CommDlgExtendedError();
+            if err == 0 {
+                Ok(None)
+            } else {
+                Err(format!(
+                    "Hộp thoại lưu tệp gặp lỗi hệ thống (CommDlg 0x{err:04X})."
+                ))
+            }
+        }
+    }
+}
+
+pub fn pick_file_dialog(title: &str, filter_pairs: &[(&str, &str)]) -> Option<PathBuf> {
+    let _flight = DialogFlightGuard::try_acquire()?;
+    let filters = sanitize_filter_pairs(filter_pairs);
+    match run_com_file_dialog_sta(false, title.to_string(), filters, None, None) {
+        ComDialogOutcome::Selected(path) => Some(path),
+        ComDialogOutcome::Cancelled => None,
+        ComDialogOutcome::ComUnavailable => legacy_pick_file_dialog(title, filter_pairs),
+    }
+}
+
 pub fn pick_photo_file() -> Option<PathBuf> {
     pick_file_dialog(
         "Chọn hình ảnh để gửi qua LVZ",
         &[
-            ("Hình ảnh (*.png;*.jpg;*.jpeg;*.webp;*.gif)", "*.png;*.jpg;*.jpeg;*.webp;*.gif"),
+            (
+                "Hình ảnh (*.png;*.jpg;*.jpeg;*.webp;*.gif)",
+                "*.png;*.jpg;*.jpeg;*.webp;*.gif",
+            ),
             ("Tất cả tệp (*.*)", "*.*"),
         ],
     )
@@ -296,6 +970,7 @@ pub fn pick_any_file() -> Option<PathBuf> {
     )
 }
 
+#[allow(dead_code)]
 pub fn read_clipboard_image_png() -> Option<(Vec<u8>, u32, u32)> {
     let mut cb = arboard::Clipboard::new().ok()?;
     let img_data = cb.get_image().ok()?;
@@ -325,68 +1000,36 @@ pub fn save_image_png_dialog(
     height: u32,
     rgba: &[u8],
 ) -> Result<Option<PathBuf>, String> {
-    let rgba_img = RgbaImage::from_raw(width, height, rgba.to_vec())
-        .ok_or_else(|| "Dữ liệu RGBA ảnh không hợp lệ.".to_string())?;
-
-    let mut filter_utf16: Vec<u16> = Vec::new();
-    for part in ["Hình ảnh PNG (*.png)", "*.png"] {
-        filter_utf16.extend(part.encode_utf16());
-        filter_utf16.push(0);
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4));
+    if width == 0 || height == 0 || expected_len != Some(rgba.len()) {
+        return Err("Dữ liệu RGBA ảnh không hợp lệ.".to_string());
     }
-    filter_utf16.push(0);
 
-    let sanitized: String = default_name
-        .chars()
-        .map(|c| {
-            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let stem = if sanitized.trim().is_empty() {
-        "lvz-image.png".to_string()
-    } else if sanitized.to_ascii_lowercase().ends_with(".png") {
-        sanitized
-    } else {
-        format!("{sanitized}.png")
+    let Some(_flight) = DialogFlightGuard::try_acquire() else {
+        return Ok(None);
     };
 
-    let mut file_buf = vec![0u16; 2048];
-    for (dst, u) in file_buf.iter_mut().take(2040).zip(stem.encode_utf16()) {
-        *dst = u;
-    }
-
-    let title_w = to_wide_null("Lưu hình ảnh từ LVZ");
-    let def_ext_w = to_wide_null("png");
-    let chosen: Option<PathBuf> = unsafe {
-        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
-        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-        ofn.hwndOwner = find_self_window_hwnd();
-        ofn.lpstrFilter = filter_utf16.as_ptr();
-        ofn.nFilterIndex = 1;
-        ofn.lpstrFile = file_buf.as_mut_ptr();
-        ofn.nMaxFile = file_buf.len() as u32;
-        ofn.lpstrTitle = title_w.as_ptr();
-        ofn.lpstrDefExt = def_ext_w.as_ptr();
-        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-
-        if GetSaveFileNameW(&mut ofn) != 0 {
-            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(0);
-            if end > 0 {
-                Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..end])))
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+    let stem = sanitize_save_png_filename(default_name);
+    let filters = vec![("Hình ảnh PNG (*.png)".to_string(), "*.png".to_string())];
+    let chosen = match run_com_file_dialog_sta(
+        true,
+        "Lưu hình ảnh từ LVZ".to_string(),
+        filters,
+        Some(stem.clone()),
+        Some("png".to_string()),
+    ) {
+        ComDialogOutcome::Selected(path) => Some(path),
+        ComDialogOutcome::Cancelled => None,
+        ComDialogOutcome::ComUnavailable => legacy_save_png_dialog(&stem)?,
     };
 
     let Some(path) = chosen else {
         return Ok(None);
     };
+    let rgba_img = RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| "Dữ liệu RGBA ảnh không hợp lệ.".to_string())?;
     image::DynamicImage::ImageRgba8(rgba_img)
         .save_with_format(&path, ImageFormat::Png)
         .map_err(|e| format!("Lưu tệp PNG thất bại: {e}"))?;
@@ -487,7 +1130,11 @@ pub fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{dpapi_protect, dpapi_unprotect, utf16_fixed};
+    use super::{
+        build_legacy_filter_utf16, dpapi_protect, dpapi_unprotect, profile_mutex_name,
+        sanitize_filter_pairs, sanitize_save_png_filename, utf16_fixed,
+        window_title_matches_profile, DialogFlightGuard, ProfileInstanceGuard,
+    };
 
     #[test]
     fn dpapi_round_trip_and_tamper_rejection() {
@@ -532,5 +1179,101 @@ mod tests {
         let nul_pos = wide.iter().position(|&c| c == 0).unwrap();
         let decoded = String::from_utf16(&wide[..nul_pos]).expect("valid UTF-16");
         assert_eq!(decoded, "Chào 🚀!");
+    }
+
+    #[test]
+    fn profile_instance_guard_double_acquire_returns_none() {
+        let test_profile = format!("utest_mutex_{}", std::process::id());
+        assert_eq!(
+            profile_mutex_name(None),
+            "Local\\LVZ_Profile_default"
+        );
+        assert_eq!(
+            profile_mutex_name(Some("DEFAULT")),
+            "Local\\LVZ_Profile_default"
+        );
+        assert_eq!(
+            profile_mutex_name(Some("Acc2")),
+            "Local\\LVZ_Profile_acc2"
+        );
+
+        let first = ProfileInstanceGuard::acquire(Some(&test_profile))
+            .expect("first mutex acquire must succeed");
+        assert!(first.is_some(), "first acquire must own the profile mutex");
+
+        // Second acquire (even with different case) must see ERROR_ALREADY_EXISTS -> Ok(None)
+        let second = ProfileInstanceGuard::acquire(Some(&test_profile.to_ascii_uppercase()))
+            .expect("second mutex acquire must not error");
+        assert!(
+            second.is_none(),
+            "duplicate acquire for same canonical profile must return None"
+        );
+
+        // Dropping first guard releases the named mutex handle so a fresh acquire succeeds again
+        drop(first);
+        let third = ProfileInstanceGuard::acquire(Some(&test_profile))
+            .expect("re-acquire after drop must succeed");
+        assert!(
+            third.is_some(),
+            "re-acquire after guard drop must obtain ownership again"
+        );
+    }
+
+    #[test]
+    fn window_title_matching_distinguishes_profiles() {
+        assert!(window_title_matches_profile("LVZ", None));
+        assert!(window_title_matches_profile("LVZ — Alice", None));
+        assert!(window_title_matches_profile("(12) LVZ — Alice", None));
+        assert!(window_title_matches_profile("(3) LVZ", Some("default")));
+        assert!(!window_title_matches_profile("LVZ [acc2]", None));
+        assert!(!window_title_matches_profile("LVZ [acc2] — Bob", None));
+
+        assert!(window_title_matches_profile("LVZ [acc2]", Some("acc2")));
+        assert!(window_title_matches_profile("LVZ [Acc2] — Bob", Some("ACC2")));
+        assert!(window_title_matches_profile("(4) LVZ [acc2] — Bob", Some("acc2")));
+        assert!(!window_title_matches_profile("LVZ [acc20]", Some("acc2")));
+        assert!(!window_title_matches_profile("LVZ — Alice", Some("acc2")));
+    }
+
+    #[test]
+    fn filename_and_filter_sanitization_edge_cases() {
+        // Empty or blank-pattern filters must produce None (so lpstrFilter receives NULL, never single-NUL OOB)
+        assert!(build_legacy_filter_utf16(&[]).is_none());
+        assert!(build_legacy_filter_utf16(&[("Empty", "   ")]).is_none());
+
+        // Embedded NULs must be stripped so filter pairs stay structurally intact and double-NUL terminated
+        let cleaned = sanitize_filter_pairs(&[("Images\0Injected", "*.png\0*.exe")]);
+        assert_eq!(cleaned, vec![("ImagesInjected".to_string(), "*.png*.exe".to_string())]);
+        let wide = build_legacy_filter_utf16(&[("PNG\0File", "*.png\0")]).expect("non-empty filter");
+        assert!(wide.len() >= 4);
+        assert_eq!(&wide[wide.len() - 2..], &[0, 0]);
+        // Exactly 3 NULs: after label, after pattern, and final list terminator
+        assert_eq!(wide.iter().filter(|&&u| u == 0).count(), 3);
+
+        // Save PNG filename sanitization: control chars, forbidden chars, reserved DOS device names, fallbacks
+        assert_eq!(sanitize_save_png_filename("CON"), "_CON.png");
+        assert_eq!(sanitize_save_png_filename("con.png"), "_con.png");
+        assert_eq!(sanitize_save_png_filename("lpt1... "), "_lpt1.png");
+        assert_eq!(
+            sanitize_save_png_filename("a\x00\x01/b:c*?.png"),
+            "abc.png"
+        );
+        assert_eq!(sanitize_save_png_filename(".."), "lvz-image.png");
+        assert_eq!(sanitize_save_png_filename("   "), "lvz-image.png");
+        assert_eq!(sanitize_save_png_filename("???***"), "lvz-image.png");
+        assert_eq!(sanitize_save_png_filename("photo.PNG"), "photo.PNG");
+        assert_eq!(sanitize_save_png_filename("Ảnh chụp 🚀"), "Ảnh chụp 🚀.png");
+    }
+
+    #[test]
+    fn dialog_flight_guard_blocks_concurrent_reentry() {
+        let g1 = DialogFlightGuard::try_acquire().expect("first flight guard must acquire");
+        assert!(
+            DialogFlightGuard::try_acquire().is_none(),
+            "concurrent dialog entry must be rejected while one is in flight"
+        );
+        drop(g1);
+        let g2 = DialogFlightGuard::try_acquire().expect("flight guard must release on drop");
+        drop(g2);
     }
 }

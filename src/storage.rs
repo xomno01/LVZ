@@ -1,6 +1,7 @@
 //! Minimal SQLite local cache (`data/zalo_native.db`) with safe non-destructive schema migrations.
 
 use crate::models::{ChatMessage, ConvMediaKind, Conversation, GlobalSearchScope, SearchHit};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rusqlite::{params, types::ValueRef, Connection};
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -264,7 +265,13 @@ pub struct DbRepairStats {
     pub rescued_orphan_convs: usize,
     pub repaired_payloads: usize,
     pub backfilled_senders: usize,
+    pub deduped_msgs: usize,
+    pub cleaned_bad_thumbs: usize,
 }
+
+const DPAPI_KV_PREFIX: &str = "dpapi:";
+const REPAIR_SCHEMA_VERSION_KEY: &str = "repair_schema_version";
+const CURRENT_REPAIR_SCHEMA_VERSION: &str = "2";
 
 /// Compares two Zalo server message IDs numerically when possible, treating empty/`"0"` as smallest.
 pub fn compare_zalo_msg_id(a: &str, b: &str) -> Ordering {
@@ -285,42 +292,64 @@ pub fn compare_zalo_msg_id(a: &str, b: &str) -> Ordering {
 }
 
 pub fn sanitize_profile_name(raw: &str) -> Option<String> {
-    let clean: String = raw
-        .trim()
+    let folded = fold_vietnamese_ascii_lower(raw.trim());
+    let clean: String = folded
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .filter(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '-'))
         .take(32)
         .collect();
-    if clean.is_empty() || clean.eq_ignore_ascii_case("default") {
+    if clean.is_empty()
+        || clean.starts_with('-')
+        || clean == "default"
+        || crate::url_guard::is_windows_reserved_name(&clean)
+    {
         None
     } else {
         Some(clean)
     }
 }
 
+fn resolve_active_profile_from<I, S>(args: I, env_profile: Option<&str>) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut cli_profile_seen = false;
+    let mut cli_profile: Option<String> = None;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let a = arg.as_ref();
+        if a == "--profile" {
+            cli_profile_seen = true;
+            cli_profile = iter.next().and_then(|v| sanitize_profile_name(v.as_ref()));
+        } else if let Some(val) = a.strip_prefix("--profile=") {
+            cli_profile_seen = true;
+            cli_profile = sanitize_profile_name(val);
+        }
+    }
+    if cli_profile_seen {
+        return cli_profile;
+    }
+    env_profile.and_then(sanitize_profile_name)
+}
+
 pub struct Storage {
     conn: Connection,
+    read_only: bool,
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        if !self.read_only {
+            self.checkpoint_wal();
+        }
+    }
 }
 
 impl Storage {
     pub fn active_profile() -> Option<String> {
-        let mut args = std::env::args().skip(1);
-        while let Some(arg) = args.next() {
-            if arg == "--profile" {
-                if let Some(val) = args.next() {
-                    if let Some(p) = sanitize_profile_name(&val) {
-                        return Some(p);
-                    }
-                }
-            } else if let Some(val) = arg.strip_prefix("--profile=") {
-                if let Some(p) = sanitize_profile_name(val) {
-                    return Some(p);
-                }
-            }
-        }
-        std::env::var("LVZ_PROFILE")
-            .ok()
-            .and_then(|v| sanitize_profile_name(&v))
+        let env_val = std::env::var("LVZ_PROFILE").ok();
+        resolve_active_profile_from(std::env::args().skip(1), env_val.as_deref())
     }
 
     pub fn root_data_dir() -> PathBuf {
@@ -361,6 +390,7 @@ impl Storage {
         names.into_iter().collect()
     }
 
+    #[allow(dead_code)]
     pub fn next_profile_name() -> String {
         let mut used: BTreeSet<String> = Self::list_profiles()
             .into_iter()
@@ -387,7 +417,10 @@ impl Storage {
         std::fs::create_dir_all(&data_dir).map_err(|e| format!("create data dir: {e}"))?;
         let db_path = Self::db_path();
         let conn = Connection::open(&db_path).map_err(|e| format!("open sqlite: {e}"))?;
-        let mut s = Self { conn };
+        let mut s = Self {
+            conn,
+            read_only: false,
+        };
         s.init_schema()?;
         s.repair_and_migrate_db();
         s.shrink_memory();
@@ -411,19 +444,33 @@ impl Storage {
             .map_err(|e| format!("set busy_timeout: {e}"))?;
         conn.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -4000;")
             .map_err(|e| format!("init read-only pragmas: {e}"))?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            read_only: true,
+        })
     }
 
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| format!("open memory sqlite: {e}"))?;
-        let s = Self { conn };
+        let s = Self {
+            conn,
+            read_only: false,
+        };
         s.init_schema()?;
         Ok(s)
     }
 
     pub fn shrink_memory(&self) {
         let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
+    /// Flushes and truncates the SQLite WAL file back into the main database when writable.
+    pub fn checkpoint_wal(&self) {
+        if self.read_only {
+            return;
+        }
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
     fn init_schema(&self) -> Result<(), String> {
@@ -492,28 +539,52 @@ impl Storage {
         ] {
             let _ = self.conn.execute(stmt, []);
         }
-        let _ = self.conn.execute(
+        for idx_stmt in [
             "CREATE INDEX IF NOT EXISTS idx_msg_conv_type_ts ON messages(conv_id, msg_type, timestamp_ms)",
-            [],
-        );
-        let _ = self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_msg_conv_cli ON messages(conv_id, cli_msg_id)",
-            [],
-        );
+            "CREATE INDEX IF NOT EXISTS idx_messages_conv_ts ON messages(conv_id, timestamp_ms DESC, msg_id DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_conv_cli ON messages(conv_id, cli_msg_id)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_local_cli ON messages(conv_id, cli_msg_id) WHERE msg_id LIKE 'local-%'",
+            "CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(timestamp_ms DESC)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_missing_sender ON messages(sender_id) WHERE is_self = 0 AND sender_name = ''",
+        ] {
+            let _ = self.conn.execute(idx_stmt, []);
+        }
         Ok(())
     }
 
     pub fn get_kv(&self, key: &str) -> Option<String> {
-        self.conn
+        let raw: String = self
+            .conn
             .query_row("SELECT v FROM kv WHERE k = ?1", params![key], |row| row.get(0))
-            .ok()
+            .ok()?;
+        if key == "zpw_sek" && !raw.is_empty() {
+            if let Some(b64_blob) = raw.strip_prefix(DPAPI_KV_PREFIX) {
+                let blob = B64.decode(b64_blob.trim()).ok()?;
+                let plain = crate::win_native::dpapi_unprotect(&blob).ok()?;
+                return String::from_utf8(plain).ok();
+            }
+            // Legacy plaintext token: transparently migrate to DPAPI on read so existing accounts
+            // stay logged in seamlessly.
+            if !self.read_only {
+                let _ = self.set_kv("zpw_sek", &raw);
+            }
+        }
+        Some(raw)
     }
 
     pub fn set_kv(&self, key: &str, val: &str) -> Result<(), String> {
+        let stored = if key == "zpw_sek" && !val.is_empty() {
+            let protected = crate::win_native::dpapi_protect(val.as_bytes())
+                .map_err(|e| format!("set_kv dpapi_protect: {e}"))?;
+            format!("{DPAPI_KV_PREFIX}{}", B64.encode(protected))
+        } else {
+            val.to_string()
+        };
         self.conn
             .execute(
                 "INSERT INTO kv(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-                params![key, val],
+                params![key, stored],
             )
             .map_err(|e| format!("set_kv: {e}"))?;
         Ok(())
@@ -575,7 +646,13 @@ impl Storage {
              DELETE FROM kv WHERE k IN ('zpw_sek', 'uid', 'display_name', 'self_avatar_url', 'send2me_id') OR k LIKE 'ws_last_%' OR k LIKE 'ws_pre_%';",
         )
         .map_err(|e| format!("clear_account_data: {e}"))?;
-        tx.commit().map_err(|e| format!("commit clear_acct: {e}"))
+        tx.commit().map_err(|e| format!("commit clear_acct: {e}"))?;
+        self.conn
+            .execute_batch(
+                "PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .map_err(|e| format!("vacuum clear_acct: {e}"))?;
+        Ok(())
     }
 
     pub fn upsert_user_profiles(&mut self, profiles: &[(String, String, String)]) -> Result<(), String> {
@@ -660,10 +737,10 @@ impl Storage {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                      ON CONFLICT(id) DO UPDATE SET
                         name = CASE
-                            WHEN (conversations.name = '' OR conversations.name = conversations.id OR conversations.name = conversations.peer_id)
-                                 AND excluded.name != ''
+                            WHEN excluded.name = '' THEN conversations.name
+                            WHEN (conversations.name = '' OR conversations.name = conversations.id OR conversations.name = conversations.peer_id OR conversations.name NOT GLOB '*[^0-9]*')
                             THEN excluded.name
-                            WHEN excluded.name != '' AND excluded.name != excluded.id AND excluded.name != excluded.peer_id
+                            WHEN excluded.name != excluded.id AND excluded.name != excluded.peer_id AND excluded.name GLOB '*[^0-9]*'
                             THEN excluded.name
                             ELSE conversations.name
                         END,
@@ -727,23 +804,56 @@ impl Storage {
         let _ = self.conn.execute_batch(
             "
             UPDATE conversations
-            SET last_ts = COALESCE(
-                (SELECT MAX(m.timestamp_ms) FROM messages m WHERE m.conv_id = conversations.id),
-                0
-            ),
-            last_message = COALESCE(
-                (SELECT m.content FROM messages m
-                 WHERE m.conv_id = conversations.id
-                 ORDER BY m.timestamp_ms DESC,
-                          CASE WHEN m.msg_id != '' AND m.msg_id NOT GLOB '*[^0-9]*' THEN CAST(m.msg_id AS INTEGER) ELSE 0 END DESC,
-                          m.msg_id DESC
-                 LIMIT 1),
-                CASE
-                    WHEN conversations.last_message = 'Lưu trữ đám mây cá nhân' THEN conversations.last_message
-                    ELSE ''
-                END
-            );
+            SET last_ts = (
+                    SELECT MAX(m.timestamp_ms) FROM messages m WHERE m.conv_id = conversations.id
+                ),
+                last_message = COALESCE(
+                    (SELECT m.content FROM messages m
+                     WHERE m.conv_id = conversations.id
+                     ORDER BY m.timestamp_ms DESC,
+                              CASE WHEN m.msg_id != '' AND m.msg_id NOT GLOB '*[^0-9]*' THEN CAST(m.msg_id AS INTEGER) ELSE 0 END DESC,
+                              m.msg_id DESC
+                     LIMIT 1),
+                    conversations.last_message
+                )
+            WHERE EXISTS (SELECT 1 FROM messages m WHERE m.conv_id = conversations.id)
+              AND (
+                  last_ts != (SELECT MAX(m.timestamp_ms) FROM messages m WHERE m.conv_id = conversations.id)
+                  OR last_message != COALESCE(
+                      (SELECT m.content FROM messages m
+                       WHERE m.conv_id = conversations.id
+                       ORDER BY m.timestamp_ms DESC,
+                                CASE WHEN m.msg_id != '' AND m.msg_id NOT GLOB '*[^0-9]*' THEN CAST(m.msg_id AS INTEGER) ELSE 0 END DESC,
+                                m.msg_id DESC
+                       LIMIT 1),
+                      conversations.last_message
+                  )
+              );
             ",
+        );
+    }
+
+    fn reconcile_single_conv_after_delete(&self, conv_id: &str) {
+        let _ = self.conn.execute(
+            "UPDATE conversations
+             SET last_ts = COALESCE(
+                     (SELECT MAX(m.timestamp_ms) FROM messages m WHERE m.conv_id = conversations.id),
+                     0
+                 ),
+                 last_message = COALESCE(
+                     (SELECT m.content FROM messages m
+                      WHERE m.conv_id = conversations.id
+                      ORDER BY m.timestamp_ms DESC,
+                               CASE WHEN m.msg_id != '' AND m.msg_id NOT GLOB '*[^0-9]*' THEN CAST(m.msg_id AS INTEGER) ELSE 0 END DESC,
+                               m.msg_id DESC
+                      LIMIT 1),
+                     CASE
+                         WHEN conversations.last_message = 'Lưu trữ đám mây cá nhân' THEN conversations.last_message
+                         ELSE ''
+                     END
+                 )
+             WHERE id = ?1",
+            params![conv_id],
         );
     }
 
@@ -826,7 +936,7 @@ impl Storage {
                 return;
             };
             let Ok(mut upd_stmt) = tx.prepare(
-                "UPDATE conversations SET unread_count = ?2 WHERE id = ?1",
+                "UPDATE conversations SET unread_count = ?2 WHERE id = ?1 AND unread_count != ?2",
             ) else {
                 return;
             };
@@ -849,7 +959,9 @@ impl Storage {
                     } else {
                         newer_count
                     };
-                    let _ = upd_stmt.execute(params![conv_id, final_unread]);
+                    if final_unread != cur_unread {
+                        let _ = upd_stmt.execute(params![conv_id, final_unread]);
+                    }
                 } else if manual_unread != 0 && cur_unread < 1 {
                     let _ = upd_stmt.execute(params![conv_id, 1i32]);
                 }
@@ -875,14 +987,14 @@ impl Storage {
                  VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, MAX(0, ?7), '')
                  ON CONFLICT(id) DO UPDATE SET
                     name = CASE
-                        WHEN (conversations.name = '' OR conversations.name = conversations.id OR conversations.name = conversations.peer_id)
-                             AND excluded.name != ''
+                        WHEN excluded.name = '' THEN conversations.name
+                        WHEN (conversations.name = '' OR conversations.name = conversations.id OR conversations.name = conversations.peer_id OR conversations.name NOT GLOB '*[^0-9]*')
                         THEN excluded.name
                         ELSE conversations.name
                     END,
                     last_message = CASE
-                        WHEN excluded.last_ts >= conversations.last_ts THEN excluded.last_message
-                        WHEN conversations.last_message = '' THEN excluded.last_message
+                        WHEN excluded.last_ts >= conversations.last_ts AND excluded.last_message != '' THEN excluded.last_message
+                        WHEN conversations.last_message = '' AND excluded.last_message != '' THEN excluded.last_message
                         ELSE conversations.last_message
                     END,
                     last_ts = MAX(conversations.last_ts, excluded.last_ts),
@@ -914,7 +1026,14 @@ impl Storage {
                 "INSERT INTO conversations(id, peer_id, name, is_group, is_pinned, last_message, last_ts, unread_count, avatar_url)
                  VALUES (?1, ?2, ?3, ?4, 0, '', 0, 0, ?5)
                  ON CONFLICT(id) DO UPDATE SET
-                    name = CASE WHEN excluded.name != '' THEN excluded.name ELSE conversations.name END,
+                    name = CASE
+                        WHEN excluded.name = '' THEN conversations.name
+                        WHEN (conversations.name = '' OR conversations.name = conversations.id OR conversations.name = conversations.peer_id OR conversations.name NOT GLOB '*[^0-9]*')
+                        THEN excluded.name
+                        WHEN excluded.name != excluded.id AND excluded.name != excluded.peer_id AND excluded.name GLOB '*[^0-9]*'
+                        THEN excluded.name
+                        ELSE conversations.name
+                    END,
                     avatar_url = CASE WHEN excluded.avatar_url != '' THEN excluded.avatar_url ELSE conversations.avatar_url END",
                 params![
                     conv_id,
@@ -1008,37 +1127,93 @@ INSERT INTO messages(msg_id, cli_msg_id, conv_id, sender_id, sender_name, conten
 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
 ON CONFLICT(conv_id, msg_id) DO UPDATE SET
     cli_msg_id = CASE WHEN excluded.cli_msg_id != '' THEN excluded.cli_msg_id ELSE messages.cli_msg_id END,
+    sender_id = CASE WHEN messages.sender_id = '' AND excluded.sender_id != '' THEN excluded.sender_id ELSE messages.sender_id END,
     sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
     thumb_url = CASE
+        WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
+        WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
         WHEN INSTR(messages.thumb_url, '#frames=') > 0 AND INSTR(excluded.thumb_url, '#frames=') = 0 THEN messages.thumb_url
         WHEN excluded.thumb_url != '' THEN excluded.thumb_url
         ELSE messages.thumb_url
     END,
-    file_url = CASE WHEN excluded.file_url != '' THEN excluded.file_url ELSE messages.file_url END,
-    quote_preview = CASE WHEN excluded.quote_preview != '' THEN excluded.quote_preview ELSE messages.quote_preview END,
+    file_url = CASE
+        WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
+        WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
+        WHEN excluded.file_url != '' THEN excluded.file_url
+        ELSE messages.file_url
+    END,
+    quote_preview = CASE
+        WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
+        WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
+        WHEN excluded.quote_preview != '' THEN excluded.quote_preview
+        ELSE messages.quote_preview
+    END,
+    reactions = CASE
+        WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
+        WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
+        WHEN messages.reactions = '' AND excluded.reactions != '' THEN excluded.reactions
+        ELSE messages.reactions
+    END,
+    timestamp_ms = CASE
+        WHEN messages.timestamp_ms <= 0 AND excluded.timestamp_ms > 0 THEN excluded.timestamp_ms
+        ELSE messages.timestamp_ms
+    END,
     content = CASE
         WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN excluded.content
         WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN messages.content
         WHEN messages.content = '' THEN excluded.content
+        WHEN LTRIM(messages.content) LIKE '{%' AND excluded.content != '' AND LTRIM(excluded.content) NOT LIKE '{%' THEN excluded.content
+        WHEN LTRIM(excluded.content) LIKE '{%' AND LTRIM(messages.content) NOT LIKE '{%' THEN messages.content
         WHEN LENGTH(excluded.content) > LENGTH(messages.content) THEN excluded.content
         ELSE messages.content
     END,
     msg_type = CASE
         WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN excluded.msg_type
         WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN messages.msg_type
+        WHEN (messages.msg_type = '' OR messages.msg_type = 'webchat') AND excluded.msg_type != '' AND excluded.msg_type != 'webchat' THEN excluded.msg_type
         ELSE messages.msg_type
     END";
 
+fn is_real_server_msg_id(msg_id: &str) -> bool {
+    let t = msg_id.trim();
+    !t.is_empty() && t != "0" && t.chars().all(|c| c.is_ascii_digit())
+}
+
 impl Storage {
     pub fn insert_message(&self, m: &ChatMessage) -> Result<(), String> {
-        if m.conv_id.trim().is_empty() || m.msg_id.trim().is_empty() {
+        let conv_trim = m.conv_id.trim();
+        let msg_trim = m.msg_id.trim();
+        if conv_trim.is_empty() || msg_trim.is_empty() {
             return Ok(());
         }
-        if !m.msg_id.starts_with("local-") && !m.cli_msg_id.trim().is_empty() {
+        let cli_trim = m.cli_msg_id.trim();
+        if !cli_trim.is_empty() && msg_trim == cli_trim {
+            let has_real_server: bool = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM messages
+                     WHERE conv_id = ?1 AND cli_msg_id = ?2 AND msg_id != ?2
+                       AND msg_id NOT LIKE 'local-%' AND msg_id != '' AND msg_id NOT GLOB '*[^0-9]*'
+                     LIMIT 1",
+                    params![m.conv_id, cli_trim],
+                    |_| Ok(true),
+                )
+                .unwrap_or(false);
+            if has_real_server {
+                return Ok(());
+            }
+        }
+        if !m.msg_id.starts_with("local-") && !cli_trim.is_empty() {
             let _ = self.conn.execute(
                 "DELETE FROM messages WHERE conv_id = ?1 AND msg_id LIKE 'local-%' AND cli_msg_id = ?2",
-                params![m.conv_id, m.cli_msg_id.trim()],
+                params![m.conv_id, cli_trim],
             );
+            if is_real_server_msg_id(msg_trim) && msg_trim != cli_trim {
+                let _ = self.conn.execute(
+                    "DELETE FROM messages WHERE conv_id = ?1 AND msg_id = ?2 AND cli_msg_id = ?2",
+                    params![m.conv_id, cli_trim],
+                );
+            }
         }
         self.conn
             .execute(
@@ -1085,20 +1260,48 @@ impl Storage {
             let mut del_local_stmt = tx
                 .prepare("DELETE FROM messages WHERE conv_id = ?1 AND msg_id LIKE 'local-%' AND cli_msg_id = ?2")
                 .map_err(|e| format!("prep del_local_msg: {e}"))?;
+            let mut del_shadow_stmt = tx
+                .prepare("DELETE FROM messages WHERE conv_id = ?1 AND msg_id = ?2 AND cli_msg_id = ?2")
+                .map_err(|e| format!("prep del_shadow_msg: {e}"))?;
+            let mut has_server_stmt = tx
+                .prepare(
+                    "SELECT 1 FROM messages
+                     WHERE conv_id = ?1 AND cli_msg_id = ?2 AND msg_id != ?2
+                       AND msg_id NOT LIKE 'local-%' AND msg_id != '' AND msg_id NOT GLOB '*[^0-9]*'
+                     LIMIT 1",
+                )
+                .map_err(|e| format!("prep has_server_msg: {e}"))?;
             let mut stmt = tx
                 .prepare(INSERT_MESSAGE_SQL)
                 .map_err(|e| format!("prep batch_msg: {e}"))?;
             for m in msgs {
-                if m.conv_id.trim().is_empty() || m.msg_id.trim().is_empty() {
+                let conv_trim = m.conv_id.trim();
+                let msg_trim = m.msg_id.trim();
+                if conv_trim.is_empty() || msg_trim.is_empty() {
                     continue;
                 }
                 let cli_trim = m.cli_msg_id.trim();
-                if !pending_locals.is_empty()
-                    && !m.msg_id.starts_with("local-")
-                    && !cli_trim.is_empty()
-                    && pending_locals.remove(&(m.conv_id.clone(), cli_trim.to_string()))
-                {
-                    let _ = del_local_stmt.execute(params![m.conv_id, cli_trim]);
+                if !cli_trim.is_empty() && msg_trim == cli_trim {
+                    let exists = has_server_stmt
+                        .query_row(params![m.conv_id, cli_trim], |_| Ok(true))
+                        .unwrap_or(false);
+                    if exists {
+                        continue;
+                    }
+                }
+                if !m.msg_id.starts_with("local-") && !cli_trim.is_empty() {
+                    if !pending_locals.is_empty()
+                        && pending_locals.remove(&(m.conv_id.clone(), cli_trim.to_string()))
+                    {
+                        del_local_stmt
+                            .execute(params![m.conv_id, cli_trim])
+                            .map_err(|e| format!("del_local_msg: {e}"))?;
+                    }
+                    if is_real_server_msg_id(msg_trim) && msg_trim != cli_trim {
+                        del_shadow_stmt
+                            .execute(params![m.conv_id, cli_trim])
+                            .map_err(|e| format!("del_shadow_msg: {e}"))?;
+                    }
                 }
                 stmt.execute(params![
                     m.msg_id,
@@ -1129,28 +1332,20 @@ impl Storage {
         if cid.is_empty() || mid.is_empty() {
             return None;
         }
+        if let Ok(msg) = self.conn.query_row(
+            "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+             FROM messages WHERE conv_id = ?1 AND msg_id = ?2 LIMIT 1",
+            params![cid, mid],
+            read_chat_message_row,
+        ) {
+            return Some(msg);
+        }
         self.conn
             .query_row(
                 "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
-                 FROM messages WHERE conv_id = ?1 AND (msg_id = ?2 OR (cli_msg_id != '' AND cli_msg_id = ?2)) LIMIT 1",
+                 FROM messages WHERE conv_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
                 params![cid, mid],
-                |r| {
-                    Ok(ChatMessage {
-                        msg_id: r.get(0)?,
-                        cli_msg_id: r.get(1)?,
-                        conv_id: r.get(2)?,
-                        sender_id: r.get(3)?,
-                        sender_name: r.get(4)?,
-                        content: r.get(5)?,
-                        thumb_url: r.get(6)?,
-                        file_url: r.get(7)?,
-                        quote_preview: r.get(8)?,
-                        reactions: r.get(9)?,
-                        timestamp_ms: r.get(10)?,
-                        is_self: r.get::<_, i32>(11)? != 0,
-                        msg_type: r.get(12)?,
-                    })
-                },
+                read_chat_message_row,
             )
             .ok()
     }
@@ -1161,11 +1356,27 @@ impl Storage {
         if cid.is_empty() || mid.is_empty() {
             return None;
         }
-        let _ = self.conn.execute(
-            "UPDATE messages SET content = '[Tin nhắn đã thu hồi]', thumb_url = '', file_url = '', msg_type = 'chat.undo'
-             WHERE conv_id = ?1 AND (msg_id = ?2 OR (cli_msg_id != '' AND cli_msg_id = ?2))",
-            params![cid, mid],
-        );
+        let mut updated = self
+            .conn
+            .execute(
+                "UPDATE messages SET content = '[Tin nhắn đã thu hồi]', thumb_url = '', file_url = '', quote_preview = '', reactions = '', msg_type = 'chat.undo'
+                 WHERE conv_id = ?1 AND msg_id = ?2",
+                params![cid, mid],
+            )
+            .ok()?;
+        if updated == 0 {
+            updated = self
+                .conn
+                .execute(
+                    "UPDATE messages SET content = '[Tin nhắn đã thu hồi]', thumb_url = '', file_url = '', quote_preview = '', reactions = '', msg_type = 'chat.undo'
+                     WHERE conv_id = ?1 AND cli_msg_id = ?2",
+                    params![cid, mid],
+                )
+                .ok()?;
+        }
+        if updated == 0 {
+            return None;
+        }
         self.get_message(cid, mid)
     }
 
@@ -1175,11 +1386,27 @@ impl Storage {
         if cid.is_empty() || mid.is_empty() {
             return None;
         }
-        let _ = self.conn.execute(
-            "UPDATE messages SET content = '[Tin nhắn đã xóa]', thumb_url = '', file_url = '', msg_type = 'chat.delete'
-             WHERE conv_id = ?1 AND (msg_id = ?2 OR (cli_msg_id != '' AND cli_msg_id = ?2))",
-            params![cid, mid],
-        );
+        let mut updated = self
+            .conn
+            .execute(
+                "UPDATE messages SET content = '[Tin nhắn đã xóa]', thumb_url = '', file_url = '', quote_preview = '', reactions = '', msg_type = 'chat.delete'
+                 WHERE conv_id = ?1 AND msg_id = ?2",
+                params![cid, mid],
+            )
+            .ok()?;
+        if updated == 0 {
+            updated = self
+                .conn
+                .execute(
+                    "UPDATE messages SET content = '[Tin nhắn đã xóa]', thumb_url = '', file_url = '', quote_preview = '', reactions = '', msg_type = 'chat.delete'
+                     WHERE conv_id = ?1 AND cli_msg_id = ?2",
+                    params![cid, mid],
+                )
+                .ok()?;
+        }
+        if updated == 0 {
+            return None;
+        }
         self.get_message(cid, mid)
     }
 
@@ -1252,21 +1479,25 @@ impl Storage {
         if cid.is_empty() || mid.is_empty() || emoji.is_empty() {
             return None;
         }
-        if let Some(mut msg) = self.get_message(cid, mid) {
-            if !msg.reactions.split_whitespace().any(|t| t == emoji) {
-                if msg.reactions.is_empty() {
-                    msg.reactions = emoji.to_string();
-                } else {
-                    msg.reactions = format!("{} {}", msg.reactions, emoji);
-                }
-                let _ = self.conn.execute(
+        let mut msg = self.get_message(cid, mid)?;
+        if !msg.reactions.split_whitespace().any(|t| t == emoji) {
+            if msg.reactions.is_empty() {
+                msg.reactions = emoji.to_string();
+            } else {
+                msg.reactions = format!("{} {}", msg.reactions, emoji);
+            }
+            let updated = self
+                .conn
+                .execute(
                     "UPDATE messages SET reactions = ?3 WHERE conv_id = ?1 AND msg_id = ?2",
                     params![cid, msg.msg_id, msg.reactions],
-                );
+                )
+                .ok()?;
+            if updated == 0 {
+                return None;
             }
-            return Some(msg);
         }
-        None
+        Some(msg)
     }
 
     pub fn clear_message_reactions(&self, conv_id: &str, msg_id: &str) -> Option<ChatMessage> {
@@ -1276,10 +1507,16 @@ impl Storage {
             return None;
         }
         let msg = self.get_message(cid, mid)?;
-        let _ = self.conn.execute(
-            "UPDATE messages SET reactions = '' WHERE conv_id = ?1 AND msg_id = ?2",
-            params![cid, msg.msg_id],
-        );
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE messages SET reactions = '' WHERE conv_id = ?1 AND msg_id = ?2",
+                params![cid, msg.msg_id],
+            )
+            .ok()?;
+        if updated == 0 {
+            return None;
+        }
         self.get_message(cid, &msg.msg_id)
     }
 
@@ -1289,10 +1526,25 @@ impl Storage {
         if cid.is_empty() || mid.is_empty() {
             return None;
         }
-        let _ = self.conn.execute(
-            "UPDATE messages SET thumb_url = ?3 WHERE conv_id = ?1 AND (msg_id = ?2 OR (cli_msg_id != '' AND cli_msg_id = ?2))",
-            params![cid, mid, thumb_url],
-        );
+        let mut updated = self
+            .conn
+            .execute(
+                "UPDATE messages SET thumb_url = ?3 WHERE conv_id = ?1 AND msg_id = ?2",
+                params![cid, mid, thumb_url],
+            )
+            .ok()?;
+        if updated == 0 {
+            updated = self
+                .conn
+                .execute(
+                    "UPDATE messages SET thumb_url = ?3 WHERE conv_id = ?1 AND cli_msg_id = ?2",
+                    params![cid, mid, thumb_url],
+                )
+                .ok()?;
+        }
+        if updated == 0 {
+            return None;
+        }
         self.get_message(cid, mid)
     }
 
@@ -1380,44 +1632,45 @@ impl Storage {
         if u.is_empty() {
             return Err("UID trống".to_string());
         }
-        let clean_name = if name.trim().is_empty() { u.as_str() } else { name.trim() };
-        self.update_conversation_profile(&u, &u, false, clean_name, avatar_url.trim())?;
+        let fallback_name = if name.trim().is_empty() {
+            self.get_user_name(&u).unwrap_or_else(|| u.clone())
+        } else {
+            name.trim().to_string()
+        };
+        self.update_conversation_profile(&u, &u, false, &fallback_name, avatar_url.trim())?;
         self.get_conversation(&u)
             .ok_or_else(|| "Không tạo được hội thoại".to_string())
     }
 
-    /// Idempotent startup SQLite auto-repair & migration:
-    /// 1) Canonicalizes `"u<>=6 digits>"` IDs and merges duplicate `(peer_id, is_group)` conversations losslessly.
-    /// 2) Rescues orphan messages whose `conv_id` lacks a row in `conversations`.
-    /// 3) Recovers missing `thumb_url`/`file_url`/readable `content` from raw JSON or URL payloads.
-    /// 4) Backfills missing sender names, reconciles timestamps & unread counts, and prunes empty unnamed stubs.
-    pub fn repair_and_migrate_db(&mut self) -> DbRepairStats {
-        let mut stats = DbRepairStats::default();
+    fn repair_step_merge_and_rescue_tx(&mut self, stats: &mut DbRepairStats) -> Result<(), String> {
+        #[derive(Clone)]
+        struct RawConvRow {
+            id: String,
+            peer_id: String,
+            name: String,
+            is_group: bool,
+            is_pinned: i32,
+            last_message: String,
+            last_ts: i64,
+            unread_count: i32,
+            avatar_url: String,
+            last_seen_msg_id: String,
+            manual_unread: i32,
+        }
 
-        // Step 1: Canonicalize and merge duplicate conversations / u-prefixed conv_ids.
-        if let Ok(tx) = self.conn.transaction() {
-            #[derive(Clone)]
-            struct RawConvRow {
-                id: String,
-                peer_id: String,
-                name: String,
-                is_group: bool,
-                is_pinned: i32,
-                last_message: String,
-                last_ts: i64,
-                unread_count: i32,
-                avatar_url: String,
-                last_seen_msg_id: String,
-                manual_unread: i32,
-            }
+        let tx = self.conn.transaction().map_err(|e| format!("tx merge_rescue: {e}"))?;
+        let mut merged_convs = 0usize;
+        let mut merged_u_prefix_msgs = 0usize;
+        let mut rescued_orphan_convs = 0usize;
 
-            let conv_rows: Vec<RawConvRow> = {
-                let Ok(mut st) = tx.prepare(
+        let conv_rows: Vec<RawConvRow> = {
+            let mut st = tx
+                .prepare(
                     "SELECT id, peer_id, name, is_group, is_pinned, last_message, last_ts, unread_count, avatar_url, last_seen_msg_id, manual_unread FROM conversations",
-                ) else {
-                    return stats;
-                };
-                let Ok(mapped) = st.query_map([], |r| {
+                )
+                .map_err(|e| format!("prep convs: {e}"))?;
+            let mapped = st
+                .query_map([], |r| {
                     Ok(RawConvRow {
                         id: r.get(0)?,
                         peer_id: r.get(1)?,
@@ -1431,282 +1684,630 @@ impl Storage {
                         last_seen_msg_id: r.get(9)?,
                         manual_unread: r.get(10)?,
                     })
-                }) else {
-                    return stats;
-                };
-                mapped.filter_map(Result::ok).collect()
+                })
+                .map_err(|e| format!("query convs: {e}"))?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("read convs: {e}"))?
+        };
+
+        let existing_ids: HashSet<String> = conv_rows.iter().map(|c| c.id.clone()).collect();
+        let mut groups: HashMap<(String, bool), Vec<RawConvRow>> = HashMap::new();
+        for row in conv_rows {
+            let base_peer = if !row.peer_id.trim().is_empty() {
+                canonical_conv_id(&row.peer_id, false)
+            } else {
+                canonical_conv_id(&row.id, false)
             };
-
-            let existing_ids: HashSet<String> = conv_rows.iter().map(|c| c.id.clone()).collect();
-            let mut groups: HashMap<(String, bool), Vec<RawConvRow>> = HashMap::new();
-            for row in conv_rows {
-                let base_peer = if !row.peer_id.trim().is_empty() {
-                    canonical_conv_id(&row.peer_id, false)
-                } else {
-                    canonical_conv_id(&row.id, false)
-                };
-                let mut dst_id = canonical_conv_id(&row.id, row.is_group);
-                // Also fold short "u<digits>" if its raw "<digits>" sibling already exists as 1-1 conv.
-                if !row.is_group && dst_id == row.id {
-                    if let Some(stripped) = row.id.strip_prefix('u') {
-                        if !stripped.is_empty()
-                            && stripped.chars().all(|c| c.is_ascii_digit())
-                            && existing_ids.contains(stripped)
-                        {
-                            dst_id = stripped.to_string();
-                        }
-                    }
-                }
-                let group_key = if !base_peer.is_empty() && row.is_group {
-                    (format!("g{}", base_peer.trim_start_matches('g')), true)
-                } else if !base_peer.is_empty() && !row.is_group && dst_id == base_peer {
-                    (base_peer, false)
-                } else {
-                    (dst_id, row.is_group)
-                };
-                groups.entry(group_key).or_default().push(row);
-            }
-
-            let is_good_name = |c: &RawConvRow| -> bool {
-                let n = c.name.trim();
-                !n.is_empty() && n != c.id && n != c.peer_id
-            };
-
-            for ((canon_id, is_group), rows) in groups {
-                if canon_id.is_empty() {
-                    continue;
-                }
-                let needs_work = rows.len() > 1 || rows.iter().any(|r| r.id != canon_id);
-                if !needs_work {
-                    continue;
-                }
-                let canon_peer = if is_group {
-                    canon_id.trim_start_matches('g').to_string()
-                } else {
-                    canon_id.clone()
-                };
-                let mut best_name = String::new();
-                let mut best_name_good = false;
-                let mut best_avatar = String::new();
-                let mut best_pinned = 0i32;
-                let mut best_manual_unread = 0i32;
-                let mut best_unread = 0i32;
-                let mut best_last_seen = String::new();
-                let mut best_last_ts = 0i64;
-                let mut best_last_msg = String::new();
-
-                for r in &rows {
-                    let good = is_good_name(r);
-                    if good && (!best_name_good || r.id == canon_id) {
-                        best_name = r.name.clone();
-                        best_name_good = true;
-                    } else if best_name.is_empty() && !r.name.trim().is_empty() {
-                        best_name = r.name.clone();
-                    }
-                    if !r.avatar_url.trim().is_empty() && (best_avatar.is_empty() || r.id == canon_id) {
-                        best_avatar = r.avatar_url.clone();
-                    }
-                    best_pinned = best_pinned.max(r.is_pinned);
-                    best_manual_unread = best_manual_unread.max(r.manual_unread);
-                    best_unread = best_unread.max(r.unread_count);
-                    if compare_zalo_msg_id(&r.last_seen_msg_id, &best_last_seen) == Ordering::Greater {
-                        best_last_seen = r.last_seen_msg_id.clone();
-                    }
-                    if r.last_ts >= best_last_ts && !r.last_message.trim().is_empty() {
-                        best_last_ts = r.last_ts;
-                        best_last_msg = r.last_message.clone();
-                    } else if r.last_ts > best_last_ts {
-                        best_last_ts = r.last_ts;
-                    }
-                }
-                if best_name.is_empty() {
-                    best_name = canon_peer.clone();
-                }
-
-                let _ = tx.execute(
-                    "INSERT INTO conversations(id, peer_id, name, is_group, is_pinned, last_message, last_ts, unread_count, avatar_url, last_seen_msg_id, manual_unread)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                     ON CONFLICT(id) DO UPDATE SET
-                        peer_id = excluded.peer_id,
-                        name = excluded.name,
-                        is_pinned = excluded.is_pinned,
-                        last_message = excluded.last_message,
-                        last_ts = excluded.last_ts,
-                        unread_count = excluded.unread_count,
-                        avatar_url = excluded.avatar_url,
-                        last_seen_msg_id = excluded.last_seen_msg_id,
-                        manual_unread = excluded.manual_unread",
-                    params![
-                        canon_id,
-                        canon_peer,
-                        best_name,
-                        if is_group { 1 } else { 0 },
-                        best_pinned,
-                        best_last_msg,
-                        best_last_ts,
-                        best_unread,
-                        best_avatar,
-                        best_last_seen,
-                        best_manual_unread
-                    ],
-                );
-
-                for r in &rows {
-                    if r.id != canon_id {
-                        let moved = tx.execute(
-                            "INSERT INTO messages(msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type)
-                             SELECT msg_id, cli_msg_id, ?2, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
-                             FROM messages WHERE conv_id = ?1
-                             ON CONFLICT(conv_id, msg_id) DO UPDATE SET
-                                cli_msg_id = CASE WHEN excluded.cli_msg_id != '' THEN excluded.cli_msg_id ELSE messages.cli_msg_id END,
-                                sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
-                                thumb_url = CASE
-                                    WHEN INSTR(messages.thumb_url, '#frames=') > 0 AND INSTR(excluded.thumb_url, '#frames=') = 0 THEN messages.thumb_url
-                                    WHEN excluded.thumb_url != '' THEN excluded.thumb_url
-                                    ELSE messages.thumb_url
-                                END,
-                                file_url = CASE WHEN excluded.file_url != '' THEN excluded.file_url ELSE messages.file_url END,
-                                quote_preview = CASE WHEN excluded.quote_preview != '' THEN excluded.quote_preview ELSE messages.quote_preview END,
-                                content = CASE
-                                    WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN excluded.content
-                                    WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN messages.content
-                                    WHEN messages.content = '' THEN excluded.content
-                                    WHEN LENGTH(excluded.content) > LENGTH(messages.content) THEN excluded.content
-                                    ELSE messages.content
-                                END",
-                            params![r.id, canon_id],
-                        ).unwrap_or(0);
-                        stats.merged_u_prefix_msgs += moved;
-                        let _ = tx.execute("DELETE FROM messages WHERE conv_id = ?1", params![r.id]);
-                        let _ = tx.execute("DELETE FROM conversations WHERE id = ?1", params![r.id]);
-                        stats.merged_convs += 1;
+            let mut dst_id = canonical_conv_id(&row.id, row.is_group);
+            // Also fold short "u<digits>" if its raw "<digits>" sibling already exists as 1-1 conv.
+            if !row.is_group && dst_id == row.id {
+                if let Some(stripped) = row.id.strip_prefix('u') {
+                    if !stripped.is_empty()
+                        && stripped.chars().all(|c| c.is_ascii_digit())
+                        && existing_ids.contains(stripped)
+                    {
+                        dst_id = stripped.to_string();
                     }
                 }
             }
+            let group_key = if !base_peer.is_empty() && row.is_group {
+                (format!("g{}", base_peer.trim_start_matches('g')), true)
+            } else if !base_peer.is_empty() && !row.is_group && dst_id == base_peer {
+                (base_peer, false)
+            } else {
+                (dst_id, row.is_group)
+            };
+            groups.entry(group_key).or_default().push(row);
+        }
 
-            // Also normalize any message conv_ids with "u<>=6 digits>" and rescue orphan message conv_ids.
-            let orphan_cids: Vec<String> = {
-                let mut out = Vec::new();
-                if let Ok(mut st) = tx.prepare(
+        let is_good_name = |c: &RawConvRow| -> bool {
+            let n = c.name.trim();
+            !n.is_empty() && n != c.id && n != c.peer_id
+        };
+
+        const MERGE_MSG_SQL: &str = "
+            INSERT INTO messages(msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type)
+            SELECT msg_id, cli_msg_id, ?2, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+            FROM messages WHERE conv_id = ?1
+            ON CONFLICT(conv_id, msg_id) DO UPDATE SET
+                cli_msg_id = CASE WHEN excluded.cli_msg_id != '' THEN excluded.cli_msg_id ELSE messages.cli_msg_id END,
+                sender_id = CASE WHEN messages.sender_id = '' AND excluded.sender_id != '' THEN excluded.sender_id ELSE messages.sender_id END,
+                sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE messages.sender_name END,
+                thumb_url = CASE
+                    WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
+                    WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
+                    WHEN INSTR(messages.thumb_url, '#frames=') > 0 AND INSTR(excluded.thumb_url, '#frames=') = 0 THEN messages.thumb_url
+                    WHEN excluded.thumb_url != '' THEN excluded.thumb_url
+                    ELSE messages.thumb_url
+                END,
+                file_url = CASE
+                    WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
+                    WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
+                    WHEN excluded.file_url != '' THEN excluded.file_url
+                    ELSE messages.file_url
+                END,
+                quote_preview = CASE
+                    WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
+                    WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
+                    WHEN excluded.quote_preview != '' THEN excluded.quote_preview
+                    ELSE messages.quote_preview
+                END,
+                reactions = CASE
+                    WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
+                    WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN ''
+                    WHEN messages.reactions = '' AND excluded.reactions != '' THEN excluded.reactions
+                    ELSE messages.reactions
+                END,
+                content = CASE
+                    WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN excluded.content
+                    WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN messages.content
+                    WHEN messages.content = '' THEN excluded.content
+                    WHEN LTRIM(messages.content) LIKE '{%' AND excluded.content != '' AND LTRIM(excluded.content) NOT LIKE '{%' THEN excluded.content
+                    WHEN LTRIM(excluded.content) LIKE '{%' AND LTRIM(messages.content) NOT LIKE '{%' THEN messages.content
+                    WHEN LENGTH(excluded.content) > LENGTH(messages.content) THEN excluded.content
+                    ELSE messages.content
+                END,
+                msg_type = CASE
+                    WHEN excluded.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN excluded.msg_type
+                    WHEN messages.msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone') THEN messages.msg_type
+                    WHEN (messages.msg_type = '' OR messages.msg_type = 'webchat') AND excluded.msg_type != '' AND excluded.msg_type != 'webchat' THEN excluded.msg_type
+                    ELSE messages.msg_type
+                END";
+
+        for ((canon_id, is_group), rows) in groups {
+            if canon_id.is_empty() {
+                continue;
+            }
+            let needs_work = rows.len() > 1 || rows.iter().any(|r| r.id != canon_id);
+            if !needs_work {
+                continue;
+            }
+            let canon_peer = if is_group {
+                canon_id.trim_start_matches('g').to_string()
+            } else {
+                canon_id.clone()
+            };
+            let mut best_name = String::new();
+            let mut best_name_good = false;
+            let mut best_avatar = String::new();
+            let mut best_pinned = 0i32;
+            let mut best_manual_unread = 0i32;
+            let mut best_unread = 0i32;
+            let mut best_last_seen = String::new();
+            let mut best_last_ts = 0i64;
+            let mut best_last_msg = String::new();
+
+            for r in &rows {
+                let good = is_good_name(r);
+                if good && (!best_name_good || r.id == canon_id) {
+                    best_name = r.name.clone();
+                    best_name_good = true;
+                } else if best_name.is_empty() && !r.name.trim().is_empty() {
+                    best_name = r.name.clone();
+                }
+                if !r.avatar_url.trim().is_empty() && (best_avatar.is_empty() || r.id == canon_id) {
+                    best_avatar = r.avatar_url.clone();
+                }
+                best_pinned = best_pinned.max(r.is_pinned);
+                best_manual_unread = best_manual_unread.max(r.manual_unread);
+                best_unread = best_unread.max(r.unread_count);
+                if compare_zalo_msg_id(&r.last_seen_msg_id, &best_last_seen) == Ordering::Greater {
+                    best_last_seen = r.last_seen_msg_id.clone();
+                }
+                if r.last_ts >= best_last_ts && !r.last_message.trim().is_empty() {
+                    best_last_ts = r.last_ts;
+                    best_last_msg = r.last_message.clone();
+                } else if r.last_ts > best_last_ts {
+                    best_last_ts = r.last_ts;
+                }
+            }
+            if best_name.is_empty() {
+                best_name = canon_peer.clone();
+            }
+
+            tx.execute(
+                "INSERT INTO conversations(id, peer_id, name, is_group, is_pinned, last_message, last_ts, unread_count, avatar_url, last_seen_msg_id, manual_unread)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(id) DO UPDATE SET
+                    peer_id = excluded.peer_id,
+                    name = excluded.name,
+                    is_pinned = excluded.is_pinned,
+                    last_message = excluded.last_message,
+                    last_ts = excluded.last_ts,
+                    unread_count = excluded.unread_count,
+                    avatar_url = excluded.avatar_url,
+                    last_seen_msg_id = excluded.last_seen_msg_id,
+                    manual_unread = excluded.manual_unread",
+                params![
+                    canon_id,
+                    canon_peer,
+                    best_name,
+                    if is_group { 1 } else { 0 },
+                    best_pinned,
+                    best_last_msg,
+                    best_last_ts,
+                    best_unread,
+                    best_avatar,
+                    best_last_seen,
+                    best_manual_unread
+                ],
+            )
+            .map_err(|e| format!("upsert merged conv {canon_id}: {e}"))?;
+
+            for r in &rows {
+                if r.id != canon_id {
+                    let moved = tx
+                        .execute(MERGE_MSG_SQL, params![r.id, canon_id])
+                        .map_err(|e| format!("merge msgs {} -> {}: {e}", r.id, canon_id))?;
+                    tx.execute("DELETE FROM messages WHERE conv_id = ?1", params![r.id])
+                        .map_err(|e| format!("delete old conv msgs {}: {e}", r.id))?;
+                    tx.execute("DELETE FROM conversations WHERE id = ?1", params![r.id])
+                        .map_err(|e| format!("delete old conv {}: {e}", r.id))?;
+                    merged_u_prefix_msgs += moved;
+                    merged_convs += 1;
+                }
+            }
+        }
+
+        // Also normalize any message conv_ids with "u<>=6 digits>" and rescue orphan message conv_ids.
+        let orphan_cids: Vec<String> = {
+            let mut st = tx
+                .prepare(
                     "SELECT DISTINCT m.conv_id
                      FROM messages m
                      LEFT JOIN conversations c ON c.id = m.conv_id
                      WHERE c.id IS NULL OR (m.conv_id LIKE 'u%' AND LENGTH(m.conv_id) >= 7 AND SUBSTR(m.conv_id, 2) NOT GLOB '*[^0-9]*')",
-                ) {
-                    if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
-                        for cid in rows.flatten() {
-                            out.push(cid);
-                        }
-                    }
-                }
-                out
-            };
+                )
+                .map_err(|e| format!("prep orphan_cids: {e}"))?;
+            let rows = st
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("query orphan_cids: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("read orphan_cids: {e}"))?
+        };
 
-            for src_cid in orphan_cids {
-                let is_grp = src_cid.starts_with('g');
-                let canon_cid = canonical_conv_id(&src_cid, is_grp);
-                if canon_cid.is_empty() {
-                    continue;
-                }
-                let peer_id = if is_grp {
-                    canon_cid.trim_start_matches('g').to_string()
-                } else {
-                    canon_cid.clone()
-                };
-                let (prof_name, prof_avt) = if !is_grp {
-                    tx.query_row::<(String, String), _, _>(
-                        "SELECT name, avatar_url FROM user_profiles WHERE uid = ?1 LIMIT 1",
-                        params![peer_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .unwrap_or_else(|_| (peer_id.clone(), String::new()))
-                } else {
-                    (peer_id.clone(), String::new())
-                };
-                let conv_name = if prof_name.trim().is_empty() {
-                    peer_id.clone()
-                } else {
-                    prof_name
-                };
-                let inserted_conv = tx
-                    .execute(
-                        "INSERT OR IGNORE INTO conversations(id, peer_id, name, is_group, is_pinned, last_message, last_ts, unread_count, avatar_url)
-                         VALUES (?1, ?2, ?3, ?4, 0, '', 0, 0, ?5)",
-                        params![canon_cid, peer_id, conv_name, if is_grp { 1 } else { 0 }, prof_avt],
-                    )
-                    .unwrap_or(0);
-                if inserted_conv > 0 {
-                    stats.rescued_orphan_convs += 1;
-                }
-                if src_cid != canon_cid {
-                    let moved = tx
-                        .execute(
-                            "INSERT INTO messages(msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type)
-                             SELECT msg_id, cli_msg_id, ?2, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
-                             FROM messages WHERE conv_id = ?1
-                             ON CONFLICT(conv_id, msg_id) DO UPDATE SET
-                                thumb_url = CASE WHEN excluded.thumb_url != '' THEN excluded.thumb_url ELSE messages.thumb_url END,
-                                file_url = CASE WHEN excluded.file_url != '' THEN excluded.file_url ELSE messages.file_url END,
-                                quote_preview = CASE WHEN excluded.quote_preview != '' THEN excluded.quote_preview ELSE messages.quote_preview END",
-                            params![src_cid, canon_cid],
-                        )
-                        .unwrap_or(0);
-                    stats.merged_u_prefix_msgs += moved;
-                    let _ = tx.execute("DELETE FROM messages WHERE conv_id = ?1", params![src_cid]);
-                }
+        for src_cid in orphan_cids {
+            let is_grp = src_cid.starts_with('g');
+            let canon_cid = canonical_conv_id(&src_cid, is_grp);
+            if canon_cid.is_empty() {
+                continue;
             }
-
-            let _ = tx.commit();
+            let peer_id = if is_grp {
+                canon_cid.trim_start_matches('g').to_string()
+            } else {
+                canon_cid.clone()
+            };
+            let (prof_name, prof_avt) = if !is_grp {
+                tx.query_row::<(String, String), _, _>(
+                    "SELECT name, avatar_url FROM user_profiles WHERE uid = ?1 LIMIT 1",
+                    params![peer_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_else(|_| (peer_id.clone(), String::new()))
+            } else {
+                (peer_id.clone(), String::new())
+            };
+            let conv_name = if prof_name.trim().is_empty() {
+                peer_id.clone()
+            } else {
+                prof_name
+            };
+            let inserted_conv = tx
+                .execute(
+                    "INSERT OR IGNORE INTO conversations(id, peer_id, name, is_group, is_pinned, last_message, last_ts, unread_count, avatar_url)
+                     VALUES (?1, ?2, ?3, ?4, 0, '', 0, 0, ?5)",
+                    params![canon_cid, peer_id, conv_name, if is_grp { 1 } else { 0 }, prof_avt],
+                )
+                .map_err(|e| format!("rescue orphan conv {canon_cid}: {e}"))?;
+            if inserted_conv > 0 {
+                rescued_orphan_convs += 1;
+            }
+            if src_cid != canon_cid {
+                let moved = tx
+                    .execute(MERGE_MSG_SQL, params![src_cid, canon_cid])
+                    .map_err(|e| format!("merge orphan msgs {src_cid} -> {canon_cid}: {e}"))?;
+                tx.execute("DELETE FROM messages WHERE conv_id = ?1", params![src_cid])
+                    .map_err(|e| format!("delete orphan msgs {src_cid}: {e}"))?;
+                merged_u_prefix_msgs += moved;
+            }
         }
 
-        // Step 2: Recover missing thumb_url / file_url / readable content from raw JSON or URL payloads.
-        if let Ok(tx) = self.conn.transaction() {
-            let candidates: Vec<(String, String, String, String, String, String)> = {
-                let mut out = Vec::new();
-                if let Ok(mut st) = tx.prepare(
+        tx.commit().map_err(|e| format!("commit merge_rescue: {e}"))?;
+        stats.merged_convs += merged_convs;
+        stats.merged_u_prefix_msgs += merged_u_prefix_msgs;
+        stats.rescued_orphan_convs += rescued_orphan_convs;
+        Ok(())
+    }
+
+    fn repair_step_dedupe_cli_msg_id_tx(&mut self, stats: &mut DbRepairStats) -> Result<(), String> {
+        struct DedupeMsgRow {
+            msg_id: String,
+            sender_name: String,
+            content: String,
+            thumb_url: String,
+            file_url: String,
+            quote_preview: String,
+            reactions: String,
+            msg_type: String,
+        }
+
+        let tx = self.conn.transaction().map_err(|e| format!("tx dedupe: {e}"))?;
+        let dup_keys: Vec<(String, String)> = {
+            let mut st = tx
+                .prepare(
+                    "SELECT conv_id, cli_msg_id
+                     FROM messages
+                     WHERE cli_msg_id != '' AND cli_msg_id != '0'
+                     GROUP BY conv_id, cli_msg_id
+                     HAVING COUNT(*) > 1",
+                )
+                .map_err(|e| format!("prep dup_keys: {e}"))?;
+            let mapped = st
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| format!("query dup_keys: {e}"))?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("read dup_keys: {e}"))?
+        };
+
+        let mut deduped = 0usize;
+        if !dup_keys.is_empty() {
+            let mut sel = tx
+                .prepare(
+                    "SELECT msg_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, msg_type
+                     FROM messages
+                     WHERE conv_id = ?1 AND cli_msg_id = ?2",
+                )
+                .map_err(|e| format!("prep dedupe rows: {e}"))?;
+            let mut upd = tx
+                .prepare(
+                    "UPDATE messages
+                     SET sender_name = ?3, content = ?4, thumb_url = ?5, file_url = ?6, quote_preview = ?7, reactions = ?8, msg_type = ?9
+                     WHERE conv_id = ?1 AND msg_id = ?2",
+                )
+                .map_err(|e| format!("prep dedupe upd: {e}"))?;
+            let mut del = tx
+                .prepare("DELETE FROM messages WHERE conv_id = ?1 AND msg_id = ?2")
+                .map_err(|e| format!("prep dedupe del: {e}"))?;
+
+            for (conv_id, cli_msg_id) in dup_keys {
+                let rows: Vec<DedupeMsgRow> = sel
+                    .query_map(params![&conv_id, &cli_msg_id], |r| {
+                        Ok(DedupeMsgRow {
+                            msg_id: r.get(0)?,
+                            sender_name: r.get(1)?,
+                            content: r.get(2)?,
+                            thumb_url: r.get(3)?,
+                            file_url: r.get(4)?,
+                            quote_preview: r.get(5)?,
+                            reactions: r.get(6)?,
+                            msg_type: r.get(7)?,
+                        })
+                    })
+                    .map_err(|e| format!("query dedupe group: {e}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("read dedupe group: {e}"))?;
+
+                let winner_idx = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| is_real_server_msg_id(&r.msg_id) && r.msg_id != cli_msg_id)
+                    .max_by(|(_, a), (_, b)| compare_zalo_msg_id(&a.msg_id, &b.msg_id))
+                    .map(|(i, _)| i)
+                    .or_else(|| {
+                        let has_local = rows.iter().any(|r| r.msg_id.starts_with("local-"));
+                        if has_local {
+                            rows.iter().position(|r| r.msg_id == cli_msg_id)
+                        } else {
+                            None
+                        }
+                    });
+
+                let Some(w_idx) = winner_idx else {
+                    continue;
+                };
+
+                let mut w_sender = rows[w_idx].sender_name.clone();
+                let mut w_content = rows[w_idx].content.clone();
+                let mut w_thumb = rows[w_idx].thumb_url.clone();
+                let mut w_file = rows[w_idx].file_url.clone();
+                let mut w_quote = rows[w_idx].quote_preview.clone();
+                let mut w_reactions = rows[w_idx].reactions.clone();
+                let mut w_type = rows[w_idx].msg_type.clone();
+                let winner_id = rows[w_idx].msg_id.clone();
+                let winner_recalled = matches!(
+                    w_type.as_str(),
+                    "chat.undo" | "chat.delete" | "chat.delete.everyone"
+                );
+                let mut shadow_ids = Vec::new();
+                let mut winner_dirty = false;
+
+                for (i, r) in rows.iter().enumerate() {
+                    if i == w_idx {
+                        continue;
+                    }
+                    let is_shadow = r.msg_id == cli_msg_id || r.msg_id.starts_with("local-");
+                    if !is_shadow {
+                        continue;
+                    }
+                    if w_sender.is_empty() && !r.sender_name.is_empty() {
+                        w_sender = r.sender_name.clone();
+                        winner_dirty = true;
+                    }
+                    if !winner_recalled {
+                        if w_thumb.is_empty()
+                            && is_valid_thumb_url_for_msg(&w_type, &r.thumb_url, &w_file)
+                        {
+                            w_thumb = r.thumb_url.clone();
+                            winner_dirty = true;
+                        }
+                        if w_file.is_empty()
+                            && !r.file_url.is_empty()
+                            && !r.file_url.trim().starts_with("local://")
+                        {
+                            w_file = r.file_url.clone();
+                            winner_dirty = true;
+                        }
+                        if w_quote.is_empty() && !r.quote_preview.is_empty() {
+                            w_quote = r.quote_preview.clone();
+                            winner_dirty = true;
+                        }
+                        if w_reactions.is_empty() && !r.reactions.is_empty() {
+                            w_reactions = r.reactions.clone();
+                            winner_dirty = true;
+                        }
+                        if w_content.is_empty() && !r.content.is_empty() {
+                            w_content = r.content.clone();
+                            winner_dirty = true;
+                        }
+                        if (w_type.is_empty() || w_type == "webchat")
+                            && !r.msg_type.is_empty()
+                            && r.msg_type != "webchat"
+                            && !matches!(
+                                r.msg_type.as_str(),
+                                "chat.undo" | "chat.delete" | "chat.delete.everyone"
+                            )
+                        {
+                            w_type = r.msg_type.clone();
+                            winner_dirty = true;
+                        }
+                    }
+                    shadow_ids.push(r.msg_id.clone());
+                }
+
+                if shadow_ids.is_empty() {
+                    continue;
+                }
+                if winner_dirty {
+                    upd.execute(params![
+                        &conv_id,
+                        &winner_id,
+                        &w_sender,
+                        &w_content,
+                        &w_thumb,
+                        &w_file,
+                        &w_quote,
+                        &w_reactions,
+                        &w_type
+                    ])
+                    .map_err(|e| format!("update dedupe winner {winner_id}: {e}"))?;
+                }
+                for sid in shadow_ids {
+                    let removed = del
+                        .execute(params![&conv_id, &sid])
+                        .map_err(|e| format!("delete dedupe shadow {sid}: {e}"))?;
+                    deduped += removed;
+                }
+            }
+        }
+
+        tx.commit().map_err(|e| format!("commit dedupe: {e}"))?;
+        stats.deduped_msgs += deduped;
+        Ok(())
+    }
+
+    fn repair_step_payloads_and_thumbs_tx(&mut self, stats: &mut DbRepairStats) -> Result<(), String> {
+        struct PayloadRow {
+            cid: String,
+            mid: String,
+            content: String,
+            thumb_url: String,
+            file_url: String,
+            msg_type: String,
+        }
+        struct ThumbAuditRow {
+            cid: String,
+            mid: String,
+            msg_type: String,
+            thumb_url: String,
+            file_url: String,
+            quote_preview: String,
+        }
+
+        let tx = self.conn.transaction().map_err(|e| format!("tx payloads: {e}"))?;
+        let mut repaired = 0usize;
+        let mut cleaned_thumbs = 0usize;
+
+        let candidates: Vec<PayloadRow> = {
+            let mut st = tx
+                .prepare(
                     "SELECT conv_id, msg_id, content, thumb_url, file_url, msg_type
                      FROM messages
                      WHERE LTRIM(content) LIKE '{%'
                         OR (msg_type IN ('chat.recommended', 'chat.webcontent', 'chat.location.new')
                             AND file_url = ''
                             AND (content LIKE '%http://%' OR content LIKE '%https://%' OR msg_type = 'chat.location.new'))
-                        OR (msg_type IN ('chat.photo', 'chat.doodle', 'chat.gif', 'chat.video.msg', 'chat.video.live.msg')
+                        OR (msg_type IN ('chat.photo', 'chat.doodle', 'chat.gif')
                             AND (thumb_url = '' OR file_url = '')
                             AND (thumb_url != '' OR file_url != '' OR content LIKE '%http://%' OR content LIKE '%https://%'))",
-                ) {
-                    if let Ok(rows) = st.query_map([], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
-                    }) {
-                        for row in rows.flatten() {
-                            out.push(row);
-                        }
-                    }
-                }
-                out
-            };
+                )
+                .map_err(|e| format!("prep payloads: {e}"))?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok(PayloadRow {
+                        cid: r.get(0)?,
+                        mid: r.get(1)?,
+                        content: r.get(2)?,
+                        thumb_url: r.get(3)?,
+                        file_url: r.get(4)?,
+                        msg_type: r.get(5)?,
+                    })
+                })
+                .map_err(|e| format!("query payloads: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("read payloads: {e}"))?
+        };
 
-            if !candidates.is_empty() {
-                if let Ok(mut upd) = tx.prepare(
+        if !candidates.is_empty() {
+            let mut upd = tx
+                .prepare(
                     "UPDATE messages SET content = ?3, thumb_url = ?4, file_url = ?5 WHERE conv_id = ?1 AND msg_id = ?2",
+                )
+                .map_err(|e| format!("prep upd payloads: {e}"))?;
+            for row in candidates {
+                if let Some((nc, nt, nf)) = recover_message_row_payload(
+                    &row.content,
+                    &row.thumb_url,
+                    &row.file_url,
+                    &row.msg_type,
                 ) {
-                    for (cid, mid, content, thumb_url, file_url, msg_type) in candidates {
-                        if let Some((nc, nt, nf)) =
-                            recover_message_row_payload(&content, &thumb_url, &file_url, &msg_type)
-                        {
-                            if upd.execute(params![cid, mid, nc, nt, nf]).is_ok() {
-                                stats.repaired_payloads += 1;
-                            }
-                        }
-                    }
+                    upd.execute(params![row.cid, row.mid, nc, nt, nf])
+                        .map_err(|e| format!("exec upd payload: {e}"))?;
+                    repaired += 1;
                 }
             }
-            let _ = tx.commit();
+        }
+
+        // Cleanup pass for invalid thumb_url rows (dlfl.vn, .mp4, webpage URLs, local://photo/)
+        // and leftover media/quote fields on recalled/deleted messages.
+        let thumb_rows: Vec<ThumbAuditRow> = {
+            let mut st = tx
+                .prepare(
+                    "SELECT conv_id, msg_id, msg_type, thumb_url, file_url, quote_preview
+                     FROM messages
+                     WHERE thumb_url != ''
+                        OR file_url LIKE 'local://%'
+                        OR (msg_type IN ('chat.undo', 'chat.delete', 'chat.delete.everyone')
+                            AND (thumb_url != '' OR file_url != '' OR quote_preview != ''))",
+                )
+                .map_err(|e| format!("prep thumb cleanup: {e}"))?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok(ThumbAuditRow {
+                        cid: r.get(0)?,
+                        mid: r.get(1)?,
+                        msg_type: r.get(2)?,
+                        thumb_url: r.get(3)?,
+                        file_url: r.get(4)?,
+                        quote_preview: r.get(5)?,
+                    })
+                })
+                .map_err(|e| format!("query thumb cleanup: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("read thumb cleanup: {e}"))?
+        };
+
+        if !thumb_rows.is_empty() {
+            let mut upd = tx
+                .prepare(
+                    "UPDATE messages SET thumb_url = ?3, file_url = ?4, quote_preview = ?5 WHERE conv_id = ?1 AND msg_id = ?2",
+                )
+                .map_err(|e| format!("prep upd thumb cleanup: {e}"))?;
+            for row in thumb_rows {
+                let is_recalled = matches!(
+                    row.msg_type.as_str(),
+                    "chat.undo" | "chat.delete" | "chat.delete.everyone"
+                );
+                let new_file = if is_recalled || row.file_url.trim().starts_with("local://") {
+                    ""
+                } else {
+                    row.file_url.as_str()
+                };
+                let new_thumb = if is_recalled
+                    || (!row.thumb_url.is_empty()
+                        && !is_valid_thumb_url_for_msg(&row.msg_type, &row.thumb_url, new_file))
+                {
+                    ""
+                } else {
+                    row.thumb_url.as_str()
+                };
+                let new_quote = if is_recalled {
+                    ""
+                } else {
+                    row.quote_preview.as_str()
+                };
+                if new_thumb != row.thumb_url
+                    || new_file != row.file_url
+                    || new_quote != row.quote_preview
+                {
+                    upd.execute(params![row.cid, row.mid, new_thumb, new_file, new_quote])
+                        .map_err(|e| format!("exec upd thumb cleanup: {e}"))?;
+                    cleaned_thumbs += 1;
+                }
+            }
+        }
+
+        tx.commit().map_err(|e| format!("commit payloads: {e}"))?;
+        stats.repaired_payloads += repaired;
+        stats.cleaned_bad_thumbs += cleaned_thumbs;
+        Ok(())
+    }
+
+    /// Idempotent startup SQLite auto-repair & migration (version-gated via `kv.repair_schema_version`):
+    /// 1) Canonicalizes `"u<>=6 digits>"` IDs and merges duplicate `(peer_id, is_group)` conversations losslessly.
+    /// 2) Rescues orphan messages whose `conv_id` lacks a row in `conversations`.
+    /// 3) Deduplicates stale `(conv_id, cli_msg_id)` shadow rows safely.
+    /// 4) Recovers missing `thumb_url`/`file_url`/readable `content` (including `chat.location.new` coords)
+    ///    and clears invalid `thumb_url` rows (`dlfl.vn`, `.mp4`, webpage URLs, `local://photo/`).
+    /// 5) Backfills missing sender names, reconciles timestamps & unread counts, and prunes empty unnamed stubs.
+    pub fn repair_and_migrate_db(&mut self) -> DbRepairStats {
+        let mut stats = DbRepairStats::default();
+        if self.get_kv(REPAIR_SCHEMA_VERSION_KEY).as_deref() == Some(CURRENT_REPAIR_SCHEMA_VERSION) {
+            return stats;
+        }
+
+        let mut all_ok = true;
+        if let Err(e) = self.repair_step_merge_and_rescue_tx(&mut stats) {
+            eprintln!("[LVZ] DB repair step 1 (merge/rescue) rolled back: {e}");
+            all_ok = false;
+        }
+        if let Err(e) = self.repair_step_dedupe_cli_msg_id_tx(&mut stats) {
+            eprintln!("[LVZ] DB repair step 2 (dedupe) rolled back: {e}");
+            all_ok = false;
+        }
+        if let Err(e) = self.repair_step_payloads_and_thumbs_tx(&mut stats) {
+            eprintln!("[LVZ] DB repair step 3 (payloads/thumbs) rolled back: {e}");
+            all_ok = false;
         }
 
         stats.backfilled_senders = self.backfill_missing_sender_names();
         self.reconcile_conversation_timestamps();
         self.reconcile_unread_counts();
         self.prune_ghost_conversations();
+        if all_ok {
+            let _ = self.set_kv(REPAIR_SCHEMA_VERSION_KEY, CURRENT_REPAIR_SCHEMA_VERSION);
+        }
         stats
     }
 
@@ -1740,7 +2341,7 @@ impl Storage {
                 .unwrap_or(0)
         };
         if deleted > 0 {
-            self.reconcile_conversation_timestamps();
+            self.reconcile_single_conv_after_delete(cid);
         }
         deleted > 0
     }
@@ -2079,7 +2680,10 @@ impl Storage {
                 "AND (msg_type IN ('chat.photo', 'chat.doodle', 'chat.gif', 'chat.video.msg', 'chat.video.live.msg', 'chat.video', 'photo', 'video') OR msg_type LIKE 'chat.photo.%' OR msg_type LIKE 'chat.video.%')"
             }
             ConvMediaKind::File => "AND msg_type IN ('share.file', 'chat.file')",
-            ConvMediaKind::Link | ConvMediaKind::Location => "",
+            ConvMediaKind::Link => "AND msg_type IN ('chat.recommended', 'webchat', 'chat.webcontent')",
+            ConvMediaKind::Location => {
+                "AND (msg_type = 'chat.location.new' OR file_url != '' OR content LIKE '%http://%' OR content LIKE '%https://%')"
+            }
         };
         let sql = format!(
             "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
@@ -2140,6 +2744,159 @@ fn extract_first_url_from_text(raw: &str) -> String {
     String::new()
 }
 
+fn is_photo_or_gif_msg_type(msg_type: &str) -> bool {
+    matches!(msg_type, "chat.photo" | "chat.doodle" | "chat.gif" | "photo")
+        || msg_type.starts_with("chat.photo.")
+}
+
+fn is_known_webpage_host(host: &str) -> bool {
+    const WEBPAGE_HOSTS: &[&str] = &[
+        "facebook.com",
+        "fb.com",
+        "fb.watch",
+        "x.com",
+        "twitter.com",
+        "t.co",
+        "youtube.com",
+        "youtu.be",
+        "tiktok.com",
+        "instagram.com",
+        "threads.net",
+        "reddit.com",
+        "linkedin.com",
+        "github.com",
+        "zalo.me",
+        "google.com",
+        "docs.google.com",
+        "drive.google.com",
+        "maps.google.com",
+    ];
+    WEBPAGE_HOSTS.iter().any(|&h| {
+        host == h
+            || (host.len() > h.len()
+                && host.ends_with(h)
+                && host.as_bytes()[host.len() - h.len() - 1] == b'.')
+    })
+}
+
+fn path_has_explicit_image_ext(path: &str) -> bool {
+    let clean = path.trim_end_matches('/');
+    let Some(last) = clean.rsplit('/').next() else {
+        return false;
+    };
+    let Some((_, ext)) = last.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "jxl" | "bmp" | "avif" | "ico"
+    )
+}
+
+/// Validates that `thumb_url` is a safe image URL appropriate for `msg_type`
+/// (rejecting `local://`, `dlfl.vn`/file hosts, `.mp4`/non-image extensions, and webpage URLs
+/// or `thumb_url == file_url` on non-photo/GIF messages).
+pub(crate) fn is_valid_thumb_url_for_msg(msg_type: &str, thumb_url: &str, file_url: &str) -> bool {
+    let t = thumb_url.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if matches!(msg_type, "chat.undo" | "chat.delete" | "chat.delete.everyone") {
+        return false;
+    }
+    if !crate::url_guard::is_valid_image_url(t) {
+        return false;
+    }
+    if !is_photo_or_gif_msg_type(msg_type) {
+        let f = file_url.trim();
+        if !f.is_empty() && t == f {
+            return false;
+        }
+        if let Ok(parsed) = url::Url::parse(t) {
+            if let Some(raw_host) = parsed.host_str() {
+                let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+                if is_known_webpage_host(&host) && !path_has_explicit_image_ext(parsed.path()) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Parses a JSON number OR numeric string as a finite `f64`.
+pub(crate) fn json_val_f64(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|f| f.is_finite()),
+        _ => None,
+    }
+}
+
+fn parse_nested_json_obj(v: &Value) -> Option<Value> {
+    match v {
+        Value::Object(_) => Some(v.clone()),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.starts_with('{') {
+                serde_json::from_str::<Value>(t).ok()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn extract_lat_lon_from_layer(layer: &Value) -> Option<(f64, f64)> {
+    let lat = layer
+        .get("lat")
+        .or_else(|| layer.get("latitude"))
+        .or_else(|| layer.get("LAT"))
+        .or_else(|| layer.get("Latitude"))
+        .and_then(json_val_f64);
+    let lon = layer
+        .get("lo")
+        .or_else(|| layer.get("lon"))
+        .or_else(|| layer.get("lng"))
+        .or_else(|| layer.get("longitude"))
+        .or_else(|| layer.get("LON"))
+        .or_else(|| layer.get("LNG"))
+        .or_else(|| layer.get("Longitude"))
+        .and_then(json_val_f64);
+    if let (Some(la), Some(lo)) = (lat, lon) {
+        if crate::map_view::is_valid_lat_lon(la, lo) {
+            return Some((la, lo));
+        }
+    }
+    None
+}
+
+/// Extracts `(lat, lon)` from a JSON object, supporting numeric and stringified coordinates,
+/// `lat`/`latitude` + `lo`/`lon`/`lng`/`longitude`, and nested `params`/`location`/`geo`/`coord`/`coords`.
+pub(crate) fn extract_json_lat_lon(obj: &Value) -> Option<(f64, f64)> {
+    if let Some(pair) = extract_lat_lon_from_layer(obj) {
+        return Some(pair);
+    }
+    for sub_key in ["location", "geo", "coord", "coords", "params"] {
+        if let Some(sub) = obj.get(sub_key).and_then(parse_nested_json_obj) {
+            if let Some(pair) = extract_lat_lon_from_layer(&sub) {
+                return Some(pair);
+            }
+            if sub_key == "params" {
+                for nested_key in ["location", "geo", "coord", "coords"] {
+                    if let Some(deep) = sub.get(nested_key).and_then(parse_nested_json_obj) {
+                        if let Some(pair) = extract_lat_lon_from_layer(&deep) {
+                            return Some(pair);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn recover_message_row_payload(
     content: &str,
     thumb_url: &str,
@@ -2147,17 +2904,22 @@ fn recover_message_row_payload(
     msg_type: &str,
 ) -> Option<(String, String, String)> {
     let mut new_content = content.to_string();
-    let mut new_thumb = thumb_url.to_string();
-    let mut new_file = file_url.to_string();
+    let mut new_thumb = if is_valid_thumb_url_for_msg(msg_type, thumb_url, file_url) {
+        thumb_url.to_string()
+    } else {
+        String::new()
+    };
+    let mut new_file = if file_url.trim().starts_with("local://") {
+        String::new()
+    } else {
+        file_url.to_string()
+    };
 
+    let is_photo_gif = is_photo_or_gif_msg_type(msg_type);
     let trimmed = content.trim();
     if trimmed.starts_with('{') {
         if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
-            let params_obj = match obj.get("params") {
-                Some(Value::Object(_)) => obj.get("params").cloned(),
-                Some(Value::String(s)) => serde_json::from_str::<Value>(s.trim()).ok(),
-                _ => None,
-            };
+            let params_obj = obj.get("params").and_then(parse_nested_json_obj);
             let get_s = |keys: &[&str]| -> String {
                 for layer in [Some(&obj), params_obj.as_ref()].into_iter().flatten() {
                     for &k in keys {
@@ -2189,7 +2951,27 @@ fn recover_message_row_payload(
                 new_file = get_u(&["hdUrl", "oriUrl", "href", "url", "src_url", "normalUrl"]);
             }
             if new_thumb.is_empty() {
-                new_thumb = get_u(&["thumb", "thumbUrl", "hdThumb", "normalUrl", "oriUrl"]);
+                let thumb_keys: &[&str] = if is_photo_gif {
+                    &["thumb", "thumbUrl", "hdThumb", "normalUrl", "oriUrl"]
+                } else {
+                    &["thumb", "thumbUrl", "hdThumb"]
+                };
+                for layer in [Some(&obj), params_obj.as_ref()].into_iter().flatten() {
+                    let mut found = String::new();
+                    for &k in thumb_keys {
+                        if let Some(v) = layer.get(k).and_then(|v| v.as_str()) {
+                            let u = clean_http_url_opt(v);
+                            if is_valid_thumb_url_for_msg(msg_type, &u, &new_file) {
+                                found = u;
+                                break;
+                            }
+                        }
+                    }
+                    if !found.is_empty() {
+                        new_thumb = found;
+                        break;
+                    }
+                }
             }
             if msg_type == "chat.sticker" && new_thumb.is_empty() {
                 if let Some(sid) = obj
@@ -2203,11 +2985,11 @@ fn recover_message_row_payload(
                     );
                 }
             }
-            if matches!(msg_type, "chat.photo" | "chat.doodle" | "chat.gif") {
-                if new_thumb.is_empty() {
+            if is_photo_gif {
+                if new_thumb.is_empty() && is_valid_thumb_url_for_msg(msg_type, &new_file, &new_file) {
                     new_thumb = new_file.clone();
                 }
-                if new_file.is_empty() {
+                if new_file.is_empty() && !new_thumb.is_empty() {
                     new_file = new_thumb.clone();
                 }
             }
@@ -2240,31 +3022,8 @@ fn recover_message_row_payload(
                 }
                 "chat.location.new" => {
                     if new_file.is_empty() {
-                        let lat = obj
-                            .get("lat")
-                            .or_else(|| obj.get("latitude"))
-                            .and_then(|v| v.as_f64())
-                            .or_else(|| {
-                                params_obj
-                                    .as_ref()
-                                    .and_then(|p| p.get("latitude").or_else(|| p.get("lat")))
-                                    .and_then(|v| v.as_f64())
-                            });
-                        let lon = obj
-                            .get("lo")
-                            .or_else(|| obj.get("lon"))
-                            .or_else(|| obj.get("longitude"))
-                            .and_then(|v| v.as_f64())
-                            .or_else(|| {
-                                params_obj
-                                    .as_ref()
-                                    .and_then(|p| p.get("longitude").or_else(|| p.get("lo")))
-                                    .and_then(|v| v.as_f64())
-                            });
-                        if let (Some(la), Some(lo)) = (lat, lon) {
-                            if crate::map_view::is_valid_lat_lon(la, lo) {
-                                new_file = crate::map_view::google_maps_url(la, lo);
-                            }
+                        if let Some((la, lo)) = extract_json_lat_lon(&obj) {
+                            new_file = crate::map_view::google_maps_url(la, lo);
                         }
                     }
                     if title.is_empty() {
@@ -2293,21 +3052,33 @@ fn recover_message_row_payload(
             new_file = extracted;
         }
     } else if msg_type == "chat.location.new" && new_file.is_empty() {
-        if let Some(coords) = crate::map_view::extract_map_coords(msg_type, content, file_url) {
+        if let Some(coords) = crate::map_view::extract_map_coords(msg_type, content, &new_file) {
             new_file = crate::map_view::google_maps_url(coords.lat, coords.lon);
+        } else if let Some(brace) = content.find('{') {
+            if let Ok(v) = serde_json::from_str::<Value>(&content[brace..]) {
+                if let Some((la, lo)) = extract_json_lat_lon(&v) {
+                    new_file = crate::map_view::google_maps_url(la, lo);
+                }
+            }
         }
-    } else if matches!(msg_type, "chat.photo" | "chat.doodle" | "chat.gif") {
-        if new_thumb.is_empty() && !new_file.is_empty() {
+    } else if is_photo_gif {
+        if new_thumb.is_empty() && is_valid_thumb_url_for_msg(msg_type, &new_file, &new_file) {
             new_thumb = new_file.clone();
         } else if new_file.is_empty() && !new_thumb.is_empty() {
             new_file = new_thumb.clone();
         } else if new_thumb.is_empty() && new_file.is_empty() {
             let extracted = extract_first_url_from_text(content);
             if !extracted.is_empty() {
-                new_thumb = extracted.clone();
+                if is_valid_thumb_url_for_msg(msg_type, &extracted, &extracted) {
+                    new_thumb = extracted.clone();
+                }
                 new_file = extracted;
             }
         }
+    }
+
+    if !new_thumb.is_empty() && !is_valid_thumb_url_for_msg(msg_type, &new_thumb, &new_file) {
+        new_thumb.clear();
     }
 
     if new_content != content || new_thumb != thumb_url || new_file != file_url {
@@ -2363,7 +3134,12 @@ fn msg_matches_media_kind_fields(
             if msg_type == "chat.recommended" {
                 let is_call_or_card =
                     content.starts_with("[Cuộc gọi") || content.starts_with("[Danh thiếp");
-                return !is_call_or_card || !file_url.trim().is_empty();
+                let fu = file_url.trim();
+                let has_http = fu.starts_with("https://")
+                    || fu.starts_with("http://")
+                    || content.contains("https://")
+                    || content.contains("http://");
+                return !is_call_or_card && has_http;
             }
             matches!(msg_type, "webchat" | "chat.webcontent")
                 && (file_url.starts_with("https://")
@@ -2441,7 +3217,7 @@ mod tests {
     }
 
     #[test]
-    fn reconcile_fixes_bogus_timestamps_and_keeps_cloud_label() {
+    fn reconcile_preserves_empty_conv_preview_updates_active_and_keeps_cloud_label() {
         let mut st = Storage::open_in_memory().expect("in-memory sqlite");
         st.upsert_conversations(&[
             Conversation {
@@ -2450,7 +3226,7 @@ mod tests {
                 name: "Friend No Msgs".to_string(),
                 is_group: false,
                 is_pinned: false,
-                last_message: "stale".to_string(),
+                last_message: "server preview".to_string(),
                 last_ts: 9999999,
                 unread_count: 0,
                 avatar_url: String::new(),
@@ -2499,9 +3275,10 @@ mod tests {
 
         st.reconcile_conversation_timestamps();
         let convs = st.load_conversations().unwrap();
+        // P2-8: Conversations with 0 cached messages must preserve their server preview metadata.
         let u1 = convs.iter().find(|c| c.id == "u1").unwrap();
-        assert_eq!(u1.last_ts, 0);
-        assert_eq!(u1.last_message, "");
+        assert_eq!(u1.last_ts, 9999999);
+        assert_eq!(u1.last_message, "server preview");
 
         let cl = convs.iter().find(|c| c.id == "cloud1").unwrap();
         assert_eq!(cl.last_message, "Lưu trữ đám mây cá nhân");
@@ -3340,7 +4117,10 @@ mod tests {
 
         // Open RW WAL database and write a KV entry
         let conn = rusqlite::Connection::open(&db_path).expect("open rw sqlite");
-        let rw = Storage { conn };
+        let rw = Storage {
+            conn,
+            read_only: false,
+        };
         rw.init_schema().expect("init schema");
         rw.set_kv("stage1_key", "stage1_val").expect("write kv");
 
@@ -3353,6 +4133,574 @@ mod tests {
         );
         drop(ro);
         drop(rw);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p0_1_profile_sanitization_and_cli_precedence_hardening() {
+        use super::resolve_active_profile_from;
+
+        // Vietnamese folding + lowercase canonicalization
+        assert_eq!(
+            sanitize_profile_name("Công Việc_2"),
+            Some("congviec_2".to_string())
+        );
+        assert_eq!(
+            sanitize_profile_name("Đức-Shop"),
+            Some("duc-shop".to_string())
+        );
+        assert_eq!(sanitize_profile_name("WorkAccount"), Some("workaccount".to_string()));
+
+        // Reject leading '-', default, empty, emoji-only, and Windows reserved device names
+        assert_eq!(sanitize_profile_name("-leading"), None);
+        assert_eq!(sanitize_profile_name("  -acc"), None);
+        assert_eq!(sanitize_profile_name("DEFAULT"), None);
+        assert_eq!(sanitize_profile_name("🚀🚀"), None);
+        for reserved in ["CON", "con", "Prn", "AUX", "NUL", "COM1", "com9", "LPT1", "lpt9"] {
+            assert_eq!(
+                sanitize_profile_name(reserved),
+                None,
+                "reserved Windows device name {reserved} must be rejected"
+            );
+        }
+
+        // Length cap 32 chars
+        let long = sanitize_profile_name(&"a".repeat(60)).unwrap();
+        assert_eq!(long.len(), 32);
+
+        // Explicit --profile CLI arg must NEVER fall back to LVZ_PROFILE env var
+        assert_eq!(
+            resolve_active_profile_from(["--profile", "default"], Some("work")),
+            None
+        );
+        assert_eq!(
+            resolve_active_profile_from(["--profile=default"], Some("work")),
+            None
+        );
+        assert_eq!(
+            resolve_active_profile_from(["--profile", "CON"], Some("work")),
+            None
+        );
+        assert_eq!(
+            resolve_active_profile_from(["--profile"], Some("work")),
+            None
+        );
+        assert_eq!(
+            resolve_active_profile_from(["--profile", "Shop_1"], Some("work")),
+            Some("shop_1".to_string())
+        );
+        // Without --profile CLI arg, LVZ_PROFILE env var is honored and normalized
+        assert_eq!(
+            resolve_active_profile_from::<[&str; 0], &str>([], Some("Tài Khoản 2")),
+            Some("taikhoan2".to_string())
+        );
+    }
+
+    #[test]
+    fn p0_3_repair_rolls_back_on_insert_failure_without_deleting_messages() {
+        let mut st = Storage::open_in_memory().expect("in-memory sqlite");
+        st.upsert_conversations(&[
+            Conversation {
+                id: "1000000000000001".to_string(),
+                peer_id: "1000000000000001".to_string(),
+                name: "Target".to_string(),
+                is_group: false,
+                is_pinned: false,
+                last_message: String::new(),
+                last_ts: 0,
+                unread_count: 0,
+                avatar_url: String::new(),
+            },
+            Conversation {
+                id: "u1000000000000001".to_string(),
+                peer_id: "1000000000000001".to_string(),
+                name: "u1000000000000001".to_string(),
+                is_group: false,
+                is_pinned: false,
+                last_message: "Important".to_string(),
+                last_ts: 1000,
+                unread_count: 0,
+                avatar_url: String::new(),
+            },
+        ])
+        .unwrap();
+        st.insert_message(&ChatMessage {
+            msg_id: "5001".to_string(),
+            cli_msg_id: "5001".to_string(),
+            conv_id: "u1000000000000001".to_string(),
+            sender_id: "1000000000000001".to_string(),
+            sender_name: "Peer".to_string(),
+            content: "Must never be lost".to_string(),
+            thumb_url: String::new(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1000,
+            is_self: false,
+            msg_type: "webchat".to_string(),
+        })
+        .unwrap();
+
+        // Inject a trigger that aborts INSERT into the canonical destination conv_id
+        st.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_merge_insert
+                 BEFORE INSERT ON messages
+                 WHEN NEW.conv_id = '1000000000000001'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated disk full');
+                 END;",
+            )
+            .unwrap();
+
+        let stats = st.repair_and_migrate_db();
+        assert_eq!(stats.merged_convs, 0);
+        // Original u-prefixed conv and message MUST remain completely intact!
+        assert!(st.get_conversation("u1000000000000001").is_some());
+        let intact = st
+            .get_message("u1000000000000001", "5001")
+            .expect("message must survive rolled-back migration");
+        assert_eq!(intact.content, "Must never be lost");
+        // repair_schema_version must NOT be stamped on failed migration
+        assert_eq!(st.get_kv(super::REPAIR_SCHEMA_VERSION_KEY), None);
+    }
+
+    #[test]
+    fn p0_4_dpapi_zpw_sek_transparent_migration_and_vacuum_wipe() {
+        let tmp_dir = std::env::temp_dir().join(format!("lvz_dpapi_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let db_path = tmp_dir.join("zalo_native.db");
+        let secret_token = "synthetic-zpw-sek-cookie-v090-secret-marker";
+        let secret_msg = "SUPER_SECRET_LOGOUT_MARKER_TEXT_998877";
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open db");
+            let mut st = Storage {
+                conn,
+                read_only: false,
+            };
+            st.init_schema().unwrap();
+
+            // 1. set_kv("zpw_sek") stores DPAPI-protected "dpapi:<b64>", not plaintext
+            st.set_kv("zpw_sek", secret_token).unwrap();
+            let raw_stored: String = st
+                .conn
+                .query_row("SELECT v FROM kv WHERE k = 'zpw_sek'", [], |r| r.get(0))
+                .unwrap();
+            assert!(
+                raw_stored.starts_with("dpapi:"),
+                "zpw_sek must be DPAPI encrypted at rest"
+            );
+            assert!(!raw_stored.contains(secret_token));
+            assert_eq!(st.get_kv("zpw_sek").as_deref(), Some(secret_token));
+
+            // 2. Legacy plaintext zpw_sek is accepted on read AND transparently re-encrypted
+            st.conn
+                .execute(
+                    "UPDATE kv SET v = ?1 WHERE k = 'zpw_sek'",
+                    rusqlite::params!["legacy-plaintext-cookie-value"],
+                )
+                .unwrap();
+            assert_eq!(
+                st.get_kv("zpw_sek").as_deref(),
+                Some("legacy-plaintext-cookie-value")
+            );
+            let migrated_raw: String = st
+                .conn
+                .query_row("SELECT v FROM kv WHERE k = 'zpw_sek'", [], |r| r.get(0))
+                .unwrap();
+            assert!(
+                migrated_raw.starts_with("dpapi:"),
+                "legacy plaintext zpw_sek must be re-encrypted on read"
+            );
+            assert_eq!(
+                st.get_kv("zpw_sek").as_deref(),
+                Some("legacy-plaintext-cookie-value")
+            );
+
+            // 3. Insert sensitive data then clear_account_data() -> WAL truncated & VACUUMed
+            st.insert_message(&ChatMessage {
+                msg_id: "9001".to_string(),
+                cli_msg_id: "9001".to_string(),
+                conv_id: "u1".to_string(),
+                sender_id: "u1".to_string(),
+                sender_name: "Alice".to_string(),
+                content: secret_msg.to_string(),
+                thumb_url: String::new(),
+                file_url: String::new(),
+                quote_preview: String::new(),
+                reactions: String::new(),
+                timestamp_ms: 1000,
+                is_self: false,
+                msg_type: "webchat".to_string(),
+            })
+            .unwrap();
+            st.clear_account_data().unwrap();
+            assert_eq!(st.get_kv("zpw_sek"), None);
+        }
+
+        let db_bytes = std::fs::read(&db_path).expect("read db");
+        assert!(
+            !db_bytes.windows(secret_msg.len()).any(|w| w == secret_msg.as_bytes()),
+            "wiped message content must not linger in DB freelist after VACUUM"
+        );
+        let wal_path = db_path.with_extension("db-wal");
+        if wal_path.exists() {
+            let wal_bytes = std::fs::read(&wal_path).unwrap_or_default();
+            assert!(
+                !wal_bytes.windows(secret_msg.len()).any(|w| w == secret_msg.as_bytes()),
+                "wiped message content must not linger in -wal after checkpoint(TRUNCATE)"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn p1_2_p1_12_p1_13_repair_dedupes_cli_shadows_recovers_locations_and_cleans_bad_thumbs() {
+        let mut st = Storage::open_in_memory().expect("in-memory sqlite");
+        st.ensure_direct_conversation("1000000000000001", "Bob", "").unwrap();
+
+        let mk = |mid: &str, cli: &str, mtype: &str, content: &str, thumb: &str, file: &str| ChatMessage {
+            msg_id: mid.to_string(),
+            cli_msg_id: cli.to_string(),
+            conv_id: "1000000000000001".to_string(),
+            sender_id: "1000000000000001".to_string(),
+            sender_name: String::new(),
+            content: content.to_string(),
+            thumb_url: thumb.to_string(),
+            file_url: file.to_string(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1700000000000,
+            is_self: false,
+            msg_type: mtype.to_string(),
+        };
+
+        // Insert legacy duplicate pair (bypassing new guard via direct SQL to simulate pre-v0.9 DB)
+        st.conn
+            .execute(
+                "INSERT INTO messages(msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type)
+                 VALUES ('1700000001234', '1700000001234', '1000000000000001', '1000000000000001', 'BobShadow', 'Hello dup', '', '', '', '❤️', 1700000001234, 0, 'webchat'),
+                        ('8563924954941', '1700000001234', '1000000000000001', '1000000000000001', '', 'Hello dup', '', '', '', '', 1700000001500, 0, 'webchat')",
+                [],
+            )
+            .unwrap();
+
+        // Stringified & nested location JSON rows + invalid thumb rows
+        st.insert_messages_batch(&[
+            mk(
+                "loc1",
+                "loc1",
+                "chat.location.new",
+                r#"{"lat":"10.7721","lng":"106.6983","title":"Bến Thành"}"#,
+                "",
+                "",
+            ),
+            mk(
+                "loc2",
+                "loc2",
+                "chat.location.new",
+                r#"{"params":{"location":{"latitude":"21.0285","longitude":"105.8542"}},"title":"Hồ Gươm"}"#,
+                "",
+                "",
+            ),
+            mk(
+                "bad_dlfl",
+                "bad_dlfl",
+                "share.file",
+                "[File] report.pdf",
+                "https://file-stal-14.dlfl.vn/gr/abc",
+                "https://file-stal-14.dlfl.vn/gr/abc",
+            ),
+            mk(
+                "bad_mp4",
+                "bad_mp4",
+                "chat.video.msg",
+                "[Video]",
+                "https://cdn.example/clip.mp4",
+                "https://cdn.example/clip.mp4",
+            ),
+            mk(
+                "bad_web",
+                "bad_web",
+                "chat.recommended",
+                "Post",
+                "https://x.com/user/status/12345",
+                "https://x.com/user/status/12345",
+            ),
+            mk(
+                "bad_local",
+                "bad_local",
+                "chat.photo",
+                "[Hình ảnh]",
+                "local://photo/bad_local",
+                "local://photo/bad_local",
+            ),
+            mk(
+                "good_thumb",
+                "good_thumb",
+                "chat.recommended",
+                "Rust",
+                "https://doc.rust-lang.org/thumb.png",
+                "https://doc.rust-lang.org",
+            ),
+        ])
+        .unwrap();
+
+        let stats = st.repair_and_migrate_db();
+        assert_eq!(stats.deduped_msgs, 1);
+        assert!(stats.repaired_payloads >= 2);
+        assert!(stats.cleaned_bad_thumbs >= 4);
+        assert_eq!(st.get_kv(super::REPAIR_SCHEMA_VERSION_KEY).as_deref(), Some("2"));
+
+        // Duplicate shadow removed, server row preserved with merged sender_name & reactions
+        let server_msg = st.get_message("1000000000000001", "8563924954941").unwrap();
+        assert_eq!(server_msg.sender_name, "BobShadow");
+        assert_eq!(server_msg.reactions, "❤️");
+        let count_cli: i64 = st
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE conv_id = '1000000000000001' AND cli_msg_id = '1700000001234'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_cli, 1);
+
+        // Both stringified/nested locations recovered
+        let loc1 = st.get_message("1000000000000001", "loc1").unwrap();
+        assert_eq!(loc1.file_url, "https://maps.google.com/?q=10.772100,106.698300");
+        assert_eq!(loc1.content, "[Vị trí] Bến Thành");
+        let loc2 = st.get_message("1000000000000001", "loc2").unwrap();
+        assert_eq!(loc2.file_url, "https://maps.google.com/?q=21.028500,105.854200");
+        assert_eq!(loc2.content, "[Vị trí] Hồ Gươm");
+
+        // Invalid thumbs cleared, valid thumb kept
+        assert_eq!(st.get_message("1000000000000001", "bad_dlfl").unwrap().thumb_url, "");
+        assert_eq!(st.get_message("1000000000000001", "bad_mp4").unwrap().thumb_url, "");
+        assert_eq!(st.get_message("1000000000000001", "bad_web").unwrap().thumb_url, "");
+        let local_cleaned = st.get_message("1000000000000001", "bad_local").unwrap();
+        assert_eq!(local_cleaned.thumb_url, "");
+        assert_eq!(local_cleaned.file_url, "");
+        assert_eq!(
+            st.get_message("1000000000000001", "good_thumb").unwrap().thumb_url,
+            "https://doc.rust-lang.org/thumb.png"
+        );
+
+        // Live insert_message / insert_messages_batch dedupe in both orders
+        st.insert_message(&mk("1700000099999", "1700000099999", "webchat", "shadow", "", ""))
+            .unwrap();
+        st.insert_message(&mk("9563924954999", "1700000099999", "webchat", "server", "", ""))
+            .unwrap();
+        // Reverse order: shadow arriving after server row must be skipped
+        st.insert_message(&mk("1700000099999", "1700000099999", "webchat", "late shadow", "", ""))
+            .unwrap();
+        let count_live: i64 = st
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE conv_id = '1000000000000001' AND cli_msg_id = '1700000099999'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_live, 1);
+    }
+
+    #[test]
+    fn p1_14_p1_15_link_filter_on_conflict_and_profile_name_guards() {
+        let mut st = Storage::open_in_memory().expect("in-memory sqlite");
+
+        // P1-14: Empty-URL chat.recommended must NOT match ConvMediaKind::Link
+        st.insert_messages_batch(&[
+            ChatMessage {
+                msg_id: "r1".to_string(),
+                cli_msg_id: "r1".to_string(),
+                conv_id: "1000000000000001".to_string(),
+                sender_id: "1000000000000001".to_string(),
+                sender_name: "Alice".to_string(),
+                content: "Liên kết chia sẻ không có URL".to_string(),
+                thumb_url: String::new(),
+                file_url: String::new(),
+                quote_preview: String::new(),
+                reactions: String::new(),
+                timestamp_ms: 1000,
+                is_self: false,
+                msg_type: "chat.recommended".to_string(),
+            },
+            ChatMessage {
+                msg_id: "r2".to_string(),
+                cli_msg_id: "r2".to_string(),
+                conv_id: "1000000000000001".to_string(),
+                sender_id: "1000000000000001".to_string(),
+                sender_name: "Alice".to_string(),
+                content: "Zalo Docs".to_string(),
+                thumb_url: String::new(),
+                file_url: "https://example.org/docs".to_string(),
+                quote_preview: String::new(),
+                reactions: String::new(),
+                timestamp_ms: 2000,
+                is_self: false,
+                msg_type: "chat.recommended".to_string(),
+            },
+        ])
+        .unwrap();
+        let links = st
+            .load_conv_media("1000000000000001", ConvMediaKind::Link, 50)
+            .unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].msg_id, "r2");
+
+        // P1-15 (a): ON CONFLICT clears thumb_url, file_url, quote_preview on chat.undo/chat.delete
+        let photo = ChatMessage {
+            msg_id: "p1".to_string(),
+            cli_msg_id: "p1".to_string(),
+            conv_id: "1000000000000001".to_string(),
+            sender_id: "1000000000000001".to_string(),
+            sender_name: "Alice".to_string(),
+            content: "[Hình ảnh] Secret".to_string(),
+            thumb_url: "https://cdn.example/t.jpg".to_string(),
+            file_url: "https://cdn.example/f.jpg".to_string(),
+            quote_preview: "Bob: hi".to_string(),
+            reactions: "❤️".to_string(),
+            timestamp_ms: 3000,
+            is_self: false,
+            msg_type: "chat.photo".to_string(),
+        };
+        st.insert_message(&photo).unwrap();
+        st.insert_message(&ChatMessage {
+            content: "[Tin nhắn đã thu hồi]".to_string(),
+            thumb_url: String::new(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            msg_type: "chat.undo".to_string(),
+            ..photo.clone()
+        })
+        .unwrap();
+        let undone = st.get_message("1000000000000001", "p1").unwrap();
+        assert_eq!(undone.msg_type, "chat.undo");
+        assert_eq!(undone.thumb_url, "");
+        assert_eq!(undone.file_url, "");
+        assert_eq!(undone.quote_preview, "");
+        assert_eq!(undone.reactions, "");
+
+        // P1-15 (b): webchat upgrades to media type; raw JSON never clobbers clean text
+        let base = ChatMessage {
+            msg_id: "up1".to_string(),
+            cli_msg_id: "up1".to_string(),
+            conv_id: "1000000000000001".to_string(),
+            sender_id: "1000000000000001".to_string(),
+            sender_name: "Alice".to_string(),
+            content: "[Hình ảnh] Clean".to_string(),
+            thumb_url: String::new(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 4000,
+            is_self: false,
+            msg_type: "webchat".to_string(),
+        };
+        st.insert_message(&base).unwrap();
+        st.insert_message(&ChatMessage {
+            content: r#"{"title":"Raw json payload that is much longer than clean text"}"#.to_string(),
+            thumb_url: "https://cdn.example/t2.jpg".to_string(),
+            msg_type: "chat.photo".to_string(),
+            ..base.clone()
+        })
+        .unwrap();
+        let upgraded = st.get_message("1000000000000001", "up1").unwrap();
+        assert_eq!(upgraded.msg_type, "chat.photo");
+        assert_eq!(upgraded.content, "[Hình ảnh] Clean");
+        assert_eq!(upgraded.thumb_url, "https://cdn.example/t2.jpg");
+
+        // P1-15 (c): update_conversation_profile & ensure_direct_conversation never overwrite real name with numeric UID
+        st.ensure_direct_conversation("1000000000000001", "Nguyễn Văn A", "https://avt/a.jpg")
+            .unwrap();
+        st.ensure_direct_conversation("1000000000000001", "", "").unwrap();
+        st.update_conversation_profile("1000000000000001", "1000000000000001", false, "1000000000000001", "")
+            .unwrap();
+        st.update_conversation_profile("1000000000000001", "1000000000000001", false, "999888777", "")
+            .unwrap();
+        assert_eq!(
+            st.get_conversation("1000000000000001").unwrap().name,
+            "Nguyễn Văn A"
+        );
+
+        // P2-9: update_conversation_preview never clobbers preview with empty last_message
+        st.update_conversation_preview("1000000000000001", "1000000000000001", "", false, "Xin chào", 5000, 0)
+            .unwrap();
+        st.update_conversation_preview("1000000000000001", "1000000000000001", "", false, "", 6000, 0)
+            .unwrap();
+        let conv = st.get_conversation("1000000000000001").unwrap();
+        assert_eq!(conv.last_message, "Xin chào");
+        assert_eq!(conv.last_ts, 6000);
+    }
+
+    #[test]
+    fn p1_16_p2_9_indexes_wal_checkpoint_and_readonly_mutation_returns_none() {
+        let tmp_dir = std::env::temp_dir().join(format!("lvz_wal_ckpt_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let db_path = tmp_dir.join("zalo_native.db");
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open rw");
+            let rw = Storage {
+                conn,
+                read_only: false,
+            };
+            rw.init_schema().unwrap();
+
+            // Verify required indexes exist
+            for idx in [
+                "idx_messages_conv_ts",
+                "idx_messages_conv_cli",
+                "idx_messages_local_cli",
+            ] {
+                let exists: bool = rw
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                        rusqlite::params![idx],
+                        |_| Ok(true),
+                    )
+                    .unwrap_or(false);
+                assert!(exists, "expected index {idx} in sqlite_master");
+            }
+
+            rw.insert_message(&ChatMessage {
+                msg_id: "m1".to_string(),
+                cli_msg_id: "c1".to_string(),
+                conv_id: "u1".to_string(),
+                sender_id: "u1".to_string(),
+                sender_name: "Alice".to_string(),
+                content: "hello".to_string(),
+                thumb_url: String::new(),
+                file_url: String::new(),
+                quote_preview: String::new(),
+                reactions: String::new(),
+                timestamp_ms: 1000,
+                is_self: false,
+                msg_type: "webchat".to_string(),
+            })
+            .unwrap();
+            rw.checkpoint_wal();
+
+            // Read-only handle must return None when UPDATE fails in mutation helpers
+            let ro = Storage::open_read_only_at(&db_path).expect("open ro");
+            assert!(ro.mark_message_undone("u1", "m1").is_none());
+            assert!(ro.mark_message_deleted("u1", "m1").is_none());
+            assert!(ro.append_message_reaction("u1", "m1", "👍").is_none());
+            // Drop of ro skips checkpoint_wal cleanly; drop of rw runs checkpoint_wal
+        }
+
+        let wal_path = db_path.with_extension("db-wal");
+        if wal_path.exists() {
+            assert_eq!(
+                std::fs::metadata(&wal_path).unwrap().len(),
+                0,
+                "WAL must be truncated on Storage::drop"
+            );
+        }
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

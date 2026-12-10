@@ -541,11 +541,11 @@ impl ThemePreset {
                 rail_icon_fg: Color32::from_rgb(173, 186, 199),
                 rail_icon_hover_bg: Color32::from_rgb(38, 44, 54),
                 rail_icon_active_bg: Color32::from_rgb(45, 59, 78),
-                rail_icon_active_fg: Color32::from_rgb(88, 166, 255),
+                rail_icon_active_fg: Color32::from_rgb(134, 198, 255),
                 sidebar_bg: Color32::from_rgb(34, 39, 46),
                 sidebar_item_hover: Color32::from_rgb(41, 47, 56),
                 sidebar_item_selected: Color32::from_rgb(44, 56, 74),
-                sidebar_selected_bar: Color32::from_rgb(88, 166, 255),
+                sidebar_selected_bar: Color32::from_rgb(134, 198, 255),
                 sidebar_sel_grad: [
                     Color32::from_rgb(42, 54, 72),
                     Color32::from_rgb(48, 60, 80),
@@ -565,17 +565,17 @@ impl ThemePreset {
                 shadow_color: Color32::from_rgba_unmultiplied(0, 0, 0, 65),
                 text_primary: Color32::from_rgb(205, 217, 229),
                 text_muted: Color32::from_rgb(139, 148, 158),
-                accent: Color32::from_rgb(88, 166, 255),
+                accent: Color32::from_rgb(134, 198, 255),
                 accent_grad: [
-                    Color32::from_rgb(88, 166, 255),
-                    Color32::from_rgb(110, 148, 245),
+                    Color32::from_rgb(134, 198, 255),
+                    Color32::from_rgb(154, 184, 255),
                 ],
                 accent_fg: Color32::from_rgb(16, 22, 30),
-                self_bubble_bg: Color32::from_rgb(40, 68, 102),
+                self_bubble_bg: Color32::from_rgb(33, 56, 86),
                 self_bubble_grad: [
-                    Color32::from_rgb(38, 65, 98),
-                    Color32::from_rgb(42, 71, 106),
-                    Color32::from_rgb(47, 65, 104),
+                    Color32::from_rgb(31, 53, 82),
+                    Color32::from_rgb(35, 59, 90),
+                    Color32::from_rgb(39, 54, 88),
                 ],
                 self_bubble_border: Color32::from_rgb(66, 106, 152),
                 self_bubble_text: Color32::from_rgb(230, 238, 248),
@@ -585,8 +585,8 @@ impl ThemePreset {
                 peer_bubble_text: Color32::from_rgb(205, 217, 229),
                 peer_bubble_meta: Color32::from_rgb(139, 148, 158),
                 quote_bg: Color32::from_rgb(54, 62, 74),
-                quote_bar: Color32::from_rgb(88, 166, 255),
-                badge_bg: Color32::from_rgb(88, 166, 255),
+                quote_bar: Color32::from_rgb(134, 198, 255),
+                badge_bg: Color32::from_rgb(134, 198, 255),
                 badge_fg: Color32::from_rgb(20, 24, 31),
                 online_dot: Color32::from_rgb(63, 185, 80),
                 warn_fg: Color32::from_rgb(210, 153, 34),
@@ -1398,6 +1398,17 @@ pub fn paint_prism_hairline(painter: &Painter, rect: Rect) {
     }
 }
 
+/// Computes the top prism accent strip inset strictly inside a rounded card's flat top span
+/// so square hairline segments never poke past the NW/NE corner arcs.
+pub fn clipped_prism_strip_rect(card_rect: Rect, corner_radius: u8, thickness: f32) -> Rect {
+    let inset = (corner_radius as f32).min(card_rect.width().max(0.0) * 0.25);
+    let left = card_rect.left() + inset;
+    let right = (card_rect.right() - inset).max(left);
+    let top = card_rect.top() + 1.0;
+    let bottom = (top + thickness).min(card_rect.bottom());
+    Rect::from_min_max(Pos2::new(left, top), Pos2::new(right, bottom))
+}
+
 /// Paints a miniature 3-pane LVZ preview card thumbnail for the Style Studio modal.
 pub fn paint_theme_preview(painter: &Painter, rect: Rect, preset: ThemePreset, selected: bool) {
     let t = preset.spec();
@@ -1550,7 +1561,7 @@ pub fn paint_theme_preview(painter: &Painter, rect: Rect, preset: ThemePreset, s
     );
 
     if t.has_prism_accents {
-        let strip = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 2.5));
+        let strip = clipped_prism_strip_rect(rect, r, 2.5);
         paint_prism_hairline(painter, strip);
     }
 
@@ -1667,7 +1678,10 @@ mod tests {
                 );
                 if matches!(
                     preset,
-                    ThemePreset::PastelAura | ThemePreset::PastelMint | ThemePreset::PastelDusk
+                    ThemePreset::PastelAura
+                        | ThemePreset::PastelMint
+                        | ThemePreset::PastelDusk
+                        | ThemePreset::NordicSlate
                 ) {
                     assert!(
                         contrast_ratio(s.accent, stop) >= 4.5,
@@ -1771,5 +1785,43 @@ mod tests {
         )
         .expect("tiny rounded gradient mesh");
         assert!(!tiny_mesh.indices.is_empty());
+    }
+
+    #[test]
+    fn nordic_slate_link_and_accent_meet_wcag_aa_contrast() {
+        let s = ThemePreset::NordicSlate.spec();
+        for stop in s.self_bubble_grad {
+            let ratio = contrast_ratio(s.accent, stop);
+            assert!(
+                ratio >= 4.5,
+                "NordicSlate accent vs self_bubble_grad {stop:?} contrast {ratio:.2} < 4.5"
+            );
+        }
+        assert!(contrast_ratio(s.accent, s.self_bubble_bg) >= 4.5);
+        assert!(contrast_ratio(s.accent, s.peer_bubble_bg) >= 4.5);
+        assert!(contrast_ratio(s.accent, s.card_bg) >= 4.5);
+        for stop in s.chat_bg_grad {
+            assert!(contrast_ratio(s.accent, stop) >= 4.5);
+        }
+        for stop in s.sidebar_sel_grad {
+            assert!(contrast_ratio(s.accent, stop) >= 4.5);
+        }
+        for stop in s.accent_grad {
+            assert!(contrast_ratio(s.accent_fg, stop) >= 4.5);
+        }
+        assert!(contrast_ratio(s.badge_fg, s.badge_bg) >= 4.5);
+    }
+
+    #[test]
+    fn obsidian_prism_preview_hairline_stays_inside_rounded_corners() {
+        let spec = ThemePreset::ObsidianPrism.spec();
+        let r = spec.card_radius.min(10);
+        let card = Rect::from_min_size(Pos2::new(20.0, 30.0), Vec2::new(220.0, 54.0));
+        let strip = clipped_prism_strip_rect(card, r, 2.5);
+        assert!(strip.left() >= card.left() + r as f32);
+        assert!(strip.right() <= card.right() - r as f32);
+        assert!(strip.top() > card.top());
+        assert!(strip.bottom() <= card.bottom());
+        assert!(strip.width() > 100.0);
     }
 }

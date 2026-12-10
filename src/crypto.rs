@@ -28,6 +28,9 @@ type Aes256Gcm16 = AesGcm<Aes256, U16>;
 
 const ZERO_IV: [u8; 16] = [0u8; 16];
 
+/// Hard upper bound on inflated WebSocket frame payloads (32 MiB) to stop decompression bombs.
+pub const MAX_WS_INFLATE: usize = 32 * 1024 * 1024;
+
 fn aes_cbc_encrypt(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
     let pos = plaintext.len();
     let mut buf = Vec::with_capacity(pos + 16);
@@ -234,24 +237,51 @@ pub fn ws_parse_header(frame: &[u8]) -> Option<(u8, u16, u8, &[u8])> {
     Some((version, cmd, sub_cmd, &frame[4..]))
 }
 
-fn decompress_zlib_or_raw(bytes: &[u8]) -> Result<Vec<u8>, String> {
+enum InflateErr {
+    LimitExceeded(usize),
+    Codec(String),
+}
+
+fn read_bounded_inflate<R: Read>(decoder: R, max_bytes: usize) -> Result<Vec<u8>, InflateErr> {
     let mut out = Vec::new();
-    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut gz = GzDecoder::new(bytes);
-        if gz.read_to_end(&mut out).is_ok() && !out.is_empty() {
-            return Ok(out);
-        }
-        out.clear();
+    let mut limited = decoder.take((max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| InflateErr::Codec(format!("Inflate failed: {e}")))?;
+    if out.len() > max_bytes {
+        return Err(InflateErr::LimitExceeded(max_bytes));
     }
-    let mut zlib = ZlibDecoder::new(bytes);
-    if zlib.read_to_end(&mut out).is_ok() && !out.is_empty() {
-        return Ok(out);
-    }
-    out.clear();
-    let mut raw = DeflateDecoder::new(bytes);
-    raw.read_to_end(&mut out)
-        .map_err(|e| format!("Inflate failed: {e}"))?;
     Ok(out)
+}
+
+fn decompress_zlib_or_raw_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        match read_bounded_inflate(GzDecoder::new(bytes), max_bytes) {
+            Ok(out) if !out.is_empty() => return Ok(out),
+            Err(InflateErr::LimitExceeded(lim)) => {
+                return Err(format!("Inflate payload exceeds {lim} bytes limit"));
+            }
+            _ => {}
+        }
+    }
+    match read_bounded_inflate(ZlibDecoder::new(bytes), max_bytes) {
+        Ok(out) if !out.is_empty() => return Ok(out),
+        Err(InflateErr::LimitExceeded(lim)) => {
+            return Err(format!("Inflate payload exceeds {lim} bytes limit"));
+        }
+        _ => {}
+    }
+    match read_bounded_inflate(DeflateDecoder::new(bytes), max_bytes) {
+        Ok(out) => Ok(out),
+        Err(InflateErr::LimitExceeded(lim)) => {
+            Err(format!("Inflate payload exceeds {lim} bytes limit"))
+        }
+        Err(InflateErr::Codec(e)) => Err(e),
+    }
+}
+
+fn decompress_zlib_or_raw(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    decompress_zlib_or_raw_with_limit(bytes, MAX_WS_INFLATE)
 }
 
 fn aes_gcm_16_decrypt(key: &[u8], iv: &[u8], aad: &[u8], ct_and_tag: &[u8]) -> Result<Vec<u8>, String> {
@@ -472,5 +502,40 @@ mod tests {
             ws_decrypt_and_decompress(ws_enc::AES_GCM_PLAIN, &b64_3, Some(&key_b64)).unwrap(),
             sample
         );
+    }
+
+    #[test]
+    fn decompress_zlib_or_raw_rejects_decompression_bomb() {
+        // Small custom-limit check for gzip and zlib streams.
+        let payload_64k = vec![0u8; 64 * 1024];
+        let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+        gz.write_all(&payload_64k).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        let err_gz = decompress_zlib_or_raw_with_limit(&gz_bytes, 4096)
+            .expect_err("gzip bomb must be rejected");
+        assert!(err_gz.contains("exceeds"), "got: {err_gz}");
+
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::best());
+        z.write_all(&payload_64k).unwrap();
+        let z_bytes = z.finish().unwrap();
+        let err_z = decompress_zlib_or_raw_with_limit(&z_bytes, 4096)
+            .expect_err("zlib bomb must be rejected");
+        assert!(err_z.contains("exceeds"), "got: {err_z}");
+
+        // Exact boundary passes cleanly.
+        let ok = decompress_zlib_or_raw_with_limit(&z_bytes, payload_64k.len())
+            .expect("exact limit must pass");
+        assert_eq!(ok.len(), payload_64k.len());
+
+        // Real >32 MiB decompression bomb (compresses to ~34 KB of zeros) rejected via WS API.
+        let chunk = vec![0u8; 1024 * 1024];
+        let mut big_z = ZlibEncoder::new(Vec::new(), Compression::fast());
+        for _ in 0..33 {
+            big_z.write_all(&chunk).unwrap();
+        }
+        let bomb = big_z.finish().unwrap();
+        let err_ws = ws_decrypt_and_decompress(ws_enc::BASE64_INFLATE, &B64.encode(&bomb), None)
+            .expect_err("33 MiB WS inflate bomb must be rejected");
+        assert!(err_ws.contains("exceeds"), "got: {err_ws}");
     }
 }

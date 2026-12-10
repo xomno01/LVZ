@@ -35,6 +35,9 @@ pub const SIGNKEY_PREFIX: &str = "zsecure";
 pub const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.11.20 Chrome/150.0.0.0 Safari/537.36";
 
+pub const LVZ_PUBLIC_USER_AGENT: &str =
+    "LVZ/0.9.0 (Native Windows Desktop Client; +https://github.com/xomno01/LVZ)";
+
 /// Verified WebSocket command IDs (`L.k` in `default-login-main-startup-shared-worker`).
 pub mod ws_cmd {
     pub const AUTHEN: u16 = 1;

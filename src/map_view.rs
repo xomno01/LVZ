@@ -42,18 +42,61 @@ pub fn parse_lat_lon_pair(raw: &str) -> Option<(f64, f64)> {
     is_valid_lat_lon(lat, lon).then_some((lat, lon))
 }
 
+fn is_valid_google_tld_suffix(rest: &str) -> bool {
+    let labels: Vec<&str> = rest.split('.').collect();
+    if labels.is_empty() || labels.len() > 2 {
+        return false;
+    }
+    if !labels
+        .iter()
+        .all(|l| !l.is_empty() && l.len() <= 6 && l.bytes().all(|b| b.is_ascii_alphabetic()))
+    {
+        return false;
+    }
+    labels.len() == 1 || matches!(labels[0], "co" | "com")
+}
+
+fn is_known_map_host(host: &str, path: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    if h == "goo.gl"
+        || h == "maps.app.goo.gl"
+        || h == "osm.org"
+        || h == "www.osm.org"
+        || h == "openstreetmap.org"
+        || h.ends_with(".openstreetmap.org")
+    {
+        return true;
+    }
+    if let Some(rest) = h
+        .strip_prefix("maps.google.")
+        .or_else(|| h.strip_prefix("www.maps.google."))
+    {
+        if is_valid_google_tld_suffix(rest) {
+            return true;
+        }
+    }
+    if path == "/maps" || path.starts_with("/maps/") {
+        if let Some(rest) = h
+            .strip_prefix("google.")
+            .or_else(|| h.strip_prefix("www.google."))
+        {
+            if is_valid_google_tld_suffix(rest) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn coords_from_map_url(raw_url: &str, require_map_host: bool) -> Option<(f64, f64)> {
     let u = url::Url::parse(raw_url.trim()).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
     if require_map_host {
         let host = u.host_str().unwrap_or("").to_ascii_lowercase();
         let path = u.path().to_ascii_lowercase();
-        let is_map_host = host.contains("maps.google")
-            || host == "goo.gl"
-            || host == "maps.app.goo.gl"
-            || (host.contains("google.") && path.starts_with("/maps"))
-            || host.contains("openstreetmap.org")
-            || host == "osm.org";
-        if !is_map_host {
+        if !is_known_map_host(&host, &path) {
             return None;
         }
     }
@@ -200,6 +243,37 @@ pub fn osm_tile_url(zoom: u8, x: i32, y: i32) -> String {
     format!("https://tile.openstreetmap.org/{z}/{wx}/{cy}.png")
 }
 
+/// Computes inclusive `(dx_min, dx_max, dy_min, dy_max)` 256×256 tile offset bounds around the
+/// center tile so any resizable map viewport is completely covered without blank side bands.
+pub fn visible_tile_offset_bounds(
+    viewport_w: f32,
+    viewport_h: f32,
+    center_px: f32,
+    center_py: f32,
+) -> (i32, i32, i32, i32) {
+    let half_w = viewport_w.max(0.0) * 0.5;
+    let half_h = viewport_h.max(0.0) * 0.5;
+    let cpx = center_px.clamp(0.0, 256.0);
+    let cpy = center_py.clamp(0.0, 256.0);
+    let dx_min = (((cpx - half_w) / 256.0).floor() as i32).clamp(-16, 0);
+    let dx_max = (((cpx + half_w) / 256.0).ceil() as i32).clamp(0, 16);
+    let dy_min = (((cpy - half_h) / 256.0).floor() as i32).clamp(-16, 0);
+    let dy_max = (((cpy + half_h) / 256.0).ceil() as i32).clamp(0, 16);
+    (dx_min, dx_max, dy_min, dy_max)
+}
+
+/// Computes the shortest signed horizontal tile delta between `marker_tile_x` and `center_tile_x`,
+/// wrapped cleanly across the ±180° antimeridian into `[-2^z / 2, 2^z / 2]`.
+pub fn wrapped_tile_delta_x(marker_tile_x: f64, center_tile_x: f64, zoom: u8) -> f64 {
+    let n = (1u32 << zoom.min(19)) as f64;
+    let half = n * 0.5;
+    let mut dx = (marker_tile_x - center_tile_x).rem_euclid(n);
+    if dx > half {
+        dx -= n;
+    }
+    dx
+}
+
 pub fn google_maps_url(lat: f64, lon: f64) -> String {
     format!("https://maps.google.com/?q={lat:.6},{lon:.6}")
 }
@@ -252,7 +326,8 @@ pub fn parse_nominatim_json(body: &str) -> Vec<PlaceHit> {
 mod tests {
     use super::{
         extract_map_coords, google_maps_url, lat_lon_to_tile_xy, osm_tile_url, osm_web_url,
-        parse_lat_lon_pair, parse_nominatim_json, tile_xy_to_lat_lon,
+        parse_lat_lon_pair, parse_nominatim_json, tile_xy_to_lat_lon, visible_tile_offset_bounds,
+        wrapped_tile_delta_x,
     };
 
     #[test]
@@ -326,5 +401,77 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].display_name, "Chợ Bến Thành, TP.HCM");
         assert_eq!(hits[1].display_name, "Hồ Hoàn Kiếm, Hà Nội");
+    }
+
+    #[test]
+    fn visible_tile_bounds_scale_with_viewport_and_cover_edges() {
+        let (dx_min, dx_max, dy_min, dy_max) = visible_tile_offset_bounds(1600.0, 900.0, 128.0, 64.0);
+        assert!(dx_min <= -3 && dx_max >= 3, "wide viewport needs >=7 columns: ({dx_min}..={dx_max})");
+        assert!(dy_min <= -2 && dy_max >= 2, "tall viewport needs >=5 rows: ({dy_min}..={dy_max})");
+        // Verify full viewport coverage
+        let vc_x = 800.0_f32;
+        let base_x = vc_x - 128.0;
+        assert!(base_x + dx_min as f32 * 256.0 <= 0.0);
+        assert!(base_x + (dx_max + 1) as f32 * 256.0 >= 1600.0);
+
+        // Extreme dimensions remain bounded so tile loop can never stall
+        let (c_dx_min, c_dx_max, c_dy_min, c_dy_max) =
+            visible_tile_offset_bounds(100_000.0, 100_000.0, 128.0, 128.0);
+        assert_eq!((c_dx_min, c_dx_max, c_dy_min, c_dy_max), (-16, 16, -16, 16));
+    }
+
+    #[test]
+    fn wrapped_tile_delta_handles_antimeridian_both_directions() {
+        let zoom = 4u8;
+        let (cx_e, _, cpx_e, _) = lat_lon_to_tile_xy(0.0, 179.0, zoom);
+        let (mx_w, _, mpx_w, _) = lat_lon_to_tile_xy(0.0, -179.0, zoom);
+        let ctx_e = cx_e as f64 + cpx_e as f64 / 256.0;
+        let mtx_w = mx_w as f64 + mpx_w as f64 / 256.0;
+        // 179°W is 2° EAST of 179°E -> small positive tile delta
+        let east_dx = wrapped_tile_delta_x(mtx_w, ctx_e, zoom);
+        let expected_two_deg = (2.0 / 360.0) * (1u32 << zoom) as f64;
+        assert!(
+            (east_dx - expected_two_deg).abs() < 1e-3,
+            "expected +{expected_two_deg}, got {east_dx}"
+        );
+
+        // Reverse: 179°E is 2° WEST of 179°W -> small negative tile delta
+        let west_dx = wrapped_tile_delta_x(ctx_e, mtx_w, zoom);
+        assert!(
+            (west_dx + expected_two_deg).abs() < 1e-3,
+            "expected -{expected_two_deg}, got {west_dx}"
+        );
+
+        // Non-wrapping delta stays unchanged
+        let normal = wrapped_tile_delta_x(10.5, 10.0, zoom);
+        assert!((normal - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn extract_map_coords_rejects_spoofed_map_host_substrings() {
+        assert!(
+            extract_map_coords(
+                "webchat",
+                "check https://evil-openstreetmap.org/#map=15/10.77/106.70",
+                ""
+            )
+            .is_none()
+        );
+        assert!(
+            extract_map_coords(
+                "webchat",
+                "check https://maps.google.evil.net/?q=10.77,106.70",
+                ""
+            )
+            .is_none()
+        );
+        assert!(
+            extract_map_coords(
+                "webchat",
+                "check https://maps.google.com.vn/?q=10.77,106.70",
+                ""
+            )
+            .is_some()
+        );
     }
 }
