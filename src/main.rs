@@ -12,6 +12,7 @@ mod ram_monitor;
 mod storage;
 mod theme;
 mod ui;
+mod updater;
 mod url_guard;
 mod win_emoji;
 mod win_native;
@@ -110,6 +111,9 @@ fn main() -> ExitCode {
         Some(p) => format!("LVZ [{p}]"),
         None => "LVZ".to_string(),
     };
+    let pending_update: Arc<std::sync::Mutex<Option<updater::PendingUpdateLaunch>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let pending_update_app = Arc::clone(&pending_update);
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1160.0, 740.0])
@@ -122,7 +126,7 @@ fn main() -> ExitCode {
     if let Err(err) = eframe::run_native(
         &initial_title,
         native_options,
-        Box::new(|cc| Ok(Box::new(ZaloNativeApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(ZaloNativeApp::new(cc, pending_update_app)))),
     ) {
         let log_path = append_profile_log(&format!("[STARTUP] eframe::run_native failed: {err}"));
         let msg = format!(
@@ -131,6 +135,27 @@ fn main() -> ExitCode {
         );
         win_native::show_error_dialog("LVZ — Không thể khởi chạy", &msg);
         return ExitCode::FAILURE;
+    }
+
+    // Release the per-profile single-instance Win32 mutex before launching the updater installer.
+    drop(_instance_guard);
+
+    if let Some(launch) = pending_update.lock().ok().and_then(|mut g| g.take()) {
+        append_profile_log(&format!(
+            "[UPDATE] Launching installer after clean exit: {} (mode={:?})",
+            launch.installer_path.display(),
+            launch.install_mode
+        ));
+        if let Err(err) = updater::launch_installer_after_exit(&launch) {
+            let log_path = append_profile_log(&format!("[UPDATE] Launch failed: {err}"));
+            let msg = format!(
+                "Không thể tự khởi chạy bộ cài cập nhật:\n{err}\n\nFile cài đặt đã tải tại:\n{}\n\nLog: {}",
+                launch.installer_path.display(),
+                log_path.display()
+            );
+            win_native::show_error_dialog("LVZ — Lỗi cập nhật", &msg);
+            return ExitCode::FAILURE;
+        }
     }
 
     ExitCode::SUCCESS

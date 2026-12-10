@@ -11,7 +11,8 @@ use crate::models::{
     GroupMemberItem, PhoneLookupUser, PlaceHit, SearchHit, StickerItem, UiCommand, WsStatus,
 };
 use crate::protocol::{
-    format_link_sidebar_preview, parse_sprite_meta, resize_media_rgba, spawn_worker, WorkerHandle,
+    format_file_size, format_link_sidebar_preview, parse_sprite_meta, resize_media_rgba,
+    spawn_worker, WorkerHandle,
 };
 use crate::ram_monitor::{sample_current_process_ram, RamStats};
 use crate::storage::{canonical_conv_id, compare_zalo_msg_id, sanitize_profile_name, Storage};
@@ -19,6 +20,10 @@ use crate::theme::{
     paint_linear_gradient, paint_prism_hairline, paint_rounded_gradient, paint_soft_shadow,
     paint_theme_preview, rounded_gradient_shapes, soft_shadow_shape, GradientAxis, ThemePreset,
     ThemeSpec,
+};
+use crate::updater::{
+    detect_current_install_mode, ChangelogLine, InstallMode, PendingUpdateLaunch,
+    UpdateReleaseInfo, CURRENT_VERSION, GITHUB_RELEASES_PAGE_URL,
 };
 use crate::url_guard::{is_safe_http_url, is_windows_reserved_name, open_safe_http_url};
 use crate::win_emoji::{
@@ -36,8 +41,9 @@ use egui::{
     TextureHandle, TextureOptions, Vec2,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
@@ -158,10 +164,31 @@ enum RailIcon {
     Groups,
     AddAccount,
     Sync,
+    Update { has_update: bool },
     Bell(bool),
     Theme,
     Log,
     Logout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate {
+        checked_at: String,
+    },
+    Available,
+    Downloading {
+        downloaded: u64,
+        total: u64,
+    },
+    ReadyToInstall {
+        installer_path: PathBuf,
+        version: String,
+        sha256_verified: bool,
+    },
+    Error(String),
 }
 
 enum PickerResult {
@@ -801,12 +828,22 @@ pub struct ZaloNativeApp {
     show_logs: bool,
     logs: Vec<String>,
 
+    pending_update: Arc<Mutex<Option<PendingUpdateLaunch>>>,
+    show_update_modal: bool,
+    update_banner_dismissed: bool,
+    update_state: UpdateUiState,
+    update_release: Option<UpdateReleaseInfo>,
+    update_install_mode: InstallMode,
+
     ram: RamStats,
     last_ram_sample: Instant,
 }
 
 impl ZaloNativeApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        pending_update: Arc<Mutex<Option<PendingUpdateLaunch>>>,
+    ) -> Self {
         let font_state = FontStackState::default();
         install_system_fonts(&cc.egui_ctx, false, false);
         let lvz_logo_frames = load_lvz_logo_frames(&cc.egui_ctx);
@@ -950,6 +987,12 @@ impl ZaloNativeApp {
             show_theme_modal: false,
             show_logs: false,
             logs: Vec::new(),
+            pending_update,
+            show_update_modal: false,
+            update_banner_dismissed: false,
+            update_state: UpdateUiState::Idle,
+            update_release: None,
+            update_install_mode: detect_current_install_mode(),
             ram: sample_current_process_ram(),
             last_ram_sample: Instant::now(),
         };
@@ -966,6 +1009,7 @@ impl ZaloNativeApp {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (picker_tx, picker_rx) = std::sync::mpsc::channel();
+        let pending_update = Arc::new(Mutex::new(None));
         let app = Self {
             worker: WorkerHandle::new_for_test(cmd_tx),
             event_rx,
@@ -1090,6 +1134,12 @@ impl ZaloNativeApp {
             show_theme_modal: false,
             show_logs: false,
             logs: Vec::new(),
+            pending_update,
+            show_update_modal: false,
+            update_banner_dismissed: false,
+            update_state: UpdateUiState::Idle,
+            update_release: None,
+            update_install_mode: InstallMode::Portable,
             ram: RamStats {
                 private_mb: 48.0,
                 working_set_mb: 64.0,
@@ -1123,6 +1173,20 @@ impl ZaloNativeApp {
             || self.show_global_search
             || self.show_accounts_modal
             || self.show_theme_modal
+            || self.show_update_modal
+    }
+
+    fn trigger_update_check_if_needed(&mut self) {
+        if matches!(
+            self.update_state,
+            UpdateUiState::Idle | UpdateUiState::Error(_)
+        ) {
+            self.update_state = UpdateUiState::Checking;
+            let _ = self
+                .worker
+                .tx
+                .send(UiCommand::CheckForUpdates { manual: true });
+        }
     }
 
     fn trigger_call_for_conv(&mut self, conv: &Conversation, is_video: bool) {
@@ -2205,6 +2269,93 @@ impl ZaloNativeApp {
                     self.in_call = in_call;
                     self.call_status_text = summary;
                 }
+                AppEvent::UpdateCheckStarted { manual } => {
+                    if !matches!(
+                        self.update_state,
+                        UpdateUiState::Downloading { .. } | UpdateUiState::ReadyToInstall { .. }
+                    ) && (manual || matches!(self.update_state, UpdateUiState::Idle | UpdateUiState::Error(_)))
+                    {
+                        self.update_state = UpdateUiState::Checking;
+                    }
+                }
+                AppEvent::UpdateAvailable { release, manual } => {
+                    let changed = self
+                        .update_release
+                        .as_ref()
+                        .map(|r| r.version.as_str())
+                        != Some(release.version.as_str());
+                    if changed {
+                        self.update_banner_dismissed = false;
+                    }
+                    let ver = release.version.clone();
+                    let same_ready_or_downloading = matches!(
+                        &self.update_state,
+                        UpdateUiState::Downloading { .. }
+                    ) || matches!(
+                        &self.update_state,
+                        UpdateUiState::ReadyToInstall { version, .. } if version == &ver
+                    );
+                    self.update_release = Some(*release);
+                    if !same_ready_or_downloading {
+                        self.update_state = UpdateUiState::Available;
+                    }
+                    if manual && !self.show_update_modal {
+                        self.toast = Some((
+                            format!("Có bản cập nhật mới LVZ v{ver}!"),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                }
+                AppEvent::UpdateUpToDate {
+                    current_version,
+                    manual,
+                } => {
+                    self.update_release = None;
+                    self.update_state = UpdateUiState::UpToDate {
+                        checked_at: Local::now().format("%H:%M").to_string(),
+                    };
+                    if manual && !self.show_update_modal {
+                        self.toast = Some((
+                            format!("Bạn đang dùng phiên bản mới nhất (LVZ v{current_version})."),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                }
+                AppEvent::UpdateCheckFailed { error, manual } => {
+                    if manual || self.show_update_modal {
+                        self.update_state = UpdateUiState::Error(error);
+                    }
+                }
+                AppEvent::UpdateDownloadProgress { downloaded, total } => {
+                    self.update_state = UpdateUiState::Downloading { downloaded, total };
+                }
+                AppEvent::UpdateReadyToInstall {
+                    installer_path,
+                    version,
+                    sha256_verified,
+                } => {
+                    self.update_state = UpdateUiState::ReadyToInstall {
+                        installer_path,
+                        version: version.clone(),
+                        sha256_verified,
+                    };
+                    self.show_update_modal = true;
+                    self.toast = Some((
+                        format!("Đã tải xong LVZ v{version} — sẵn sàng cài đặt!"),
+                        false,
+                        Instant::now(),
+                    ));
+                }
+                AppEvent::UpdateDownloadFailed { error } => {
+                    if error.contains("Đã hủy") && self.update_release.is_some() {
+                        self.update_state = UpdateUiState::Available;
+                        self.toast = Some((error, false, Instant::now()));
+                    } else {
+                        self.update_state = UpdateUiState::Error(error);
+                    }
+                }
                 AppEvent::WsStatusChanged(st) => {
                     self.ws_status = st;
                 }
@@ -2891,6 +3042,28 @@ impl ZaloNativeApp {
                                 {
                                     self.show_theme_modal = !self.show_theme_modal;
                                 }
+                                let upd_label = if let Some(rel) = &self.update_release {
+                                    format!("Cập nhật v{}", rel.version)
+                                } else {
+                                    "Cập nhật".to_string()
+                                };
+                                if paint_pill_button(
+                                    ui,
+                                    &upd_label,
+                                    self.show_update_modal || self.update_release.is_some(),
+                                    CornerRadius::same(12),
+                                    &t,
+                                )
+                                .on_hover_text(format!(
+                                    "Kiểm tra cập nhật & xem log thay đổi (LVZ v{CURRENT_VERSION})"
+                                ))
+                                .clicked()
+                                {
+                                    self.show_update_modal = !self.show_update_modal;
+                                    if self.show_update_modal {
+                                        self.trigger_update_check_if_needed();
+                                    }
+                                }
                                 if paint_pill_button(
                                     ui,
                                     if self.show_logs { "Ẩn Log" } else { "Xem Log" },
@@ -3367,10 +3540,22 @@ impl ZaloNativeApp {
                                     });
                                     top_rect = top_resp.response.rect;
 
-                                    let bottom_est_h = 5.0 * 42.0 + 4.0 * 8.0;
+                                    let bottom_est_h = 6.0 * 42.0 + 5.0 * 8.0;
                                     let gap =
                                         (rail_inner_h - top_rect.height() - bottom_est_h).max(12.0);
                                     ui.add_space(gap);
+
+                                    let update_tooltip = if let Some(rel) = &self.update_release {
+                                        format!(
+                                            "Cập nhật LVZ: Có bản v{} mới! (Hiện tại v{CURRENT_VERSION})",
+                                            rel.version
+                                        )
+                                    } else if matches!(self.update_state, UpdateUiState::Checking) {
+                                        "Đang kiểm tra cập nhật LVZ trên GitHub...".to_string()
+                                    } else {
+                                        format!("Kiểm tra cập nhật LVZ (Hiện tại v{CURRENT_VERSION})")
+                                    };
+                                    let has_update_badge = self.update_release.is_some();
 
                                     let bot_resp = ui.vertical_centered(|ui| {
                                         if paint_rail_icon_btn(
@@ -3382,6 +3567,21 @@ impl ZaloNativeApp {
                                         ) {
                                             let _ =
                                                 self.worker.tx.send(UiCommand::RefreshConversations);
+                                        }
+                                        ui.add_space(8.0);
+                                        if paint_rail_icon_btn(
+                                            ui,
+                                            RailIcon::Update {
+                                                has_update: has_update_badge,
+                                            },
+                                            &update_tooltip,
+                                            self.show_update_modal,
+                                            &t,
+                                        ) {
+                                            self.show_update_modal = !self.show_update_modal;
+                                            if self.show_update_modal {
+                                                self.trigger_update_check_if_needed();
+                                            }
                                         }
                                         ui.add_space(8.0);
                                         if paint_rail_icon_btn(
@@ -3649,6 +3849,25 @@ impl ZaloNativeApp {
                     }
                     if dismiss_banner {
                         self.mobile_sync_banner.clear();
+                    }
+                }
+
+                if let Some(rel) = self
+                    .update_release
+                    .as_ref()
+                    .filter(|_| !self.update_banner_dismissed)
+                {
+                    let (open_upd, dismiss_upd, _, _) = render_update_available_banner(
+                        ui,
+                        rel,
+                        &self.update_state,
+                        &t,
+                    );
+                    if open_upd {
+                        self.show_update_modal = true;
+                    }
+                    if dismiss_upd {
+                        self.update_banner_dismissed = true;
                     }
                 }
 
@@ -9221,6 +9440,493 @@ impl ZaloNativeApp {
             self.spawn_profile_instance(target.as_deref());
         }
     }
+
+    fn render_update_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_update_modal;
+        let t = self.theme.spec();
+        let max_sz = modal_inner_max_size(ctx, Vec2::new(300.0, 240.0));
+        let modal_w = 530.0_f32.min(max_sz.x);
+        let modal_h = 440.0_f32.min(max_sz.y);
+
+        let mut trigger_check = false;
+        let mut trigger_download: Option<UpdateReleaseInfo> = None;
+        let mut trigger_cancel = false;
+        let mut trigger_install: Option<(PathBuf, String)> = None;
+        let mut open_url: Option<String> = None;
+        let mut close_clicked = false;
+
+        egui::Window::new("Cập nhật LVZ")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .fixed_size(Vec2::new(modal_w, modal_h))
+            .max_size(max_sz)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                let is_busy = matches!(
+                    self.update_state,
+                    UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+                );
+                let _ = render_right_action_row(
+                    ui,
+                    28.0,
+                    |ui| {
+                        ui.add_enabled_ui(!is_busy, |ui| {
+                            if paint_pill_button(
+                                ui,
+                                if matches!(self.update_state, UpdateUiState::Checking) {
+                                    "Đang kiểm tra..."
+                                } else {
+                                    "Kiểm tra lại"
+                                },
+                                false,
+                                CornerRadius::same(10),
+                                &t,
+                            )
+                            .clicked()
+                            {
+                                trigger_check = true;
+                            }
+                        });
+                    },
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Phiên bản hiện tại: LVZ v{CURRENT_VERSION}"))
+                                        .size(13.5)
+                                        .strong()
+                                        .color(t.text_primary),
+                                )
+                                .truncate(),
+                            );
+                            let sub_line = match &self.update_state {
+                                UpdateUiState::Checking => {
+                                    "Đang kiểm tra bản phát hành mới trên GitHub Releases..."
+                                        .to_string()
+                                }
+                                UpdateUiState::UpToDate { checked_at } => {
+                                    format!("Đã kiểm tra lúc {checked_at} — đang dùng bản mới nhất.")
+                                }
+                                UpdateUiState::Available => match &self.update_release {
+                                    Some(r) => format!(
+                                        "Phát hiện bản mới v{} sẵn sàng cập nhật.",
+                                        r.version
+                                    ),
+                                    None => "Có bản cập nhật mới.".to_string(),
+                                },
+                                UpdateUiState::Downloading { downloaded, total } => format!(
+                                    "Đang tải bộ cài: {} / {}",
+                                    format_file_size(*downloaded),
+                                    format_file_size(*total)
+                                ),
+                                UpdateUiState::ReadyToInstall { version, .. } => {
+                                    format!("Đã tải xong bộ cài LVZ v{version}, sẵn sàng cài đặt.")
+                                }
+                                UpdateUiState::Error(_) => {
+                                    "Kiểm tra hoặc tải cập nhật gặp sự cố.".to_string()
+                                }
+                                UpdateUiState::Idle => {
+                                    "Tự động kiểm tra GitHub Releases khi mở ứng dụng.".to_string()
+                                }
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(sub_line).size(11.5).color(t.text_muted),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    },
+                );
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                let reserved_footer_h = match &self.update_state {
+                    UpdateUiState::Downloading { .. } => 92.0,
+                    UpdateUiState::ReadyToInstall { .. } => 96.0,
+                    UpdateUiState::Error(_) => 94.0,
+                    _ => 54.0,
+                };
+                let body_max_h = (ui.available_height() - reserved_footer_h).clamp(100.0, 265.0);
+
+                if let Some(rel) = &self.update_release {
+                    let meta_cr = CornerRadius::same(10);
+                    Frame::new()
+                        .fill(t.sidebar_item_selected)
+                        .stroke(Stroke::new(1.0_f32, t.accent))
+                        .corner_radius(meta_cr)
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            let _ = render_right_action_row(
+                                ui,
+                                22.0,
+                                |ui| {
+                                    let badge = if rel.sha256_hex.is_some() {
+                                        format!("{} • SHA-256", format_file_size(rel.asset_size))
+                                    } else {
+                                        format_file_size(rel.asset_size)
+                                    };
+                                    ui.label(
+                                        RichText::new(badge).size(11.0).strong().color(t.accent),
+                                    );
+                                },
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&rel.title)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(t.text_primary),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                            if !rel.published_at.is_empty() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Phát hành: {} • Gói: {}",
+                                        rel.published_at, rel.asset_name
+                                    ))
+                                    .size(11.0)
+                                    .color(t.text_muted),
+                                );
+                            }
+                        });
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Nhật ký thay đổi (Changelog):")
+                            .size(12.0)
+                            .strong()
+                            .color(t.text_primary),
+                    );
+                    ui.add_space(4.0);
+
+                    let log_scroll_h = (body_max_h - 68.0).clamp(72.0, 195.0);
+                    Frame::new()
+                        .fill(t.input_bg)
+                        .stroke(Stroke::new(1.0_f32, t.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ScrollArea::vertical()
+                                .id_salt("lvz-update-changelog-scroll")
+                                .max_height(log_scroll_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for line in &rel.changelog_lines {
+                                        match line {
+                                            ChangelogLine::Heading(h) => {
+                                                ui.add_space(3.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(h)
+                                                            .size(12.5)
+                                                            .strong()
+                                                            .color(t.accent),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                            ChangelogLine::Bullet(b) => {
+                                                ui.horizontal_top(|ui| {
+                                                    ui.label(
+                                                        RichText::new("•")
+                                                            .size(12.0)
+                                                            .strong()
+                                                            .color(t.accent),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(b)
+                                                                .size(12.0)
+                                                                .color(t.text_primary),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                            }
+                                            ChangelogLine::Text(s) => {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(s)
+                                                            .size(11.5)
+                                                            .color(t.text_muted),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
+                        });
+                } else {
+                    Frame::new()
+                        .fill(t.card_bg)
+                        .stroke(Stroke::new(1.0_f32, t.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_min_height(body_max_h.min(130.0));
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(16.0);
+                                match &self.update_state {
+                                    UpdateUiState::Checking => {
+                                        ui.spinner();
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new("Đang kết nối GitHub Releases...")
+                                                .size(12.5)
+                                                .color(t.text_primary),
+                                        );
+                                    }
+                                    UpdateUiState::UpToDate { checked_at } => {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "✓ Bạn đang dùng phiên bản mới nhất (LVZ v{CURRENT_VERSION})"
+                                            ))
+                                            .size(13.5)
+                                            .strong()
+                                            .color(t.online_dot),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Kiểm tra gần nhất lúc {checked_at} tại github.com/xomno01/LVZ."
+                                            ))
+                                            .size(11.5)
+                                            .color(t.text_muted),
+                                        );
+                                    }
+                                    UpdateUiState::Error(_) => {
+                                        ui.label(
+                                            RichText::new("Không thể kiểm tra cập nhật lúc này.")
+                                                .size(13.0)
+                                                .strong()
+                                                .color(t.error_fg),
+                                        );
+                                    }
+                                    _ => {
+                                        ui.label(
+                                            RichText::new(
+                                                "Bấm \"Kiểm tra lại\" để kiểm tra bản mới trên GitHub.",
+                                            )
+                                            .size(12.5)
+                                            .color(t.text_muted),
+                                        );
+                                    }
+                                }
+                            });
+                        });
+                }
+
+                if let UpdateUiState::Error(err_msg) = &self.update_state {
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            t.error_fg.r(),
+                            t.error_fg.g(),
+                            t.error_fg.b(),
+                            22,
+                        ))
+                        .stroke(Stroke::new(1.0_f32, t.error_fg))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(err_msg).size(11.5).color(t.error_fg),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+
+                ui.add_space(8.0);
+                match &self.update_state {
+                    UpdateUiState::Downloading { downloaded, total } => {
+                        let frac = if *total > 0 {
+                            (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let pct = (frac * 100.0).round() as u32;
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .text(format!(
+                                    "{}% ({} / {})",
+                                    pct,
+                                    format_file_size(*downloaded),
+                                    format_file_size(*total)
+                                ))
+                                .animate(true),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if paint_pill_button(
+                                ui,
+                                "Hủy tải",
+                                false,
+                                CornerRadius::same(10),
+                                &t,
+                            )
+                            .clicked()
+                            {
+                                trigger_cancel = true;
+                            }
+                            if paint_pill_button(ui, "Đóng", false, CornerRadius::same(10), &t)
+                                .clicked()
+                            {
+                                close_clicked = true;
+                            }
+                        });
+                    }
+                    UpdateUiState::ReadyToInstall {
+                        installer_path,
+                        version,
+                        sha256_verified,
+                    } => {
+                        let note = match &self.update_install_mode {
+                            InstallMode::Installed { .. } => {
+                                if *sha256_verified {
+                                    "✓ Đã xác thực SHA-256. App sẽ tự đóng, cập nhật êm và mở lại."
+                                } else {
+                                    "✓ Sẵn sàng cài đặt. App sẽ tự đóng, cập nhật và mở lại."
+                                }
+                            }
+                            InstallMode::Portable => {
+                                "Bản chạy rời (portable): bấm nút dưới để mở trình cài đặt LVZ."
+                            }
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(note).size(11.5).color(t.online_dot),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let cta_label = match &self.update_install_mode {
+                                InstallMode::Installed { .. } => "Cài đặt & khởi động lại",
+                                InstallMode::Portable => "Mở trình cài đặt",
+                            };
+                            if paint_gradient_cta_button(
+                                ui,
+                                cta_label,
+                                Vec2::new(190.0, 32.0),
+                                CornerRadius::same(10),
+                                &t,
+                            )
+                            .clicked()
+                            {
+                                trigger_install = Some((installer_path.clone(), version.clone()));
+                            }
+                            if paint_pill_button(ui, "Để sau", false, CornerRadius::same(10), &t)
+                                .clicked()
+                            {
+                                close_clicked = true;
+                            }
+                        });
+                    }
+                    _ => {
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(rel) = &self.update_release {
+                                if paint_gradient_cta_button(
+                                    ui,
+                                    &format!("Cập nhật ngay (v{})", rel.version),
+                                    Vec2::new(175.0, 32.0),
+                                    CornerRadius::same(10),
+                                    &t,
+                                )
+                                .clicked()
+                                {
+                                    trigger_download = Some(rel.clone());
+                                }
+                                if paint_pill_button(
+                                    ui,
+                                    "Mở trên GitHub",
+                                    false,
+                                    CornerRadius::same(10),
+                                    &t,
+                                )
+                                .clicked()
+                                {
+                                    open_url = Some(rel.html_url.clone());
+                                }
+                            } else {
+                                if matches!(self.update_state, UpdateUiState::Error(_))
+                                    && paint_pill_button(
+                                        ui,
+                                        "Thử lại",
+                                        false,
+                                        CornerRadius::same(10),
+                                        &t,
+                                    )
+                                    .clicked()
+                                {
+                                    trigger_check = true;
+                                }
+                                if paint_pill_button(
+                                    ui,
+                                    "Mở GitHub Releases",
+                                    false,
+                                    CornerRadius::same(10),
+                                    &t,
+                                )
+                                .clicked()
+                                {
+                                    open_url = Some(GITHUB_RELEASES_PAGE_URL.to_string());
+                                }
+                            }
+                            if paint_pill_button(ui, "Đóng", false, CornerRadius::same(10), &t)
+                                .clicked()
+                            {
+                                close_clicked = true;
+                            }
+                        });
+                    }
+                }
+            });
+
+        self.show_update_modal = open && !close_clicked;
+        if trigger_check {
+            self.update_state = UpdateUiState::Checking;
+            let _ = self
+                .worker
+                .tx
+                .send(UiCommand::CheckForUpdates { manual: true });
+        }
+        if let Some(rel) = trigger_download {
+            self.update_state = UpdateUiState::Downloading {
+                downloaded: 0,
+                total: rel.asset_size,
+            };
+            let _ = self.worker.tx.send(UiCommand::DownloadUpdate {
+                release: Box::new(rel),
+            });
+        }
+        if trigger_cancel {
+            let _ = self.worker.tx.send(UiCommand::CancelUpdateDownload);
+        }
+        if let Some(url) = open_url {
+            self.open_external_url(&url);
+        }
+        if let Some((installer_path, _version)) = trigger_install {
+            if let Ok(mut guard) = self.pending_update.lock() {
+                *guard = Some(PendingUpdateLaunch {
+                    installer_path,
+                    install_mode: self.update_install_mode.clone(),
+                    profile_name: self.active_profile.clone(),
+                });
+            }
+            self.show_update_modal = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
 }
 
 impl eframe::App for ZaloNativeApp {
@@ -9269,7 +9975,8 @@ impl eframe::App for ZaloNativeApp {
             || self.forward_modal.is_some()
             || self.group_call_modal.is_some()
             || self.show_accounts_modal
-            || self.show_theme_modal;
+            || self.show_theme_modal
+            || self.show_update_modal;
 
         if (!self.any_modal_open() || self.show_theme_modal)
             && ctx.input_mut(|i| {
@@ -9321,7 +10028,8 @@ impl eframe::App for ZaloNativeApp {
             }
         }
 
-        let any_esc_target = self.show_theme_modal
+        let any_esc_target = self.show_update_modal
+            || self.show_theme_modal
             || self.show_accounts_modal
             || self.map_modal.is_some()
             || self.forward_modal.is_some()
@@ -9332,7 +10040,9 @@ impl eframe::App for ZaloNativeApp {
             && any_esc_target
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            if self.show_theme_modal {
+            if self.show_update_modal {
+                self.show_update_modal = false;
+            } else if self.show_theme_modal {
                 self.show_theme_modal = false;
             } else if self.show_accounts_modal {
                 self.show_accounts_modal = false;
@@ -9390,6 +10100,9 @@ impl eframe::App for ZaloNativeApp {
         }
         if self.show_theme_modal {
             self.render_theme_modal(ctx);
+        }
+        if self.show_update_modal {
+            self.render_update_modal(ctx);
         }
         self.render_toast_overlay(ctx);
     }
@@ -9717,6 +10430,102 @@ fn render_mobile_sync_banner(
             );
         });
     (cancel_mobile, dismiss_banner, left_rect, right_rect)
+}
+
+fn render_update_available_banner(
+    ui: &mut egui::Ui,
+    release: &UpdateReleaseInfo,
+    state: &UpdateUiState,
+    t: &ThemeSpec,
+) -> (bool, bool, Rect, Rect) {
+    let mut open_modal = false;
+    let mut dismiss = false;
+    let mut left_rect = Rect::NOTHING;
+    let mut right_rect = Rect::NOTHING;
+
+    let cta_text = match state {
+        UpdateUiState::Downloading { downloaded, total } if *total > 0 => {
+            let pct = ((*downloaded as f32 / *total as f32) * 100.0).round() as u32;
+            format!("Đang tải {pct}%")
+        }
+        UpdateUiState::Downloading { .. } => "Đang tải...".to_string(),
+        UpdateUiState::ReadyToInstall { .. } => "Cài đặt ngay".to_string(),
+        _ => "Xem & Cập nhật".to_string(),
+    };
+
+    let banner_stroke = Stroke::new(
+        1.2_f32,
+        Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 150),
+    );
+    Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .inner_margin(Margin::symmetric(16, 4))
+        .show(ui, |ui| {
+            let cr = CornerRadius::same(12);
+            let slot = ui.painter().add(Shape::Noop);
+            let br = Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .corner_radius(cr)
+                .inner_margin(Margin::symmetric(14, 7))
+                .show(ui, |ui| {
+                    let (lr, rr) = render_right_action_row(
+                        ui,
+                        28.0,
+                        |ui| {
+                            if paint_pill_button(ui, "Để sau", false, CornerRadius::same(9), t)
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                            if paint_pill_button(
+                                ui,
+                                &cta_text,
+                                true,
+                                CornerRadius::same(9),
+                                t,
+                            )
+                            .clicked()
+                            {
+                                open_modal = true;
+                            }
+                        },
+                        |ui| {
+                            let dot_rect = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover()).0;
+                            ui.painter().circle_filled(dot_rect.center(), 4.0, t.accent);
+                            let summary = if release.short_highlight.is_empty() {
+                                format!("Có bản cập nhật mới LVZ v{}", release.version)
+                            } else {
+                                format!(
+                                    "Có bản mới LVZ v{}: {}",
+                                    release.version, release.short_highlight
+                                )
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&summary)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(t.text_primary),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(format!("LVZ v{} — {}", release.version, release.title));
+                        },
+                    );
+                    left_rect = lr;
+                    right_rect = rr;
+                });
+            paint_elevated_card_bg(
+                ui.painter(),
+                slot,
+                br.response.rect,
+                cr,
+                t.card_bg,
+                banner_stroke,
+                Some((t.shadow_color, 10, [0, 2])),
+            );
+        });
+    (open_modal, dismiss, left_rect, right_rect)
 }
 
 fn render_history_context_banner(ui: &mut egui::Ui, t: &ThemeSpec) -> (bool, Rect, Rect) {
@@ -10189,6 +10998,19 @@ fn paint_rail_icon_btn(
                 [c + Vec2::new(8.5, -2.5), c + Vec2::new(4.0, -1.5)],
                 stroke,
             );
+        }
+        RailIcon::Update { has_update } => {
+            p.line_segment([c + Vec2::new(0.0, -8.5), c + Vec2::new(0.0, 2.5)], stroke);
+            p.line_segment([c + Vec2::new(-4.0, -1.5), c + Vec2::new(0.0, 2.5)], stroke);
+            p.line_segment([c + Vec2::new(4.0, -1.5), c + Vec2::new(0.0, 2.5)], stroke);
+            p.line_segment([c + Vec2::new(-7.5, 4.0), c + Vec2::new(-7.5, 7.5)], stroke);
+            p.line_segment([c + Vec2::new(-7.5, 7.5), c + Vec2::new(7.5, 7.5)], stroke);
+            p.line_segment([c + Vec2::new(7.5, 4.0), c + Vec2::new(7.5, 7.5)], stroke);
+            if has_update {
+                let dot_pos = c + Vec2::new(10.0, -9.5);
+                p.circle_filled(dot_pos, 4.0, Color32::from_rgb(239, 68, 68));
+                p.circle_stroke(dot_pos, 4.0, Stroke::new(1.5_f32, t.rail_bg));
+            }
         }
         RailIcon::Bell(enabled) => {
             p.line_segment([c + Vec2::new(-6.0, 4.0), c + Vec2::new(6.0, 4.0)], stroke);
@@ -14414,6 +15236,115 @@ mod tests {
         assert!(matches!(
             cmd_rx.try_recv().ok(),
             Some(UiCommand::FetchFullImage { url }) if url == "https://cdn.example/u2_f.jpg"
+        ));
+    }
+
+    #[test]
+    fn update_modal_and_banner_render_within_viewports_and_transition_states() {
+        let ctx = egui::Context::default();
+        let (mut app, ev_tx, _cmd_rx) = ZaloNativeApp::new_for_test();
+        let release = UpdateReleaseInfo {
+            version: "0.11.0".to_string(),
+            tag_name: "v0.11.0".to_string(),
+            title: "LVZ v0.11.0 — Auto Update".to_string(),
+            published_at: "10/12/2026 23:15".to_string(),
+            html_url: "https://github.com/xomno01/LVZ/releases/tag/v0.11.0".to_string(),
+            body_markdown: "## Điểm mới\n- Tự động dò cập nhật GitHub".to_string(),
+            changelog_lines: vec![
+                ChangelogLine::Heading("Điểm mới".to_string()),
+                ChangelogLine::Bullet("Tự động dò cập nhật từ GitHub Releases".to_string()),
+                ChangelogLine::Bullet("Hiển thị log thay đổi trực tiếp trong app".to_string()),
+            ],
+            short_highlight: "Tự động dò cập nhật từ GitHub Releases".to_string(),
+            asset_name: "LVZ-Setup-0.11.0-x64.exe".to_string(),
+            download_url: "https://github.com/xomno01/LVZ/releases/download/v0.11.0/LVZ-Setup-0.11.0-x64.exe".to_string(),
+            asset_size: 5_600_000,
+            sha256_hex: Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_string()),
+        };
+
+        let _ = ev_tx.send(AppEvent::UpdateCheckStarted { manual: false });
+        app.drain_events(&ctx);
+        assert_eq!(app.update_state, UpdateUiState::Checking);
+
+        let _ = ev_tx.send(AppEvent::UpdateAvailable {
+            release: Box::new(release.clone()),
+            manual: true,
+        });
+        app.drain_events(&ctx);
+        assert_eq!(app.update_state, UpdateUiState::Available);
+        assert!(app.update_release.is_some());
+        assert!(!app.update_banner_dismissed);
+
+        app.show_update_modal = true;
+        for (preset, screen_w, screen_h) in [
+            (ThemePreset::ObsidianPrism, 640.0, 480.0),
+            (ThemePreset::PastelAura, 780.0, 540.0),
+        ] {
+            app.set_theme(&ctx, preset);
+            let t = preset.spec();
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(screen_w, screen_h));
+            let mut banner_left = Rect::NOTHING;
+            let mut banner_right = Rect::NOTHING;
+            for frame in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(frame as f64 * 0.05),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let (_, _, lr, rr) = render_update_available_banner(
+                                ui,
+                                &release,
+                                &app.update_state,
+                                &t,
+                            );
+                            banner_left = lr;
+                            banner_right = rr;
+                        });
+                        app.render_update_modal(ctx);
+                    },
+                );
+            }
+            assert!(
+                banner_left.right() <= banner_right.left() + 1.0,
+                "Update banner overlapped ({preset:?}): left={banner_left:?}, right={banner_right:?}"
+            );
+            let modal_rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("Cập nhật LVZ")))
+                .expect("Update modal area rect");
+            assert!(
+                modal_rect.left() >= -1.0
+                    && modal_rect.right() <= screen_w + 1.0
+                    && modal_rect.top() >= -1.0
+                    && modal_rect.bottom() <= screen_h + 1.0,
+                "Update modal exceeded viewport ({screen_w}x{screen_h}): {modal_rect:?}"
+            );
+        }
+
+        let _ = ev_tx.send(AppEvent::UpdateDownloadProgress {
+            downloaded: 2_800_000,
+            total: 5_600_000,
+        });
+        app.drain_events(&ctx);
+        assert_eq!(
+            app.update_state,
+            UpdateUiState::Downloading {
+                downloaded: 2_800_000,
+                total: 5_600_000,
+            }
+        );
+
+        let _ = ev_tx.send(AppEvent::UpdateReadyToInstall {
+            installer_path: PathBuf::from(r"C:\Temp\LVZ-Setup-0.11.0-x64.exe"),
+            version: "0.11.0".to_string(),
+            sha256_verified: true,
+        });
+        app.drain_events(&ctx);
+        assert!(matches!(
+            &app.update_state,
+            UpdateUiState::ReadyToInstall { version, sha256_verified: true, .. } if version == "0.11.0"
         ));
     }
 }

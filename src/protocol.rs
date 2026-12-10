@@ -1702,11 +1702,77 @@ struct WorkerCtx {
     call_bridge: CallBridge,
     active_call: ActiveCallTracker,
     call_signal_tx: mpsc::UnboundedSender<VoiceCallSignalJob>,
+    update_http_api: reqwest::Client,
+    update_http_dl: reqwest::Client,
+    update_check_inflight: Arc<AtomicBool>,
+    update_download_inflight: Arc<AtomicBool>,
+    update_download_cancel: Option<Arc<AtomicBool>>,
+}
+
+struct AtomicResetGuard(Arc<AtomicBool>);
+
+impl Drop for AtomicResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 enum WsControlCmd {
     Repull,
     FullResync,
+}
+
+async fn run_update_check_task(
+    http: reqwest::Client,
+    inflight: Arc<AtomicBool>,
+    event_tx: mpsc::UnboundedSender<AppEvent>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+    manual: bool,
+) {
+    let _guard = AtomicResetGuard(inflight);
+    match crate::updater::check_latest_release(&http, crate::updater::CURRENT_VERSION).await {
+        Ok(crate::updater::UpdateCheckOutcome::Available(rel)) => {
+            emit_log(
+                &event_tx,
+                &repaint,
+                format!(
+                    "[UPDATE] New version available on GitHub: v{} (current v{})",
+                    rel.version,
+                    crate::updater::CURRENT_VERSION
+                ),
+            );
+            let _ = event_tx.send(AppEvent::UpdateAvailable {
+                release: rel,
+                manual,
+            });
+        }
+        Ok(crate::updater::UpdateCheckOutcome::UpToDate {
+            current_version,
+            latest_tag,
+        }) => {
+            emit_log(
+                &event_tx,
+                &repaint,
+                format!("[UPDATE] Up to date (current v{current_version}, latest {latest_tag})"),
+            );
+            let _ = event_tx.send(AppEvent::UpdateUpToDate {
+                current_version,
+                manual,
+            });
+        }
+        Err(error) => {
+            emit_log(
+                &event_tx,
+                &repaint,
+                format!(
+                    "[UPDATE] {} failed: {error}",
+                    if manual { "Check" } else { "Auto-check" }
+                ),
+            );
+            let _ = event_tx.send(AppEvent::UpdateCheckFailed { error, manual });
+        }
+    }
+    (repaint)();
 }
 
 impl WorkerCtx {
@@ -1767,6 +1833,114 @@ impl WorkerCtx {
         if let Some(active) = self.mobile_sync.take() {
             active.cancelled.store(true, Ordering::Release);
         }
+    }
+
+    fn cancel_update_download(&self) {
+        if let Some(flag) = &self.update_download_cancel {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn spawn_update_check(&self, manual: bool) {
+        if self
+            .update_check_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard_flag = Arc::clone(&self.update_check_inflight);
+        let http = self.update_http_api.clone();
+        let event_tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint);
+        let _ = event_tx.send(AppEvent::UpdateCheckStarted { manual });
+        (repaint)();
+
+        tokio::spawn(run_update_check_task(
+            http,
+            guard_flag,
+            event_tx,
+            repaint,
+            manual,
+        ));
+    }
+
+    fn spawn_update_download(&mut self, release: crate::updater::UpdateReleaseInfo) {
+        if self
+            .update_download_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard_flag = Arc::clone(&self.update_download_inflight);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.update_download_cancel = Some(Arc::clone(&cancel_flag));
+        let http = self.update_http_dl.clone();
+        let event_tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint);
+        let target_version = release.version.clone();
+
+        emit_log(
+            &event_tx,
+            &repaint,
+            format!(
+                "[UPDATE] Downloading {} ({})...",
+                release.asset_name,
+                format_file_size(release.asset_size)
+            ),
+        );
+        let _ = event_tx.send(AppEvent::UpdateDownloadProgress {
+            downloaded: 0,
+            total: release.asset_size,
+        });
+        (repaint)();
+
+        tokio::spawn(async move {
+            let _guard = AtomicResetGuard(guard_flag);
+            let progress_tx = event_tx.clone();
+            let progress_repaint = Arc::clone(&repaint);
+            let res = crate::updater::download_and_verify_installer(
+                &http,
+                &release,
+                &cancel_flag,
+                move |downloaded, total| {
+                    let _ = progress_tx.send(AppEvent::UpdateDownloadProgress {
+                        downloaded,
+                        total,
+                    });
+                    (progress_repaint)();
+                },
+            )
+            .await;
+
+            match res {
+                Ok((installer_path, sha256_verified)) => {
+                    emit_log(
+                        &event_tx,
+                        &repaint,
+                        format!(
+                            "[UPDATE] Installer ready: {} (sha256_verified={sha256_verified})",
+                            installer_path.display()
+                        ),
+                    );
+                    let _ = event_tx.send(AppEvent::UpdateReadyToInstall {
+                        installer_path,
+                        version: target_version,
+                        sha256_verified,
+                    });
+                }
+                Err(error) => {
+                    emit_log(
+                        &event_tx,
+                        &repaint,
+                        format!("[UPDATE] Download failed: {error}"),
+                    );
+                    let _ = event_tx.send(AppEvent::UpdateDownloadFailed { error });
+                }
+            }
+            (repaint)();
+        });
     }
 
     fn update_call_bridge_init(&mut self) {
@@ -1972,6 +2146,11 @@ async fn worker_main(
         call_bridge,
         active_call: ActiveCallTracker::default(),
         call_signal_tx,
+        update_http_api: crate::updater::build_update_http_client(Duration::from_secs(15)),
+        update_http_dl: crate::updater::build_update_http_client(Duration::from_secs(300)),
+        update_check_inflight: Arc::new(AtomicBool::new(false)),
+        update_download_inflight: Arc::new(AtomicBool::new(false)),
+        update_download_cancel: None,
     };
 
     ctx.log(format!(
@@ -2018,8 +2197,31 @@ async fn worker_main(
         start_qr_flow(&mut ctx, &internal_tx).await;
     }
 
+    // Automatic GitHub Release update check (~2s after startup, then every 6 hours).
+    {
+        let boot_http = ctx.update_http_api.clone();
+        let boot_inflight = Arc::clone(&ctx.update_check_inflight);
+        let boot_etx = ctx.event_tx.clone();
+        let boot_repaint = Arc::clone(&ctx.repaint);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if boot_inflight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            run_update_check_task(boot_http, boot_inflight, boot_etx, boot_repaint, false).await;
+        });
+    }
+    let mut update_poll_interval = tokio::time::interval(Duration::from_secs(6 * 3600));
+    update_poll_interval.tick().await;
+
     loop {
         tokio::select! {
+            _ = update_poll_interval.tick() => {
+                ctx.spawn_update_check(false);
+            }
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     UiCommand::RefreshQr => {
@@ -2568,6 +2770,15 @@ async fn worker_main(
                     UiCommand::EndCall => {
                         handle_end_call(&mut ctx, &internal_tx, false).await;
                     }
+                    UiCommand::CheckForUpdates { manual } => {
+                        ctx.spawn_update_check(manual);
+                    }
+                    UiCommand::DownloadUpdate { release } => {
+                        ctx.spawn_update_download(*release);
+                    }
+                    UiCommand::CancelUpdateDownload => {
+                        ctx.cancel_update_download();
+                    }
                     UiCommand::Shutdown => {
                         handle_end_call(&mut ctx, &internal_tx, true).await;
                         ctx.active_call.clear();
@@ -2575,6 +2786,7 @@ async fn worker_main(
                         ctx.cancel_qr();
                         ctx.cancel_ws();
                         ctx.cancel_active_mobile_sync_flag();
+                        ctx.cancel_update_download();
                         ctx.call_bridge.shutdown_async().await;
                         break;
                     }

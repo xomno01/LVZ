@@ -343,6 +343,13 @@ pub enum UiCommand {
         callee_ids: Vec<String>,
     },
     EndCall,
+    CheckForUpdates {
+        manual: bool,
+    },
+    DownloadUpdate {
+        release: Box<crate::updater::UpdateReleaseInfo>,
+    },
+    CancelUpdateDownload,
     Shutdown,
     Logout,
 }
@@ -491,6 +498,33 @@ pub enum AppEvent {
         available: bool,
         in_call: bool,
         summary: String,
+    },
+    UpdateCheckStarted {
+        manual: bool,
+    },
+    UpdateAvailable {
+        release: Box<crate::updater::UpdateReleaseInfo>,
+        manual: bool,
+    },
+    UpdateUpToDate {
+        current_version: String,
+        manual: bool,
+    },
+    UpdateCheckFailed {
+        error: String,
+        manual: bool,
+    },
+    UpdateDownloadProgress {
+        downloaded: u64,
+        total: u64,
+    },
+    UpdateReadyToInstall {
+        installer_path: std::path::PathBuf,
+        version: String,
+        sha256_verified: bool,
+    },
+    UpdateDownloadFailed {
+        error: String,
     },
     WsStatusChanged(WsStatus),
     LoggedOut,
