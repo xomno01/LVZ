@@ -386,6 +386,7 @@ pub enum AppEvent {
     },
     ImageFailed {
         url: String,
+        reason: String,
     },
     FullImageReady {
         url: String,

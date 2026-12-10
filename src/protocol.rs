@@ -32,7 +32,8 @@ use crate::models::{
 use crate::storage::{canonical_conv_id, compare_zalo_msg_id, Storage};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
-use image::{imageops::FilterType, DynamicImage, ImageBuffer, ImageFormat, Luma};
+use image::{imageops::FilterType, DynamicImage, ImageBuffer, ImageDecoder, ImageFormat, Luma};
+use jxl_oxide::integration::JxlDecoder;
 use md5::{Digest, Md5};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use qrcode::{Color as QrColor, QrCode};
@@ -1794,7 +1795,10 @@ fn spawn_image_fetch(deps: &WorkerDeps, url: String, is_avatar: bool) {
             }
             Err(err) => {
                 emit_log(&event_tx, &repaint, format!("[IMG] Failed {clean}: {err}"));
-                let _ = event_tx.send(AppEvent::ImageFailed { url: clean.clone() });
+                let _ = event_tx.send(AppEvent::ImageFailed {
+                    url: clean.clone(),
+                    reason: err,
+                });
                 (repaint)();
             }
         }
@@ -1838,6 +1842,86 @@ fn jxl_fallback_candidates(u: &str) -> Vec<String> {
         cands.push(format!("{stem}.jpg{rest}"));
     }
     cands
+}
+
+fn jpg_to_jxl_fallback(u: &str) -> Option<String> {
+    let (base, rest) = match u.find(['?', '#']) {
+        Some(idx) => (&u[..idx], &u[idx..]),
+        None => (u, ""),
+    };
+    let lower = base.to_ascii_lowercase();
+    let stem = if lower.ends_with(".jpeg") {
+        &base[..base.len() - 5]
+    } else if lower.ends_with(".jpg") {
+        &base[..base.len() - 4]
+    } else {
+        return None;
+    };
+    let lower_stem = stem.to_ascii_lowercase();
+    let idx = lower_stem.find("/jpg/")?;
+    let mut out = String::with_capacity(base.len() + rest.len());
+    out.push_str(&stem[..idx]);
+    out.push_str("/jxl/");
+    out.push_str(&stem[idx + 5..]);
+    out.push_str(".jxl");
+    out.push_str(rest);
+    Some(out)
+}
+
+fn image_fetch_candidates(url: &str) -> Vec<String> {
+    let mut out = Vec::with_capacity(4);
+    let mut push_unique = |cand: String| {
+        if !cand.is_empty() && !out.iter().any(|existing| existing == &cand) {
+            out.push(cand);
+        }
+    };
+    if is_jxl_url(url) {
+        let mut jxl_cands = jxl_fallback_candidates(url).into_iter();
+        if let Some(first_jpg) = jxl_cands.next() {
+            push_unique(first_jpg);
+        }
+        push_unique(url.to_string());
+        for cand in jxl_cands {
+            push_unique(cand);
+        }
+    } else {
+        push_unique(url.to_string());
+        if let Some(jxl_u) = jpg_to_jxl_fallback(url) {
+            push_unique(jxl_u);
+        }
+    }
+    out
+}
+
+fn is_jxl_bytes(bytes: &[u8]) -> bool {
+    const JXL_CONTAINER_SIG: &[u8; 12] = b"\x00\x00\x00\x0CJXL \r\n\x87\n";
+    (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x0A)
+        || (bytes.len() >= 12 && &bytes[..12] == JXL_CONTAINER_SIG)
+}
+
+fn decode_jxl_bytes(bytes: &[u8]) -> Result<DynamicImage, String> {
+    let decoder = JxlDecoder::new(Cursor::new(bytes))
+        .map_err(|e| format!("jxl init err: {e}"))?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > 64_000_000 {
+        return Err(format!("jxl dimensions out of bounds: {w}x{h}"));
+    }
+    DynamicImage::from_decoder(decoder).map_err(|e| format!("jxl decode err: {e}"))
+}
+
+fn decode_image_bytes(bytes: &[u8]) -> Result<DynamicImage, String> {
+    if is_jxl_bytes(bytes) {
+        return decode_jxl_bytes(bytes);
+    }
+    match image::load_from_memory(bytes) {
+        Ok(img) => Ok(img),
+        Err(img_err) => decode_jxl_bytes(bytes).map_err(|_| format!("img decode err: {img_err}")),
+    }
+}
+
+fn is_not_found_img_err(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("http 404") || low.contains("http 410")
 }
 
 async fn fetch_image_bytes(
@@ -1885,45 +1969,42 @@ async fn fetch_and_decode_image(
     url: &str,
 ) -> Result<DynamicImage, String> {
     const MAX_IMG_BYTES: usize = 15 * 1024 * 1024;
-    let jxl_cands = jxl_fallback_candidates(url);
-    if !jxl_cands.is_empty() {
-        let mut last_err = "jxl fallback failed".to_string();
-        for cand_url in &jxl_cands {
-            match fetch_image_bytes(http, cand_url, MAX_IMG_BYTES).await {
-                Ok(cand_bytes) => {
-                    match tokio::task::spawn_blocking(move || {
-                        image::load_from_memory(&cand_bytes)
-                            .map_err(|e| format!("img decode err: {e}"))
-                    })
-                    .await
-                    {
-                        Ok(Ok(img)) => return Ok(img),
-                        Ok(Err(e)) => last_err = e,
-                        Err(e) => last_err = format!("img decode join: {e}"),
+    let candidates = image_fetch_candidates(url);
+    let mut non_404_err: Option<String> = None;
+    let mut last_404_err: Option<String> = None;
+
+    for cand_url in &candidates {
+        match fetch_image_bytes(http, cand_url, MAX_IMG_BYTES).await {
+            Ok(bytes) => {
+                match tokio::task::spawn_blocking(move || decode_image_bytes(&bytes)).await {
+                    Ok(Ok(img)) => return Ok(img),
+                    Ok(Err(e)) => {
+                        if non_404_err.is_none() {
+                            non_404_err = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        if non_404_err.is_none() {
+                            non_404_err = Some(format!("img decode join: {e}"));
+                        }
                     }
                 }
-                Err(e) => last_err = e,
+            }
+            Err(e) => {
+                if is_not_found_img_err(&e) {
+                    if last_404_err.is_none() {
+                        last_404_err = Some(e);
+                    }
+                } else if non_404_err.is_none() {
+                    non_404_err = Some(e);
+                }
             }
         }
-        // Last resort: attempt raw URL in case CDN serves JPEG/WebP directly under a .jxl path.
-        if let Ok(raw_bytes) = fetch_image_bytes(http, url, MAX_IMG_BYTES).await {
-            if let Ok(Ok(img)) = tokio::task::spawn_blocking(move || {
-                image::load_from_memory(&raw_bytes).map_err(|e| format!("img decode err: {e}"))
-            })
-            .await
-            {
-                return Ok(img);
-            }
-        }
-        return Err(last_err);
     }
 
-    let bytes = fetch_image_bytes(http, url, MAX_IMG_BYTES).await?;
-    tokio::task::spawn_blocking(move || {
-        image::load_from_memory(&bytes).map_err(|e| format!("img decode err: {e}"))
-    })
-    .await
-    .map_err(|e| format!("img decode join: {e}"))?
+    Err(non_404_err
+        .or(last_404_err)
+        .unwrap_or_else(|| "img fetch failed".to_string()))
 }
 
 fn spawn_full_image_fetch(deps: &WorkerDeps, url: String) {
@@ -10395,5 +10476,86 @@ mod tests {
         assert_eq!(grp_msg.conv_id, "g999888777666");
         assert_eq!(grp_msg.sender_id, "1000000000000000003");
         assert!(!grp_msg.is_self);
+    }
+
+    #[test]
+    fn jxl_magic_detection_and_bidirectional_candidates_cover_cdn_variants() {
+        assert!(is_jxl_bytes(&[0xFF, 0x0A, 0x30, 0x54]));
+        assert!(is_jxl_bytes(b"\x00\x00\x00\x0CJXL \r\n\x87\nrest"));
+        assert!(!is_jxl_bytes(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(!is_jxl_bytes(&[0xFF]));
+
+        assert_eq!(
+            jpg_to_jxl_fallback("https://photo-stal-2.zdn.vn/gr/jpg/hash1/tok.jpg?w=480"),
+            Some("https://photo-stal-2.zdn.vn/gr/jxl/hash1/tok.jxl?w=480".to_string())
+        );
+        assert_eq!(
+            jpg_to_jxl_fallback("https://photo-stal-2.zdn.vn/gr/hash1/tok.jpg"),
+            None
+        );
+
+        assert_eq!(
+            image_fetch_candidates("https://photo-stal-2.zdn.vn/gr/jxl/h/tok.jxl?v=1"),
+            vec![
+                "https://photo-stal-2.zdn.vn/gr/jpg/h/tok.jpg?v=1".to_string(),
+                "https://photo-stal-2.zdn.vn/gr/jxl/h/tok.jxl?v=1".to_string(),
+                "https://photo-stal-2.zdn.vn/gr/h/tok.jpg?v=1".to_string(),
+            ]
+        );
+        assert_eq!(
+            image_fetch_candidates("https://photo-stal-2.zdn.vn/gr/jpg/h/tok.jpg"),
+            vec![
+                "https://photo-stal-2.zdn.vn/gr/jpg/h/tok.jpg".to_string(),
+                "https://photo-stal-2.zdn.vn/gr/jxl/h/tok.jxl".to_string(),
+            ]
+        );
+        assert_eq!(
+            image_fetch_candidates("https://cdn.example/img.png"),
+            vec!["https://cdn.example/img.png".to_string()]
+        );
+    }
+
+    #[test]
+    fn decode_image_bytes_handles_png_and_minimal_jxl_codestream() {
+        let mut png_bytes = Vec::new();
+        let img = DynamicImage::ImageRgba8(ImageBuffer::from_pixel(
+            2,
+            2,
+            image::Rgba([12, 34, 56, 255]),
+        ));
+        img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .unwrap();
+        let decoded_png = decode_image_bytes(&png_bytes).expect("png decode succeeds");
+        assert_eq!(decoded_png.width(), 2);
+        assert_eq!(decoded_png.height(), 2);
+
+        const MINIMAL_JXL: &[u8] = &[
+            0xff, 0x0a, 0x30, 0x54, 0x10, 0x09, 0x08, 0x06, 0x01, 0x00, 0x78, 0x00, 0x4b, 0x38,
+            0x41, 0x3c, 0xb6, 0x3a, 0x51, 0xfe, 0x00, 0x47, 0x1e, 0xa0, 0x85, 0xb8, 0x27, 0x1a,
+            0x48, 0x45, 0x84, 0x1b, 0x71, 0x4f, 0xa8, 0x3e, 0x8e, 0x30, 0x03, 0x92, 0x84, 0x01,
+        ];
+        let decoded_jxl = decode_image_bytes(MINIMAL_JXL).expect("jxl codestream decode succeeds");
+        assert!(decoded_jxl.width() > 0 && decoded_jxl.height() > 0);
+    }
+
+    #[ignore]
+    #[test]
+    fn probe_jxl_dir_from_env() {
+        let Some(dir) = std::env::var_os("LVZ_PROBE_JXL_DIR").filter(|v| !v.is_empty()) else {
+            return;
+        };
+        let mut count = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("read LVZ_PROBE_JXL_DIR") {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let bytes = std::fs::read(&path).expect("read sample");
+                let img = decode_image_bytes(&bytes)
+                    .unwrap_or_else(|e| panic!("decode failed for {}: {e}", path.display()));
+                assert!(img.width() > 0 && img.height() > 0);
+                println!("DECODED_SAMPLE {}: {}x{}", path.file_name().unwrap().to_string_lossy(), img.width(), img.height());
+                count += 1;
+            }
+        }
+        assert!(count > 0, "no files found in LVZ_PROBE_JXL_DIR");
     }
 }

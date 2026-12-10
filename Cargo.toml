@@ -1,6 +1,6 @@
 [package]
 name = "zalo-native"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2021"
 description = "LVZ — Ultra-lightweight native Rust Zalo PC client (Zero Electron, Zero Chromium, Zero WebView)"
 
@@ -29,6 +29,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+jxl-oxide = { version = "0.12", default-features = false, features = ["image"] }
 qrcode = { version = "0.14", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

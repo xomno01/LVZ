@@ -405,6 +405,7 @@ pub struct ZaloNativeApp {
     media_order: VecDeque<String>,
     requested_images: HashSet<String>,
     failed_images: HashSet<String>,
+    failed_image_reasons: HashMap<String, String>,
     lvz_logo_frames: Vec<TextureHandle>,
     anim_start: Instant,
 
@@ -533,6 +534,7 @@ impl ZaloNativeApp {
             media_order: VecDeque::new(),
             requested_images: HashSet::new(),
             failed_images: HashSet::new(),
+            failed_image_reasons: HashMap::new(),
             lvz_logo_frames,
             anim_start: Instant::now(),
             font_state,
@@ -634,6 +636,28 @@ impl ZaloNativeApp {
                 url: clean.to_string(),
                 is_avatar,
             });
+        }
+    }
+
+    fn retry_failed_media(&mut self, thumb_url: &str, file_url: &str, is_video: bool) {
+        let mut cands: Vec<&str> = Vec::with_capacity(2);
+        for raw in [thumb_url.trim(), file_url.trim()] {
+            if raw.starts_with("https://") || raw.starts_with("http://") {
+                self.failed_images.remove(raw);
+                self.failed_image_reasons.remove(raw);
+                self.requested_images.remove(&format!("m:{raw}"));
+                if (!is_video || cands.is_empty()) && !cands.contains(&raw) {
+                    cands.push(raw);
+                }
+            }
+        }
+        let chosen = cands
+            .iter()
+            .copied()
+            .find(|u| !is_jxl_url(u))
+            .or_else(|| cands.first().copied());
+        if let Some(u) = chosen {
+            self.request_image_once(u, false);
         }
     }
 
@@ -880,6 +904,7 @@ impl ZaloNativeApp {
                 } => {
                     let color_img = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
                     self.failed_images.remove(&url);
+                    self.failed_image_reasons.remove(&url);
                     if is_avatar {
                         let tex = ctx.load_texture(
                             format!("avt:{url}"),
@@ -911,7 +936,8 @@ impl ZaloNativeApp {
                         }
                     }
                 }
-                AppEvent::ImageFailed { url } => {
+                AppEvent::ImageFailed { url, reason } => {
+                    self.failed_image_reasons.insert(url.clone(), reason);
                     self.failed_images.insert(url);
                 }
                 AppEvent::FullImageReady {
@@ -1118,6 +1144,7 @@ impl ZaloNativeApp {
                     self.sticker_packs.clear();
                     self.sticker_packs_loading.clear();
                     self.failed_images.clear();
+                    self.failed_image_reasons.clear();
                     self.history_loading_conv = None;
                     self.history_notes.clear();
                     self.lightbox = None;
@@ -1331,6 +1358,19 @@ impl ZaloNativeApp {
     fn load_active_info_tab(&mut self, conv: &Conversation, sync_server: bool) {
         if !conv.is_group && self.info_tab == ConvInfoTab::Members {
             self.info_tab = ConvInfoTab::PhotoVideo;
+        }
+        if sync_server && self.info_tab == ConvInfoTab::PhotoVideo {
+            if let Some(cached) = self.conv_media_cache.get(&(conv.id.clone(), ConvMediaKind::PhotoVideo)) {
+                for it in cached {
+                    for u in [it.thumb_url.trim(), it.file_url.trim()] {
+                        if !u.is_empty() {
+                            self.failed_images.remove(u);
+                            self.failed_image_reasons.remove(u);
+                            self.requested_images.remove(&format!("m:{u}"));
+                        }
+                    }
+                }
+            }
         }
         match self.info_tab {
             ConvInfoTab::PhotoVideo => {
@@ -2118,6 +2158,7 @@ impl ZaloNativeApp {
 
         // 4. Right Active Chat Pane
         let mut to_fetch_media: Vec<String> = Vec::new();
+        let mut retry_media_items: Vec<(String, String, bool)> = Vec::new();
         let mut pending_reply: Option<ChatMessage> = None;
         let mut pending_reaction: Option<(ChatMessage, &'static str, i32)> = None;
         let mut pending_undo: Option<ChatMessage> = None;
@@ -2644,10 +2685,17 @@ impl ZaloNativeApp {
                                                                     selected_hit,
                                                                     &self.media_textures,
                                                                     &self.failed_images,
+                                                                    &self.failed_image_reasons,
                                                                     &t,
                                                                     &mut to_fetch_media,
                                                                 );
-                                                                if ev.open_preview {
+                                                                if ev.retry_media {
+                                                                    retry_media_items.push((
+                                                                        hit.thumb_url.clone(),
+                                                                        hit.file_url.clone(),
+                                                                        hit.msg_type.contains("video"),
+                                                                    ));
+                                                                } else if ev.open_preview {
                                                                     self.chat_search_index = idx;
                                                                     if hit.msg_type.contains("video") {
                                                                         let u = if !hit.file_url.is_empty() {
@@ -2710,10 +2758,12 @@ impl ZaloNativeApp {
                                                                     selected_hit,
                                                                     &self.media_textures,
                                                                     &self.failed_images,
+                                                                    &self.failed_image_reasons,
                                                                     &t,
                                                                     &mut to_fetch_media,
                                                                 );
                                                                 if t_resp.clicked() {
+                                                                    let has_thumb = !best_preview_thumb_url(hit, &self.failed_images).is_empty();
                                                                     if hit.msg_type.contains("video") {
                                                                         let u = if !hit.file_url.is_empty() {
                                                                             &hit.file_url
@@ -2723,6 +2773,12 @@ impl ZaloNativeApp {
                                                                         if u.starts_with("http") {
                                                                             let _ = webbrowser::open(u);
                                                                         }
+                                                                    } else if !has_thumb && item_failure_reason(hit, &self.failed_image_reasons).is_some() {
+                                                                        retry_media_items.push((
+                                                                            hit.thumb_url.clone(),
+                                                                            hit.file_url.clone(),
+                                                                            false,
+                                                                        ));
                                                                     } else {
                                                                         open_search_lightbox = Some((
                                                                             hit.thumb_url.clone(),
@@ -2888,11 +2944,17 @@ impl ZaloNativeApp {
                         });
                     }
                     for m in visible_msgs {
-                        if !m.thumb_url.is_empty()
-                            && !self.media_textures.contains_key(&m.thumb_url)
+                        let fetch_u = if is_visual_media_msg(m) {
+                            best_preview_thumb_url(m, &self.failed_images).to_string()
+                        } else if !m.thumb_url.is_empty()
                             && !self.failed_images.contains(&m.thumb_url)
                         {
-                            to_fetch_media.push(m.thumb_url.clone());
+                            m.thumb_url.clone()
+                        } else {
+                            String::new()
+                        };
+                        if !fetch_u.is_empty() && !self.media_textures.contains_key(&fetch_u) {
+                            to_fetch_media.push(fetch_u);
                         }
                         let is_highlighted = self
                             .highlighted_msg
@@ -2913,6 +2975,7 @@ impl ZaloNativeApp {
                             &mut open_lightbox_target,
                             &mut open_map_target,
                             &mut to_fetch_media,
+                            &mut retry_media_items,
                         );
                         if self.jump_target_msg_id.as_deref() == Some(m.msg_id.as_str()) {
                             ui.scroll_to_rect(bubble_rect, Some(Align::Center));
@@ -3434,6 +3497,9 @@ impl ZaloNativeApp {
 
         for u in to_fetch_media {
             self.request_image_once(&u, false);
+        }
+        for (tu, fu, is_vid) in retry_media_items {
+            self.retry_failed_media(&tu, &fu, is_vid);
         }
     }
 
@@ -4077,6 +4143,7 @@ impl ZaloNativeApp {
         open_lightbox: &mut Option<(String, String)>,
         open_map: &mut Option<MapCoords>,
         to_fetch_media: &mut Vec<String>,
+        retry_media: &mut Vec<(String, String, bool)>,
     ) -> Rect {
         let (bubble_bg, bubble_border, content_color, meta_color) = if m.is_self {
             (
@@ -4472,11 +4539,14 @@ impl ZaloNativeApp {
                                 m.msg_type.as_str(),
                                 "chat.photo" | "chat.doodle" | "chat.gif"
                             );
+                            let preview_u = if is_photo_msg {
+                                best_preview_thumb_url(m, &self.failed_images)
+                            } else {
+                                m.thumb_url.as_str()
+                            };
                             let mut hide_default_photo_label = false;
-                            if !m.thumb_url.is_empty() {
-                                if let Some((tex, sz)) =
-                                    self.media_textures.get(&m.thumb_url).cloned()
-                                {
+                            if !preview_u.is_empty() {
+                                if let Some((tex, sz)) = self.media_textures.get(preview_u).cloned() {
                                     let max_w = 240.0_f32;
                                     let scale = (max_w / sz.x.max(1.0)).min(1.0);
                                     let img_w = ui.add(
@@ -4497,7 +4567,7 @@ impl ZaloNativeApp {
                                     if m.msg_type == "chat.photo" && m.content == "[Hình ảnh]" {
                                         hide_default_photo_label = true;
                                     }
-                                } else if self.failed_images.contains(&m.thumb_url) {
+                                } else if self.failed_images.contains(preview_u) {
                                     ui.label(
                                         RichText::new("[Không tải được ảnh xem trước]")
                                             .size(11.5)
@@ -4509,6 +4579,37 @@ impl ZaloNativeApp {
                                             .size(11.5)
                                             .color(meta_color),
                                     );
+                                }
+                            } else if !m.thumb_url.is_empty() || (is_photo_msg && !m.file_url.is_empty()) {
+                                let fail_reason = item_failure_reason(m, &self.failed_image_reasons);
+                                let is_expired = fail_reason
+                                    .is_some_and(|r| classify_image_failure(r) == ImageFailKind::Expired);
+                                let label = if is_expired {
+                                    "[Ảnh đã hết hạn trên máy chủ Zalo]"
+                                } else {
+                                    "[Lỗi tải ảnh — bấm thử lại]"
+                                };
+                                let retry_resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(label).size(11.5).color(meta_color),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_text(if let Some(r) = fail_reason {
+                                        format!("{r} • Bấm để thử tải lại")
+                                    } else {
+                                        "Bấm để thử tải lại".to_string()
+                                    });
+                                if retry_resp.clicked() {
+                                    retry_media.push((
+                                        m.thumb_url.clone(),
+                                        m.file_url.clone(),
+                                        false,
+                                    ));
+                                }
+                                if m.msg_type == "chat.photo" && m.content == "[Hình ảnh]" {
+                                    hide_default_photo_label = true;
                                 }
                             }
                             if !hide_default_photo_label && !m.content.is_empty() {
@@ -4838,6 +4939,7 @@ impl ZaloNativeApp {
         let mut close_panel = false;
         let mut queue_avatars: Vec<String> = Vec::new();
         let mut queue_media: Vec<String> = Vec::new();
+        let mut retry_media: Vec<(String, String, bool)> = Vec::new();
         let mut open_lightbox_items: Option<(Vec<ChatMessage>, String, String)> = None;
         let mut open_map_coords: Option<MapCoords> = None;
         let mut jump_target: Option<(String, String, i64)> = None;
@@ -5172,13 +5274,31 @@ impl ZaloNativeApp {
                                                     false,
                                                     &self.media_textures,
                                                     &self.failed_images,
+                                                    &self.failed_image_reasons,
                                                     &t,
                                                     &mut queue_media,
                                                 );
+                                                let thumb_u = best_preview_thumb_url(item, &self.failed_images);
+                                                let is_vid = item.msg_type.contains("video");
+                                                let is_failed = !is_vid && thumb_u.is_empty();
+                                                let fail_reason = if is_failed {
+                                                    item_failure_reason(item, &self.failed_image_reasons)
+                                                } else {
+                                                    None
+                                                };
+                                                let is_expired = fail_reason.is_some_and(|r| {
+                                                    classify_image_failure(r) == ImageFailKind::Expired
+                                                });
                                                 let mut ctx_open = false;
+                                                let mut ctx_retry = false;
                                                 let mut ctx_jump = false;
                                                 resp.context_menu(|ui| {
-                                                    if ui.button("Xem ảnh phóng to").clicked() {
+                                                    if is_failed && fail_reason.is_some() {
+                                                        if ui.button("Thử tải lại ảnh").clicked() {
+                                                            ctx_retry = true;
+                                                            ui.close_menu();
+                                                        }
+                                                    } else if ui.button("Xem ảnh phóng to").clicked() {
                                                         ctx_open = true;
                                                         ui.close_menu();
                                                     }
@@ -5190,8 +5310,14 @@ impl ZaloNativeApp {
                                                         ui.close_menu();
                                                     }
                                                 });
-                                                if resp.clicked() || ctx_open {
-                                                    if item.msg_type.contains("video") {
+                                                if ctx_retry || (resp.clicked() && is_failed && fail_reason.is_some()) {
+                                                    retry_media.push((
+                                                        item.thumb_url.clone(),
+                                                        item.file_url.clone(),
+                                                        false,
+                                                    ));
+                                                } else if resp.clicked() || ctx_open {
+                                                    if is_vid {
                                                         let u = if !item.file_url.is_empty() {
                                                             &item.file_url
                                                         } else {
@@ -5213,6 +5339,24 @@ impl ZaloNativeApp {
                                                         item.msg_id.clone(),
                                                         item.timestamp_ms,
                                                     ));
+                                                } else if is_failed {
+                                                    let tip = if is_expired {
+                                                        format!(
+                                                            "{} • Ảnh đã hết hạn trên máy chủ Zalo (HTTP 404) và chưa được lưu đệm cục bộ • Nhấp để thử lại",
+                                                            format_search_ts(item.timestamp_ms)
+                                                        )
+                                                    } else if let Some(r) = fail_reason {
+                                                        format!(
+                                                            "{} • Lỗi tải ảnh: {r} • Nhấp để thử tải lại",
+                                                            format_search_ts(item.timestamp_ms)
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "{} • Không có đường dẫn ảnh hợp lệ",
+                                                            format_search_ts(item.timestamp_ms)
+                                                        )
+                                                    };
+                                                    resp.on_hover_text(tip);
                                                 } else {
                                                     resp.on_hover_text(format!(
                                                         "{} • {}",
@@ -5357,6 +5501,9 @@ impl ZaloNativeApp {
         for u in queue_media {
             self.request_image_once(&u, false);
         }
+        for (tu, fu, is_vid) in retry_media {
+            self.retry_failed_media(&tu, &fu, is_vid);
+        }
         if close_panel {
             self.show_info_panel = false;
         }
@@ -5390,6 +5537,7 @@ impl ZaloNativeApp {
         let mut jump_hit: Option<SearchHit> = None;
         let mut open_lightbox_global: Option<(String, String)> = None;
         let mut queue_media: Vec<String> = Vec::new();
+        let mut retry_media: Vec<(String, String, bool)> = Vec::new();
         let mut open_conv_id: Option<String> = None;
         let mut open_dm: Option<PhoneLookupUser> = None;
 
@@ -5646,10 +5794,17 @@ impl ZaloNativeApp {
                                             false,
                                             &self.media_textures,
                                             &self.failed_images,
+                                            &self.failed_image_reasons,
                                             &t,
                                             &mut queue_media,
                                         );
-                                        if ev.open_preview {
+                                        if ev.retry_media {
+                                            retry_media.push((
+                                                hit.msg.thumb_url.clone(),
+                                                hit.msg.file_url.clone(),
+                                                hit.msg.msg_type.contains("video"),
+                                            ));
+                                        } else if ev.open_preview {
                                             if hit.msg.msg_type.contains("video") {
                                                 let u = if !hit.msg.file_url.is_empty() {
                                                     &hit.msg.file_url
@@ -5698,10 +5853,12 @@ impl ZaloNativeApp {
                                                     false,
                                                     &self.media_textures,
                                                     &self.failed_images,
+                                                    &self.failed_image_reasons,
                                                     &t,
                                                     &mut queue_media,
                                                 );
                                                 if t_resp.clicked() {
+                                                    let has_thumb = !best_preview_thumb_url(&hit.msg, &self.failed_images).is_empty();
                                                     if hit.msg.msg_type.contains("video") {
                                                         let u = if !hit.msg.file_url.is_empty() {
                                                             &hit.msg.file_url
@@ -5711,6 +5868,12 @@ impl ZaloNativeApp {
                                                         if u.starts_with("http") {
                                                             let _ = webbrowser::open(u);
                                                         }
+                                                    } else if !has_thumb && item_failure_reason(&hit.msg, &self.failed_image_reasons).is_some() {
+                                                        retry_media.push((
+                                                            hit.msg.thumb_url.clone(),
+                                                            hit.msg.file_url.clone(),
+                                                            false,
+                                                        ));
                                                     } else {
                                                         open_lightbox_global = Some((
                                                             hit.msg.thumb_url.clone(),
@@ -5793,6 +5956,9 @@ impl ZaloNativeApp {
         self.show_global_search = open;
         for u in queue_media {
             self.request_image_once(&u, false);
+        }
+        for (tu, fu, is_vid) in retry_media {
+            self.retry_failed_media(&tu, &fu, is_vid);
         }
         if let Some((thumb_u, file_u)) = open_lightbox_global {
             let items: Vec<ChatMessage> = self.global_search_hits.iter().map(|h| h.msg.clone()).collect();
@@ -7426,6 +7592,47 @@ fn cover_uv_rect(tex_size: Vec2, target_size: Vec2) -> Rect {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ImageFailKind {
+    Expired,
+    TransientError,
+}
+
+fn classify_image_failure(reason: &str) -> ImageFailKind {
+    let low = reason.to_ascii_lowercase();
+    if low.contains("http 404")
+        || low.contains("http 410")
+        || low.contains("404 not found")
+        || low.contains("410 gone")
+        || low.contains("failed to lookup")
+        || low.contains("dns error")
+        || low.contains("no such host")
+    {
+        ImageFailKind::Expired
+    } else {
+        ImageFailKind::TransientError
+    }
+}
+
+fn item_failure_reason<'a>(
+    item: &ChatMessage,
+    failed_reasons: &'a HashMap<String, String>,
+) -> Option<&'a str> {
+    let thumb = item.thumb_url.trim();
+    if !thumb.is_empty() {
+        if let Some(reason) = failed_reasons.get(thumb) {
+            return Some(reason.as_str());
+        }
+    }
+    let file = item.file_url.trim();
+    if !file.is_empty() {
+        if let Some(reason) = failed_reasons.get(file) {
+            return Some(reason.as_str());
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_media_thumb_box(
     ui: &mut egui::Ui,
@@ -7434,6 +7641,7 @@ fn paint_media_thumb_box(
     selected_border: bool,
     media_textures: &HashMap<String, (TextureHandle, Vec2)>,
     failed_images: &HashSet<String>,
+    failed_reasons: &HashMap<String, String>,
     t: &ThemeSpec,
     queue_media: &mut Vec<String>,
 ) {
@@ -7453,7 +7661,11 @@ fn paint_media_thumb_box(
         let placeholder = if item.msg_type.contains("video") {
             "▶ Video"
         } else if thumb_u.is_empty() {
-            "Ảnh lỗi"
+            match item_failure_reason(item, failed_reasons).map(classify_image_failure) {
+                Some(ImageFailKind::Expired) => "Hết hạn",
+                Some(ImageFailKind::TransientError) => "Lỗi tải",
+                None => "Ảnh lỗi",
+            }
         } else {
             "Đang tải..."
         };
@@ -7491,6 +7703,7 @@ fn paint_media_thumb_box(
 
 struct MediaCardAction {
     open_preview: bool,
+    retry_media: bool,
     jump_msg: bool,
 }
 
@@ -7503,11 +7716,13 @@ fn render_media_search_card(
     selected: bool,
     media_textures: &HashMap<String, (TextureHandle, Vec2)>,
     failed_images: &HashSet<String>,
+    failed_reasons: &HashMap<String, String>,
     t: &ThemeSpec,
     queue_media: &mut Vec<String>,
 ) -> MediaCardAction {
     let mut act = MediaCardAction {
         open_preview: false,
+        retry_media: false,
         jump_msg: false,
     };
     let inner_w = (card_w - 8.0).max(60.0);
@@ -7517,6 +7732,13 @@ fn render_media_search_card(
     } else {
         Stroke::new(1.0_f32, t.border)
     };
+    let thumb_u = best_preview_thumb_url(msg, failed_images);
+    let fail_reason = if !msg.msg_type.contains("video") && thumb_u.is_empty() {
+        item_failure_reason(msg, failed_reasons)
+    } else {
+        None
+    };
+    let is_failed_thumb = fail_reason.is_some();
     let slot = ui.painter().add(Shape::Noop);
     let card_resp = Frame::new()
         .fill(Color32::TRANSPARENT)
@@ -7533,11 +7755,17 @@ fn render_media_search_card(
                 selected,
                 media_textures,
                 failed_images,
+                failed_reasons,
                 t,
                 queue_media,
             );
             resp.context_menu(|ui| {
-                if ui.button("Xem ảnh phóng to").clicked() {
+                if is_failed_thumb {
+                    if ui.button("Thử tải lại ảnh").clicked() {
+                        act.retry_media = true;
+                        ui.close_menu();
+                    }
+                } else if ui.button("Xem ảnh phóng to").clicked() {
                     act.open_preview = true;
                     ui.close_menu();
                 }
@@ -7550,7 +7778,25 @@ fn render_media_search_card(
                 }
             });
             if resp.clicked() {
-                act.open_preview = true;
+                if is_failed_thumb {
+                    act.retry_media = true;
+                } else {
+                    act.open_preview = true;
+                }
+            } else if is_failed_thumb {
+                let reason = fail_reason.unwrap_or("Không tải được ảnh");
+                let tip = if classify_image_failure(reason) == ImageFailKind::Expired {
+                    format!(
+                        "{title}\n{} • Ảnh đã hết hạn trên máy chủ Zalo (HTTP 404) • Nhấp để thử lại",
+                        format_search_ts(msg.timestamp_ms)
+                    )
+                } else {
+                    format!(
+                        "{title}\n{} • Lỗi tải ảnh: {reason} • Nhấp để thử tải lại",
+                        format_search_ts(msg.timestamp_ms)
+                    )
+                };
+                resp.on_hover_text(tip);
             } else {
                 resp.on_hover_text(format!(
                     "{}\n{} • Nhấp để phóng to, chuột phải để nhảy tới tin",
@@ -8926,6 +9172,30 @@ mod tests {
         assert!(out.contains('/'), "expected date slash in historical timestamp: {out}");
         assert!(out.contains(':'), "expected time colon in timestamp: {out}");
         assert_eq!(format_search_ts(0), "");
+    }
+
+    #[test]
+    fn classify_image_failure_distinguishes_expired_and_transient() {
+        assert_eq!(
+            classify_image_failure("img HTTP 404 Not Found"),
+            ImageFailKind::Expired
+        );
+        assert_eq!(
+            classify_image_failure("img HTTP 410 Gone"),
+            ImageFailKind::Expired
+        );
+        assert_eq!(
+            classify_image_failure("img http err: error sending request for url (https://f101-pmc.example/x.jxl): dns error: failed to lookup address information"),
+            ImageFailKind::Expired
+        );
+        assert_eq!(
+            classify_image_failure("img http err: operation timed out"),
+            ImageFailKind::TransientError
+        );
+        assert_eq!(
+            classify_image_failure("jxl decode err: corrupt bitstream"),
+            ImageFailKind::TransientError
+        );
     }
 
     #[test]
