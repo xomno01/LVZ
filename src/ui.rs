@@ -216,26 +216,43 @@ struct LightboxTex {
 
 #[derive(Clone)]
 struct LightboxItem {
+    conv_id: String,
     msg_id: String,
     thumb_url: String,
     file_url: String,
     title: String,
+    failed_urls: HashSet<String>,
 }
 
 impl LightboxItem {
-    fn best_url(&self, failed: &HashSet<String>) -> &str {
+    fn has_any_http_url(&self) -> bool {
+        is_safe_http_url(self.file_url.trim()) || is_safe_http_url(self.thumb_url.trim())
+    }
+
+    fn best_url(
+        &self,
+        failed: &HashSet<String>,
+        media_textures: &HashMap<String, (TextureHandle, Vec2)>,
+    ) -> &str {
         let file = self.file_url.trim();
         let thumb = self.thumb_url.trim();
-        if is_safe_http_url(file) && !failed.contains(file) {
+        let is_failed = |u: &str| failed.contains(u) || self.failed_urls.contains(u);
+        if is_safe_http_url(file) && !is_failed(file) {
             return file;
         }
-        if is_safe_http_url(thumb) && !failed.contains(thumb) {
+        if is_safe_http_url(thumb) && !is_failed(thumb) {
             return thumb;
         }
-        if is_safe_http_url(file) {
+        if is_local_media_url(thumb) && media_textures.contains_key(thumb) {
+            return thumb;
+        }
+        if is_local_media_url(file) && media_textures.contains_key(file) {
             return file;
         }
-        if is_safe_http_url(thumb) {
+        if is_safe_http_url(file) && !self.failed_urls.contains(file) {
+            return file;
+        }
+        if is_safe_http_url(thumb) && !self.failed_urls.contains(thumb) {
             return thumb;
         }
         ""
@@ -253,7 +270,10 @@ impl LightboxItem {
             thumb
         } else if failed == thumb {
             file
-        } else if is_safe_http_url(thumb) && !tried.contains(thumb) {
+        } else if is_safe_http_url(thumb)
+            && !tried.contains(thumb)
+            && !self.failed_urls.contains(thumb)
+        {
             thumb
         } else {
             file
@@ -262,6 +282,7 @@ impl LightboxItem {
             && candidate != failed
             && is_safe_http_url(candidate)
             && !tried.contains(candidate)
+            && !self.failed_urls.contains(candidate)
         {
             Some(candidate.to_string())
         } else {
@@ -292,6 +313,15 @@ struct ImageLightboxState {
     status_note: Option<String>,
     wheel_accum: f32,
     last_wheel_zoom: Option<Instant>,
+    took_focus: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_top_bar_rect: Rect,
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_view_rect: Rect,
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_img_rect: Option<Rect>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    last_card_rect: Option<Rect>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -463,13 +493,23 @@ fn is_osm_tile_url(url: &str) -> bool {
 }
 
 fn is_photo_msg_type(msg_type: &str) -> bool {
-    matches!(msg_type, "chat.photo" | "photo" | "chat.doodle" | "chat.gif")
-        || msg_type.starts_with("chat.photo.")
+    let mt = msg_type.trim().to_ascii_lowercase();
+    matches!(mt.as_str(), "chat.photo" | "photo" | "chat.doodle" | "chat.gif")
+        || mt.starts_with("chat.photo.")
+}
+
+fn is_video_msg_type(msg_type: &str) -> bool {
+    let mt = msg_type.trim().to_ascii_lowercase();
+    matches!(
+        mt.as_str(),
+        "chat.video" | "video" | "chat.video.msg" | "chat.video.live.msg"
+    ) || mt.starts_with("chat.video.")
 }
 
 fn message_media_kinds(m: &ChatMessage) -> Vec<ConvMediaKind> {
     let mut kinds = Vec::new();
-    if is_visual_media_msg(m) || m.msg_type.contains("video") || m.msg_type.contains("photo") {
+    let mt_low = m.msg_type.trim().to_ascii_lowercase();
+    if is_visual_media_msg(m) || mt_low.contains("video") || mt_low.contains("photo") {
         kinds.push(ConvMediaKind::PhotoVideo);
     }
     if m.msg_type == "share.file"
@@ -927,7 +967,7 @@ impl ZaloNativeApp {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (picker_tx, picker_rx) = std::sync::mpsc::channel();
         let app = Self {
-            worker: WorkerHandle { tx: cmd_tx },
+            worker: WorkerHandle::new_for_test(cmd_tx),
             event_rx,
             picker_tx,
             picker_rx,
@@ -1160,13 +1200,17 @@ impl ZaloNativeApp {
     }
 
     fn record_failed_image(&mut self, url: String, reason: String) {
-        let already = self.failed_images.contains(&url);
-        if already {
-            self.failed_images_order.retain(|u| u != &url);
+        let clean = url.trim().to_string();
+        if clean.is_empty() {
+            return;
         }
-        self.failed_image_reasons.insert(url.clone(), reason);
-        self.failed_images.insert(url.clone());
-        self.failed_images_order.push_back(url);
+        let already = self.failed_images.contains(&clean);
+        if already {
+            self.failed_images_order.retain(|u| u != &clean);
+        }
+        self.failed_image_reasons.insert(clean.clone(), reason);
+        self.failed_images.insert(clean.clone());
+        self.failed_images_order.push_back(clean);
         while self.failed_images_order.len() > MAX_FAILED_IMAGES_CACHE {
             if let Some(old) = self.failed_images_order.pop_front() {
                 self.failed_images.remove(&old);
@@ -1176,10 +1220,14 @@ impl ZaloNativeApp {
     }
 
     fn clear_failed_image(&mut self, url: &str) {
-        if self.failed_images.remove(url) {
-            self.failed_images_order.retain(|u| u != url);
+        let clean = url.trim();
+        if clean.is_empty() {
+            return;
         }
-        self.failed_image_reasons.remove(url);
+        if self.failed_images.remove(clean) {
+            self.failed_images_order.retain(|u| u != clean);
+        }
+        self.failed_image_reasons.remove(clean);
     }
 
     fn record_seen_sent(&mut self, msg_id: String) -> bool {
@@ -1280,7 +1328,7 @@ impl ZaloNativeApp {
 
     fn request_image_once(&mut self, url: &str, is_avatar: bool) {
         let clean = url.trim();
-        if clean.is_empty() || self.failed_images.contains(clean) {
+        if clean.is_empty() || !is_safe_http_url(clean) || self.failed_images.contains(clean) {
             return;
         }
         let already = if is_avatar {
@@ -1325,7 +1373,7 @@ impl ZaloNativeApp {
 
     fn upsert_conv_message(&mut self, msg: ChatMessage) -> bool {
         let conv_id = msg.conv_id.clone();
-        let inserted = {
+        let (inserted, merged) = {
             let arc_list = self
                 .messages_by_conv
                 .entry(conv_id.clone())
@@ -1334,12 +1382,57 @@ impl ZaloNativeApp {
             if !msg.msg_id.starts_with("local-") && !msg.cli_msg_id.is_empty() {
                 list.retain(|m| !(m.msg_id.starts_with("local-") && m.cli_msg_id == msg.cli_msg_id));
             }
-            let exists = list.iter().any(|m| {
+            if let Some(existing) = list.iter_mut().find(|m| {
                 m.msg_id == msg.msg_id
                     || (!msg.cli_msg_id.is_empty() && m.cli_msg_id == msg.cli_msg_id)
-            });
-            if exists {
-                false
+            }) {
+                let mut changed = false;
+                if existing.msg_id.starts_with("local-")
+                    && !msg.msg_id.starts_with("local-")
+                    && !msg.msg_id.is_empty()
+                {
+                    existing.msg_id = msg.msg_id.clone();
+                    changed = true;
+                }
+                let new_thumb = msg.thumb_url.trim();
+                let old_thumb = existing.thumb_url.trim().to_string();
+                if !new_thumb.is_empty()
+                    && (old_thumb.is_empty()
+                        || is_local_media_url(&old_thumb)
+                        || (is_jxl_url(&old_thumb) && !is_jxl_url(new_thumb)))
+                    && old_thumb != new_thumb
+                {
+                    existing.thumb_url = new_thumb.to_string();
+                    changed = true;
+                }
+                let new_file = msg.file_url.trim();
+                let old_file = existing.file_url.trim().to_string();
+                if !new_file.is_empty()
+                    && (old_file.is_empty()
+                        || is_local_media_url(&old_file)
+                        || (old_file == old_thumb && new_file != new_thumb))
+                    && old_file != new_file
+                {
+                    existing.file_url = new_file.to_string();
+                    changed = true;
+                }
+                if existing.content.trim().is_empty() && !msg.content.trim().is_empty() {
+                    existing.content = msg.content;
+                    changed = true;
+                }
+                if existing.quote_preview.trim().is_empty() && !msg.quote_preview.trim().is_empty() {
+                    existing.quote_preview = msg.quote_preview;
+                    changed = true;
+                }
+                if existing.reactions.trim().is_empty() && !msg.reactions.trim().is_empty() {
+                    existing.reactions = msg.reactions;
+                    changed = true;
+                }
+                if existing.timestamp_ms <= 0 && msg.timestamp_ms > 0 {
+                    existing.timestamp_ms = msg.timestamp_ms;
+                    changed = true;
+                }
+                (false, changed)
             } else {
                 list.push(msg);
                 list.sort_by(|a, b| {
@@ -1351,10 +1444,10 @@ impl ZaloNativeApp {
                     let excess = list.len() - MAX_MESSAGES_PER_CONV;
                     list.drain(..excess);
                 }
-                true
+                (true, false)
             }
         };
-        if inserted {
+        if inserted || merged {
             self.fonts_dirty = true;
             self.touch_messages_lru(&conv_id);
         }
@@ -1568,8 +1661,16 @@ impl ZaloNativeApp {
                         self.request_image_once(&updated.avatar_url, true);
                     }
                 }
-                AppEvent::MessagesLoaded { conv_id, messages } => {
+                AppEvent::MessagesLoaded { conv_id, mut messages } => {
                     if self.viewing_history_window_conv.as_deref() != Some(conv_id.as_str()) {
+                        for m in &mut messages {
+                            if m.thumb_url.trim().is_empty() && m.file_url.trim().is_empty() {
+                                let local_key = format!("local://photo/{}", m.msg_id);
+                                if self.media_textures.contains_key(&local_key) {
+                                    m.thumb_url = local_key;
+                                }
+                            }
+                        }
                         self.messages_by_conv
                             .insert(conv_id.clone(), Arc::new(messages));
                         self.touch_messages_lru(&conv_id);
@@ -1699,6 +1800,10 @@ impl ZaloNativeApp {
                     rgba,
                     is_avatar,
                 } => {
+                    let url = url.trim().to_string();
+                    if url.is_empty() {
+                        continue;
+                    }
                     let color_img = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
                     self.clear_failed_image(&url);
                     if is_avatar {
@@ -1751,6 +1856,7 @@ impl ZaloNativeApp {
                     }
                 }
                 AppEvent::ImageFailed { url, reason } => {
+                    let url = url.trim().to_string();
                     self.requested_images.remove(&format!("a:{url}"));
                     self.requested_images.remove(&format!("m:{url}"));
                     self.record_failed_image(url, reason);
@@ -1761,8 +1867,13 @@ impl ZaloNativeApp {
                     height,
                     rgba,
                 } => {
+                    let url = url.trim().to_string();
+                    self.clear_failed_image(&url);
                     if let Some(lb) = &mut self.lightbox {
-                        if lb.active_url == url {
+                        if let Some(cur) = lb.items.get_mut(lb.index) {
+                            cur.failed_urls.remove(&url);
+                        }
+                        if lb.active_url.trim() == url && !url.is_empty() {
                             let color_img =
                                 ColorImage::from_rgba_unmultiplied([width, height], &rgba);
                             let tex = ctx.load_texture(
@@ -1785,9 +1896,16 @@ impl ZaloNativeApp {
                     }
                 }
                 AppEvent::FullImageFailed { url, error } => {
+                    let url = url.trim().to_string();
+                    if !url.is_empty() {
+                        self.record_failed_image(url.clone(), error.clone());
+                    }
                     let fallback = if let Some(lb) = &mut self.lightbox {
-                        if lb.active_url == url {
+                        if lb.active_url.trim() == url {
                             lb.tried_urls.insert(url.clone());
+                            if let Some(cur) = lb.items.get_mut(lb.index) {
+                                cur.failed_urls.insert(url.clone());
+                            }
                             let next_fb = lb
                                 .items
                                 .get(lb.index)
@@ -2048,13 +2166,24 @@ impl ZaloNativeApp {
                     }
                     if !msg_id.is_empty() {
                         if let Some(mut lb) = self.lightbox.take() {
+                            let same_target = |it: &LightboxItem| {
+                                (it.conv_id.is_empty() || it.conv_id == conv_id)
+                                    && it.msg_id == msg_id
+                            };
+                            let removed_before = lb.items[..lb.index.min(lb.items.len())]
+                                .iter()
+                                .filter(|it| same_target(it))
+                                .count();
                             let active_removed = lb
                                 .items
                                 .get(lb.index)
-                                .is_some_and(|it| it.msg_id == msg_id);
-                            lb.items.retain(|it| it.msg_id != msg_id);
+                                .is_some_and(same_target);
+                            lb.items.retain(|it| !same_target(it));
                             if !lb.items.is_empty() {
-                                lb.index = lb.index.min(lb.items.len() - 1);
+                                lb.index = lb
+                                    .index
+                                    .saturating_sub(removed_before)
+                                    .min(lb.items.len() - 1);
                                 let next_idx = lb.index;
                                 self.lightbox = Some(lb);
                                 if active_removed {
@@ -2714,7 +2843,10 @@ impl ZaloNativeApp {
                     .fill(Color32::TRANSPARENT)
                     .inner_margin(Margin::symmetric(18, 12))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        let top_row_w = ui.available_width().max(160.0);
+                        let ram_private_mb = self.ram.private_mb;
+                        let ram_working_set_mb = self.ram.working_set_mb;
+                        let paint_ram_pill = |ui: &mut egui::Ui| {
                             let ram_bg = Color32::from_rgba_unmultiplied(
                                 t.online_dot.r(),
                                 t.online_dot.g(),
@@ -2736,15 +2868,17 @@ impl ZaloNativeApp {
                                     ui.label(
                                         RichText::new(format!(
                                             "● RAM: {:.1} MB Private  |  {:.1} MB WS",
-                                            self.ram.private_mb, self.ram.working_set_mb
+                                            ram_private_mb, ram_working_set_mb
                                         ))
                                         .size(11.5)
                                         .strong()
                                         .color(t.online_dot),
                                     );
                                 });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
+                        };
+                        let mut paint_top_actions = |ui: &mut egui::Ui, rtl: bool| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                            let mut add_btns = |ui: &mut egui::Ui| {
                                 if paint_pill_button(
                                     ui,
                                     &format!("Style: {}", self.theme.display_name()),
@@ -2784,12 +2918,44 @@ impl ZaloNativeApp {
                                         self.refresh_accounts_modal_cache();
                                     }
                                 }
-                            });
-                        });
+                            };
+                            if rtl {
+                                add_btns(ui);
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    add_btns(ui);
+                                });
+                            }
+                        };
+                        if top_row_w >= 620.0 {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(top_row_w, 0.0),
+                                Layout::right_to_left(Align::TOP),
+                                |ui| {
+                                    paint_top_actions(ui, true);
+                                    let left_w = ui.available_width().max(120.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(left_w, 0.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            paint_ram_pill(ui);
+                                        },
+                                    );
+                                },
+                            );
+                        } else {
+                            paint_ram_pill(ui);
+                            ui.add_space(6.0);
+                            paint_top_actions(ui, false);
+                        }
                     });
 
-                ui.add_space(12.0);
-                ui.vertical_centered(|ui| {
+                ScrollArea::vertical()
+                    .id_salt("login-hero-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(12.0);
+                        ui.vertical_centered(|ui| {
                     let hero_cr = CornerRadius::same(18);
                     let hero_slot = ui.painter().add(Shape::Noop);
                     let hero_resp = Frame::new()
@@ -3009,6 +3175,7 @@ impl ZaloNativeApp {
                             .color(t.text_muted),
                     );
                 });
+                    });
             });
 
         if self.show_logs {
@@ -3073,16 +3240,10 @@ impl ZaloNativeApp {
         )
     }
 
-    fn render_main_chat(&mut self, ctx: &egui::Context) {
-        let t = self.theme.spec();
-
-        if !self.self_avatar_url.is_empty() {
-            let avt = self.self_avatar_url.clone();
-            self.request_image_once(&avt, true);
-        }
-
-        // 1. Left Navigation Rail
-        egui::SidePanel::left("zalo-nav-rail")
+    fn render_nav_rail(&mut self, ctx: &egui::Context, t: ThemeSpec) -> (Rect, Rect, Rect) {
+        let mut top_rect = Rect::NOTHING;
+        let mut bottom_rect = Rect::NOTHING;
+        let panel_resp = egui::SidePanel::left("zalo-nav-rail")
             .exact_width(64.0)
             .resizable(false)
             .show_separator_line(false)
@@ -3109,139 +3270,190 @@ impl ZaloNativeApp {
                         Rect::from_min_size(rail_rect.min, Vec2::new(rail_rect.width(), 2.5));
                     paint_prism_hairline(ui.painter(), top_strip);
                 }
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::floating();
                 Frame::new()
                     .fill(Color32::TRANSPARENT)
-                    .inner_margin(Margin::symmetric(8, 12))
+                    .inner_margin(Margin::symmetric(8, 10))
                     .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            self.render_lvz_pixel_logo(ctx, ui, 40.0)
-                                .on_hover_text("LVZ — Zalo Native Core");
-                            ui.add_space(2.0);
-                            ui.label(RichText::new("LVZ").size(10.0).strong().color(t.rail_icon_fg));
-                            ui.add_space(10.0);
+                        let rail_inner_h = ui.available_height();
+                        ScrollArea::vertical()
+                            .id_salt("zalo-nav-rail-scroll")
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                            )
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    let top_resp = ui.vertical_centered(|ui| {
+                                        self.render_lvz_pixel_logo(ctx, ui, 40.0)
+                                            .on_hover_text("LVZ — Zalo Native Core");
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new("LVZ")
+                                                .size(10.0)
+                                                .strong()
+                                                .color(t.rail_icon_fg),
+                                        );
+                                        ui.add_space(10.0);
 
-                            let resp = self.render_avatar(
-                                ui,
-                                &self.self_avatar_url,
-                                &self.logged_name,
-                                false,
-                                42.0,
-                                true,
-                            );
-                            resp.on_hover_text(format!("{} (UID: {})", self.logged_name, self.logged_uid));
+                                        let resp = self.render_avatar(
+                                            ui,
+                                            &self.self_avatar_url,
+                                            &self.logged_name,
+                                            false,
+                                            42.0,
+                                            true,
+                                        );
+                                        resp.on_hover_text(format!(
+                                            "{} (UID: {})",
+                                            self.logged_name, self.logged_uid
+                                        ));
 
-                            ui.add_space(18.0);
+                                        ui.add_space(14.0);
 
-                            if paint_rail_icon_btn(
-                                ui,
-                                RailIcon::Search,
-                                "Tìm kiếm toàn bộ & tra SĐT (Ctrl+K)",
-                                self.show_global_search,
-                                &t,
-                            ) {
-                                self.show_global_search = !self.show_global_search;
-                            }
-                            ui.add_space(8.0);
-                            if paint_rail_icon_btn(
-                                ui,
-                                RailIcon::Chat,
-                                "Tất cả tin nhắn",
-                                self.conv_filter == ConvFilter::All,
-                                &t,
-                            ) {
-                                self.conv_filter = ConvFilter::All;
-                            }
-                            ui.add_space(8.0);
-                            if paint_rail_icon_btn(
-                                ui,
-                                RailIcon::Friends,
-                                "Danh sách bạn bè",
-                                self.conv_filter == ConvFilter::Friends,
-                                &t,
-                            ) {
-                                self.conv_filter = ConvFilter::Friends;
-                            }
-                            ui.add_space(8.0);
-                            if paint_rail_icon_btn(
-                                ui,
-                                RailIcon::Groups,
-                                "Danh sách nhóm",
-                                self.conv_filter == ConvFilter::Groups,
-                                &t,
-                            ) {
-                                self.conv_filter = ConvFilter::Groups;
-                            }
-                            ui.add_space(8.0);
-                            if paint_rail_icon_btn(
-                                ui,
-                                RailIcon::AddAccount,
-                                "Nhiều tài khoản (Mở thêm cửa sổ Zalo)",
-                                self.show_accounts_modal,
-                                &t,
-                            ) {
-                                self.show_accounts_modal = !self.show_accounts_modal;
-                                self.account_launch_error = None;
-                                if self.show_accounts_modal {
-                                    self.refresh_accounts_modal_cache();
-                                }
-                            }
+                                        if paint_rail_icon_btn(
+                                            ui,
+                                            RailIcon::Search,
+                                            "Tìm kiếm toàn bộ & tra SĐT (Ctrl+K)",
+                                            self.show_global_search,
+                                            &t,
+                                        ) {
+                                            self.show_global_search = !self.show_global_search;
+                                        }
+                                        ui.add_space(8.0);
+                                        if paint_rail_icon_btn(
+                                            ui,
+                                            RailIcon::Chat,
+                                            "Tất cả tin nhắn",
+                                            self.conv_filter == ConvFilter::All,
+                                            &t,
+                                        ) {
+                                            self.conv_filter = ConvFilter::All;
+                                        }
+                                        ui.add_space(8.0);
+                                        if paint_rail_icon_btn(
+                                            ui,
+                                            RailIcon::Friends,
+                                            "Danh sách bạn bè",
+                                            self.conv_filter == ConvFilter::Friends,
+                                            &t,
+                                        ) {
+                                            self.conv_filter = ConvFilter::Friends;
+                                        }
+                                        ui.add_space(8.0);
+                                        if paint_rail_icon_btn(
+                                            ui,
+                                            RailIcon::Groups,
+                                            "Danh sách nhóm",
+                                            self.conv_filter == ConvFilter::Groups,
+                                            &t,
+                                        ) {
+                                            self.conv_filter = ConvFilter::Groups;
+                                        }
+                                        ui.add_space(8.0);
+                                        if paint_rail_icon_btn(
+                                            ui,
+                                            RailIcon::AddAccount,
+                                            "Nhiều tài khoản (Mở thêm cửa sổ Zalo)",
+                                            self.show_accounts_modal,
+                                            &t,
+                                        ) {
+                                            self.show_accounts_modal = !self.show_accounts_modal;
+                                            self.account_launch_error = None;
+                                            if self.show_accounts_modal {
+                                                self.refresh_accounts_modal_cache();
+                                            }
+                                        }
+                                    });
+                                    top_rect = top_resp.response.rect;
 
-                            ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                                if paint_rail_icon_btn(ui, RailIcon::Logout, "Đăng xuất", false, &t) {
-                                    let _ = self.worker.tx.send(UiCommand::Logout);
-                                }
-                                ui.add_space(8.0);
-                                if paint_rail_icon_btn(
-                                    ui,
-                                    RailIcon::Log,
-                                    if self.show_logs {
-                                        "Ẩn Log kết nối"
-                                    } else {
-                                        "Xem Log kết nối"
-                                    },
-                                    self.show_logs,
-                                    &t,
-                                ) {
-                                    self.show_logs = !self.show_logs;
-                                }
-                                ui.add_space(8.0);
-                                if paint_rail_icon_btn(
-                                    ui,
-                                    RailIcon::Theme,
-                                    &format!("Giao diện: {} (Ctrl+Shift+T để đổi nhanh)", self.theme.display_name()),
-                                    self.show_theme_modal,
-                                    &t,
-                                ) {
-                                    self.show_theme_modal = !self.show_theme_modal;
-                                }
-                                ui.add_space(8.0);
-                                if paint_rail_icon_btn(
-                                    ui,
-                                    RailIcon::Bell(self.notifications_enabled),
-                                    if self.notifications_enabled {
-                                        "Thông báo Windows: ĐANG BẬT (bấm để tắt)"
-                                    } else {
-                                        "Thông báo Windows: ĐANG TẮT (bấm để bật)"
-                                    },
-                                    self.notifications_enabled,
-                                    &t,
-                                ) {
-                                    self.notifications_enabled = !self.notifications_enabled;
-                                }
-                                ui.add_space(8.0);
-                                if paint_rail_icon_btn(
-                                    ui,
-                                    RailIcon::Sync,
-                                    "Đồng bộ hồ sơ, Cloud, ghim & tin nhắn gần đây",
-                                    false,
-                                    &t,
-                                ) {
-                                    let _ = self.worker.tx.send(UiCommand::RefreshConversations);
-                                }
+                                    let bottom_est_h = 5.0 * 42.0 + 4.0 * 8.0;
+                                    let gap =
+                                        (rail_inner_h - top_rect.height() - bottom_est_h).max(12.0);
+                                    ui.add_space(gap);
+
+                                    let bot_resp = ui.vertical_centered(|ui| {
+                                        if paint_rail_icon_btn(
+                                            ui,
+                                            RailIcon::Sync,
+                                            "Đồng bộ hồ sơ, Cloud, ghim & tin nhắn gần đây",
+                                            false,
+                                            &t,
+                                        ) {
+                                            let _ =
+                                                self.worker.tx.send(UiCommand::RefreshConversations);
+                                        }
+                                        ui.add_space(8.0);
+                                        if paint_rail_icon_btn(
+                                            ui,
+                                            RailIcon::Bell(self.notifications_enabled),
+                                            if self.notifications_enabled {
+                                                "Thông báo Windows: ĐANG BẬT (bấm để tắt)"
+                                            } else {
+                                                "Thông báo Windows: ĐANG TẮT (bấm để bật)"
+                                            },
+                                            self.notifications_enabled,
+                                            &t,
+                                        ) {
+                                            self.notifications_enabled =
+                                                !self.notifications_enabled;
+                                        }
+                                        ui.add_space(8.0);
+                                        if paint_rail_icon_btn(
+                                            ui,
+                                            RailIcon::Theme,
+                                            &format!(
+                                                "Giao diện: {} (Ctrl+Shift+T để đổi nhanh)",
+                                                self.theme.display_name()
+                                            ),
+                                            self.show_theme_modal,
+                                            &t,
+                                        ) {
+                                            self.show_theme_modal = !self.show_theme_modal;
+                                        }
+                                        ui.add_space(8.0);
+                                        if paint_rail_icon_btn(
+                                            ui,
+                                            RailIcon::Log,
+                                            if self.show_logs {
+                                                "Ẩn Log kết nối"
+                                            } else {
+                                                "Xem Log kết nối"
+                                            },
+                                            self.show_logs,
+                                            &t,
+                                        ) {
+                                            self.show_logs = !self.show_logs;
+                                        }
+                                        ui.add_space(8.0);
+                                        if paint_rail_icon_btn(
+                                            ui,
+                                            RailIcon::Logout,
+                                            "Đăng xuất",
+                                            false,
+                                            &t,
+                                        ) {
+                                            let _ = self.worker.tx.send(UiCommand::Logout);
+                                        }
+                                    });
+                                    bottom_rect = bot_resp.response.rect;
+                                });
                             });
-                        });
                     });
             });
+        (panel_resp.response.rect, top_rect, bottom_rect)
+    }
+
+    fn render_main_chat(&mut self, ctx: &egui::Context) {
+        let t = self.theme.spec();
+
+        if !self.self_avatar_url.is_empty() {
+            let avt = self.self_avatar_url.clone();
+            self.request_image_once(&avt, true);
+        }
+
+        // 1. Left Navigation Rail
+        let _ = self.render_nav_rail(ctx, t);
 
         // 2. Middle Conversation List Pane
         let ConvListRenderOutput {
@@ -3252,7 +3464,7 @@ impl ZaloNativeApp {
             toggle_pin,
             toggle_unread,
             open_info,
-        } = render_conv_list_side_panel(
+        } = render_conv_list_side_panel_ex(
             ctx,
             &mut self.search_query,
             &mut self.conv_filter,
@@ -3260,6 +3472,7 @@ impl ZaloNativeApp {
             self.selected_conv_id.as_deref(),
             &self.avatar_textures,
             &self.failed_images,
+            self.lightbox.is_none(),
             t,
         );
 
@@ -3413,146 +3626,24 @@ impl ZaloNativeApp {
                 }
 
                 if self.in_call {
-                    let mut end_call_clicked = false;
                     let call_label = if self.call_status_text.trim().is_empty() {
                         "Đang trong cuộc gọi Zalo..."
                     } else {
                         self.call_status_text.as_str()
                     };
-                    let call_stroke = Stroke::new(
-                        1.2_f32,
-                        Color32::from_rgba_unmultiplied(t.online_dot.r(), t.online_dot.g(), t.online_dot.b(), 150),
-                    );
-                    Frame::new()
-                        .fill(Color32::TRANSPARENT)
-                        .inner_margin(Margin::symmetric(16, 4))
-                        .show(ui, |ui| {
-                            let cr = CornerRadius::same(12);
-                            let slot = ui.painter().add(Shape::Noop);
-                            let br = Frame::new()
-                                .fill(Color32::TRANSPARENT)
-                                .corner_radius(cr)
-                                .inner_margin(Margin::symmetric(14, 7))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        ui.label(
-                                            RichText::new(call_label)
-                                                .size(12.0)
-                                                .strong()
-                                                .color(t.text_primary),
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("Kết thúc")
-                                                            .size(11.5)
-                                                            .strong()
-                                                            .color(Color32::WHITE),
-                                                    )
-                                                    .fill(t.error_fg)
-                                                    .corner_radius(CornerRadius::same(9)),
-                                                )
-                                                .clicked()
-                                            {
-                                                end_call_clicked = true;
-                                            }
-                                        });
-                                    });
-                                });
-                            paint_elevated_card_bg(
-                                ui.painter(),
-                                slot,
-                                br.response.rect,
-                                cr,
-                                t.card_bg,
-                                call_stroke,
-                                Some((t.shadow_color, 10, [0, 2])),
-                            );
-                        });
+                    let (end_call_clicked, _, _) = render_active_call_banner(ui, call_label, &t);
                     if end_call_clicked {
                         let _ = self.worker.tx.send(UiCommand::EndCall);
                     }
                 }
 
                 if !self.mobile_sync_banner.is_empty() {
-                    let mut dismiss_banner = false;
-                    let mut cancel_mobile = false;
-                    let banner_kind =
-                        classify_mobile_sync_banner(self.mobile_sync_active, &self.mobile_sync_banner);
-                    let banner_base = match banner_kind {
-                        MobileSyncBannerKind::Active => t.accent,
-                        MobileSyncBannerKind::Success => t.online_dot,
-                        MobileSyncBannerKind::Warning => t.warn_fg,
-                        MobileSyncBannerKind::Error => t.error_fg,
-                    };
-                    let banner_stroke = Stroke::new(
-                        1.2_f32,
-                        Color32::from_rgba_unmultiplied(
-                            banner_base.r(),
-                            banner_base.g(),
-                            banner_base.b(),
-                            135,
-                        ),
+                    let (cancel_mobile, dismiss_banner, _, _) = render_mobile_sync_banner(
+                        ui,
+                        self.mobile_sync_active,
+                        &self.mobile_sync_banner,
+                        &t,
                     );
-                    Frame::new()
-                        .fill(Color32::TRANSPARENT)
-                        .inner_margin(Margin::symmetric(16, 6))
-                        .show(ui, |ui| {
-                            let cr = CornerRadius::same(12);
-                            let slot = ui.painter().add(Shape::Noop);
-                            let br = Frame::new()
-                                .fill(Color32::TRANSPARENT)
-                                .corner_radius(cr)
-                                .inner_margin(Margin::symmetric(14, 7))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        if self.mobile_sync_active {
-                                            ui.spinner();
-                                        }
-                                        ui.label(
-                                            RichText::new(&self.mobile_sync_banner)
-                                                .size(12.0)
-                                                .color(t.text_primary),
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if self.mobile_sync_active {
-                                                if paint_pill_button(
-                                                    ui,
-                                                    "Hủy",
-                                                    false,
-                                                    CornerRadius::same(9),
-                                                    &t,
-                                                )
-                                                .clicked()
-                                                {
-                                                    cancel_mobile = true;
-                                                }
-                                            } else if paint_pill_button(
-                                                ui,
-                                                "Đóng",
-                                                false,
-                                                CornerRadius::same(9),
-                                                &t,
-                                            )
-                                            .clicked()
-                                            {
-                                                dismiss_banner = true;
-                                            }
-                                        });
-                                    });
-                                });
-                            paint_elevated_card_bg(
-                                ui.painter(),
-                                slot,
-                                br.response.rect,
-                                cr,
-                                t.card_bg,
-                                banner_stroke,
-                                Some((t.shadow_color, 10, [0, 2])),
-                            );
-                        });
                     if cancel_mobile {
                         let _ = self.worker.tx.send(UiCommand::CancelMobileSync);
                     }
@@ -3664,13 +3755,18 @@ impl ZaloNativeApp {
                     + if narrow_pane { 30.0 } else { 0.0 }
                     + extra_draft_lines * 16.0;
                 let search_bar_h = if self.show_chat_search {
-                    let wrap_extra = if ui.available_width() < 360.0 { 28.0 } else { 0.0 };
+                    let tab_avail = ui.available_width() - 66.0;
+                    let tabs_wrap = tab_avail < 360.0;
+                    let kho_wrap = self.chat_search_kind == Some(ConvMediaKind::PhotoVideo)
+                        && ui.available_width() < 490.0;
+                    let wrap_extra =
+                        if tabs_wrap { 28.0 } else { 0.0 } + if kho_wrap { 28.0 } else { 0.0 };
                     82.0 + wrap_extra + search_list_h
                 } else {
                     0.0
                 };
                 let hist_banner_h = if self.viewing_history_window_conv.as_deref() == Some(conv.id.as_str()) {
-                    40.0
+                    54.0
                 } else {
                     0.0
                 };
@@ -3686,49 +3782,7 @@ impl ZaloNativeApp {
                 self.ensure_unicode_fonts_for_ui(ctx, &msgs);
 
                 if self.viewing_history_window_conv.as_deref() == Some(conv.id.as_str()) {
-                    let mut jump_latest = false;
-                    Frame::new()
-                        .fill(Color32::TRANSPARENT)
-                        .inner_margin(Margin::symmetric(16, 4))
-                        .show(ui, |ui| {
-                            let cr = CornerRadius::same(12);
-                            let slot = ui.painter().add(Shape::Noop);
-                            let hr = Frame::new()
-                                .fill(Color32::TRANSPARENT)
-                                .corner_radius(cr)
-                                .inner_margin(Margin::symmetric(12, 6))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("Đang xem ngữ cảnh lịch sử cũ (đã tải quanh kết quả tìm kiếm)")
-                                                .size(12.0)
-                                                .color(t.text_primary),
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if paint_pill_button(
-                                                ui,
-                                                "Về tin nhắn mới nhất",
-                                                true,
-                                                CornerRadius::same(9),
-                                                &t,
-                                            )
-                                            .clicked()
-                                            {
-                                                jump_latest = true;
-                                            }
-                                        });
-                                    });
-                                });
-                            paint_elevated_card_bg(
-                                ui.painter(),
-                                slot,
-                                hr.response.rect,
-                                cr,
-                                t.card_bg,
-                                Stroke::new(1.2_f32, t.accent),
-                                Some((t.shadow_color, 8, [0, 2])),
-                            );
-                        });
+                    let (jump_latest, _, _) = render_history_context_banner(ui, &t);
                     if jump_latest {
                         self.viewing_history_window_conv = None;
                         self.jump_target_msg_id = None;
@@ -3848,6 +3902,7 @@ impl ZaloNativeApp {
                                                                 )
                                                                 .frame(false)
                                                                 .hint_text("Tìm trong hội thoại...")
+                                                                .interactive(self.lightbox.is_none())
                                                                 .desired_width(
                                                                     (pill_w - 22.0).max(52.0),
                                                                 );
@@ -3947,11 +4002,11 @@ impl ZaloNativeApp {
                                                                     retry_media_items.push((
                                                                         hit.thumb_url.clone(),
                                                                         hit.file_url.clone(),
-                                                                        hit.msg_type.contains("video"),
+                                                                        is_video_msg_type(&hit.msg_type),
                                                                     ));
                                                                 } else if ev.open_preview {
                                                                     self.chat_search_index = idx;
-                                                                    if hit.msg_type.contains("video") {
+                                                                    if is_video_msg_type(&hit.msg_type) {
                                                                         let u = if !hit.file_url.trim().is_empty() {
                                                                             hit.file_url.as_str()
                                                                         } else {
@@ -4016,15 +4071,22 @@ impl ZaloNativeApp {
                                                                     &mut to_fetch_media,
                                                                 );
                                                                 if t_resp.clicked() {
-                                                                    let has_thumb = !best_preview_thumb_url(hit, &self.failed_images).is_empty();
-                                                                    if hit.msg_type.contains("video") {
+                                                                    let thumb_u = best_preview_thumb_url_in_cache(
+                                                                        hit,
+                                                                        &self.failed_images,
+                                                                        Some(&self.media_textures),
+                                                                    );
+                                                                    let is_vid = is_video_msg_type(&hit.msg_type);
+                                                                    let has_any_http = is_safe_http_url(&hit.thumb_url)
+                                                                        || is_safe_http_url(&hit.file_url);
+                                                                    if is_vid {
                                                                         let u = if !hit.file_url.trim().is_empty() {
                                                                             hit.file_url.as_str()
                                                                         } else {
                                                                             hit.thumb_url.as_str()
                                                                         };
                                                                         open_search_url = Some(u.to_string());
-                                                                    } else if !has_thumb && item_failure_reason(hit, &self.failed_image_reasons).is_some() {
+                                                                    } else if thumb_u.is_empty() && has_any_http {
                                                                         retry_media_items.push((
                                                                             hit.thumb_url.clone(),
                                                                             hit.file_url.clone(),
@@ -4195,15 +4257,24 @@ impl ZaloNativeApp {
                     }
                     for m in visible_msgs {
                         let fetch_u = if is_visual_media_msg(m) {
-                            best_preview_thumb_url(m, &self.failed_images).to_string()
-                        } else if !m.thumb_url.is_empty()
-                            && !self.failed_images.contains(&m.thumb_url)
-                        {
-                            m.thumb_url.clone()
+                            best_preview_thumb_url_in_cache(
+                                m,
+                                &self.failed_images,
+                                Some(&self.media_textures),
+                            )
+                            .to_string()
                         } else {
-                            String::new()
+                            let tu = m.thumb_url.trim();
+                            if !tu.is_empty() && !self.failed_images.contains(tu) {
+                                tu.to_string()
+                            } else {
+                                String::new()
+                            }
                         };
-                        if !fetch_u.is_empty() && !self.media_textures.contains_key(&fetch_u) {
+                        if !fetch_u.is_empty()
+                            && is_safe_http_url(&fetch_u)
+                            && !self.media_textures.contains_key(&fetch_u)
+                        {
                             to_fetch_media.push(fetch_u);
                         }
                         let is_highlighted = self
@@ -4524,12 +4595,14 @@ impl ZaloNativeApp {
                                                         } else {
                                                             ui.horizontal_wrapped(|ui| {
                                                                 for item in &list {
+                                                                    let prev_u = item.preview_url.trim();
                                                                     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::click());
                                                                     if ui.is_rect_visible(rect.expand(120.0))
-                                                                        && !self.media_textures.contains_key(&item.preview_url)
-                                                                        && !self.failed_images.contains(&item.preview_url)
+                                                                        && is_safe_http_url(prev_u)
+                                                                        && !self.media_textures.contains_key(prev_u)
+                                                                        && !self.failed_images.contains(prev_u)
                                                                     {
-                                                                        to_fetch_media.push(item.preview_url.clone());
+                                                                        to_fetch_media.push(prev_u.to_string());
                                                                     }
                                                                     if resp.hovered() {
                                                                         ui.painter().rect_filled(
@@ -4538,7 +4611,7 @@ impl ZaloNativeApp {
                                                                             t.sidebar_item_hover,
                                                                         );
                                                                     }
-                                                                    if let Some((tex, _)) = self.media_textures.get(&item.preview_url) {
+                                                                    if let Some((tex, _)) = self.media_textures.get(prev_u) {
                                                                         ui.painter().image(
                                                                             tex.id(),
                                                                             rect.shrink(3.0),
@@ -4659,44 +4732,9 @@ impl ZaloNativeApp {
                                 let mut clear_staged = false;
                                 if let Some(staged) = &self.staged_photo {
                                     ui.add_space(6.0);
-                                    Frame::new()
-                                        .fill(t.input_bg)
-                                        .stroke(Stroke::new(1.0_f32, t.border))
-                                        .corner_radius(CornerRadius::same(t.widget_radius))
-                                        .inner_margin(Margin::symmetric(10, 6))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.image((staged.preview_tex.id(), Vec2::splat(56.0)));
-                                                ui.vertical(|ui| {
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{} ({}×{})",
-                                                            staged.filename, staged.width, staged.height
-                                                        ))
-                                                        .size(12.0)
-                                                        .strong(),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new("Nhập chú thích (tùy chọn) rồi nhấn Enter/Gửi")
-                                                            .size(11.0)
-                                                            .color(t.text_muted),
-                                                    );
-                                                });
-                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                    if paint_pill_button(
-                                                        ui,
-                                                        "Xóa",
-                                                        false,
-                                                        CornerRadius::same(8),
-                                                        &t,
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        clear_staged = true;
-                                                    }
-                                                });
-                                            });
-                                        });
+                                    let (clicked_clear, _, _) =
+                                        render_staged_photo_banner(ui, staged, &t);
+                                    clear_staged = clicked_clear;
                                 }
                                 if clear_staged {
                                     self.staged_photo = None;
@@ -4711,7 +4749,8 @@ impl ZaloNativeApp {
                                             matches!(ev, egui::Event::Ime(egui::ImeEvent::Commit(_)))
                                         })
                                     });
-                                    let enter_pressed = !self.ime_composing
+                                    let enter_pressed = self.lightbox.is_none()
+                                        && !self.ime_composing
                                         && !ime_committed_this_frame
                                         && ctx.memory(|m| m.focused() == Some(draft_id))
                                         && ctx.input_mut(|i| {
@@ -4724,7 +4763,8 @@ impl ZaloNativeApp {
                                         self.submit_draft(ctx);
                                     }
 
-                                    let is_focused = ctx.memory(|m| m.focused() == Some(draft_id));
+                                    let is_focused = self.lightbox.is_none()
+                                        && ctx.memory(|m| m.focused() == Some(draft_id));
                                     let input_cr = CornerRadius::same(if t.widget_radius <= 4 { 4 } else { 12 });
                                     let input_border = if is_focused { t.accent } else { t.border };
                                     let te_resp = Frame::new()
@@ -4740,6 +4780,7 @@ impl ZaloNativeApp {
                                                     "Nhập tin nhắn tới {}... (Enter gửi • Shift+Enter xuống dòng)",
                                                     conv.name
                                                 ))
+                                                .interactive(self.lightbox.is_none())
                                                 .desired_rows(2)
                                                 .desired_width((input_w - 22.0).max(96.0));
                                             ui.add(te)
@@ -5048,6 +5089,7 @@ impl ZaloNativeApp {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.emoji_search)
                             .hint_text("Tìm emoji...")
+                            .interactive(self.lightbox.is_none())
                             .desired_width(115.0),
                     );
                 });
@@ -5151,42 +5193,70 @@ impl ZaloNativeApp {
         thumb_url: &str,
         file_url: &str,
     ) {
+        self.open_image_lightbox_scoped(msgs, "", target_msg_id, thumb_url, file_url);
+    }
+
+    fn open_image_lightbox_scoped(
+        &mut self,
+        msgs: &[ChatMessage],
+        target_conv_id: &str,
+        target_msg_id: &str,
+        thumb_url: &str,
+        file_url: &str,
+    ) {
+        let target_conv = target_conv_id.trim();
+        let target_mid = target_msg_id.trim();
+        let target_thumb = thumb_url.trim();
+        let target_file = file_url.trim();
+
         let mut items: Vec<LightboxItem> = msgs
             .iter()
             .filter(|m| {
-                is_photo_msg_type(&m.msg_type)
+                (target_conv.is_empty() || m.conv_id == target_conv)
+                    && is_photo_msg_type(&m.msg_type)
                     && (!m.file_url.trim().is_empty() || !m.thumb_url.trim().is_empty())
             })
             .map(|m| LightboxItem {
+                conv_id: m.conv_id.clone(),
                 msg_id: m.msg_id.clone(),
-                thumb_url: m.thumb_url.clone(),
-                file_url: m.file_url.clone(),
+                thumb_url: m.thumb_url.trim().to_string(),
+                file_url: m.file_url.trim().to_string(),
                 title: m.content.clone(),
+                failed_urls: HashSet::new(),
             })
             .collect();
 
-        let target_idx = if !target_msg_id.is_empty() {
-            items.iter().position(|it| it.msg_id == target_msg_id)
+        let target_idx = if !target_mid.is_empty() {
+            items.iter().position(|it| {
+                (target_conv.is_empty() || it.conv_id == target_conv) && it.msg_id == target_mid
+            })
         } else {
             None
         }
         .or_else(|| {
             items.iter().position(|it| {
-                (!file_url.is_empty() && it.file_url == file_url)
-                    || (!thumb_url.is_empty() && it.thumb_url == thumb_url)
+                (target_conv.is_empty() || it.conv_id == target_conv)
+                    && ((!target_file.is_empty() && it.file_url == target_file)
+                        || (!target_thumb.is_empty() && it.thumb_url == target_thumb))
             })
         })
         .unwrap_or_else(|| {
             items.push(LightboxItem {
-                msg_id: target_msg_id.to_string(),
-                thumb_url: thumb_url.to_string(),
-                file_url: file_url.to_string(),
+                conv_id: target_conv.to_string(),
+                msg_id: target_mid.to_string(),
+                thumb_url: target_thumb.to_string(),
+                file_url: target_file.to_string(),
                 title: "[Hình ảnh]".to_string(),
+                failed_urls: HashSet::new(),
             });
             items.len() - 1
         });
 
-        let target_url = items[target_idx].best_url(&self.failed_images).to_string();
+        let target_url = items[target_idx]
+            .best_url(&self.failed_images, &self.media_textures)
+            .to_string();
+        let is_local_cached =
+            is_local_media_url(&target_url) && self.media_textures.contains_key(target_url.as_str());
         let needs_fetch = is_safe_http_url(&target_url);
         let mut tried_urls = HashSet::new();
         let initial_err = if needs_fetch {
@@ -5195,6 +5265,8 @@ impl ZaloNativeApp {
                 .worker
                 .tx
                 .send(UiCommand::FetchFullImage { url: target_url.clone() });
+            None
+        } else if is_local_cached {
             None
         } else {
             Some("Không có liên kết hình ảnh hợp lệ.".to_string())
@@ -5213,6 +5285,11 @@ impl ZaloNativeApp {
             status_note: None,
             wheel_accum: 0.0,
             last_wheel_zoom: None,
+            took_focus: false,
+            last_top_bar_rect: Rect::NOTHING,
+            last_view_rect: Rect::NOTHING,
+            last_img_rect: None,
+            last_card_rect: None,
         });
     }
 
@@ -5228,21 +5305,29 @@ impl ZaloNativeApp {
         lb.pan = Vec2::ZERO;
         lb.status_note = None;
         lb.error = None;
-        lb.tried_urls.clear();
+        lb.tried_urls = lb.items[next_idx].failed_urls.clone();
         lb.wheel_accum = 0.0;
-        let url = lb.items[next_idx].best_url(&self.failed_images).to_string();
+        let url = lb.items[next_idx]
+            .best_url(&self.failed_images, &self.media_textures)
+            .to_string();
         lb.active_url = url.clone();
         let has_matching = lb
             .full_tex
             .as_ref()
-            .is_some_and(|ft| ft.url == url && !url.is_empty());
+            .is_some_and(|ft| ft.url.trim() == url.trim() && !url.trim().is_empty());
         if !has_matching {
             lb.full_tex = None;
+            let is_local_cached =
+                is_local_media_url(&url) && self.media_textures.contains_key(url.as_str());
             let needs_fetch = is_safe_http_url(&url);
             lb.loading = needs_fetch;
             if needs_fetch {
                 lb.tried_urls.insert(url.clone());
                 let _ = self.worker.tx.send(UiCommand::FetchFullImage { url });
+            } else if is_local_cached {
+                lb.error = None;
+            } else if lb.items[next_idx].has_any_http_url() {
+                lb.error = Some("Ảnh không tải được trước đó. Bấm Thử tải lại để thử lại.".to_string());
             } else {
                 lb.error = Some("Không có liên kết hình ảnh hợp lệ.".to_string());
             }
@@ -5265,8 +5350,15 @@ impl ZaloNativeApp {
                 self.requested_images.remove(&format!("m:{raw}"));
             }
         }
-        let target_url = item.best_url(&self.failed_images).to_string();
         if let Some(lb) = &mut self.lightbox {
+            if let Some(cur) = lb.items.get_mut(lb.index) {
+                cur.failed_urls.clear();
+            }
+            let target_url = lb.items[lb.index]
+                .best_url(&self.failed_images, &self.media_textures)
+                .to_string();
+            let is_local_cached =
+                is_local_media_url(&target_url) && self.media_textures.contains_key(target_url.as_str());
             lb.tried_urls.clear();
             lb.full_tex = None;
             lb.error = None;
@@ -5279,6 +5371,9 @@ impl ZaloNativeApp {
                     .worker
                     .tx
                     .send(UiCommand::FetchFullImage { url: target_url });
+            } else if is_local_cached {
+                lb.loading = false;
+                lb.error = None;
             } else {
                 lb.loading = false;
                 lb.error = Some("Không có liên kết hình ảnh hợp lệ.".to_string());
@@ -5330,12 +5425,18 @@ impl ZaloNativeApp {
                 let Some(lb) = &mut self.lightbox else {
                     return;
                 };
+                if !lb.took_focus {
+                    if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+                        ctx.memory_mut(|m| m.surrender_focus(focused_id));
+                    }
+                    lb.took_focus = true;
+                }
                 let item = lb.items[lb.index].clone();
                 let active_url = lb.active_url.clone();
 
                 let tex_info: Option<LightboxTex> =
                     if let Some(ft) = &lb.full_tex {
-                        if ft.url == active_url && !active_url.is_empty() {
+                        if ft.url.trim() == active_url.trim() && !active_url.trim().is_empty() {
                             Some(LightboxTex {
                                 tex: ft.tex.clone(),
                                 size: ft.size,
@@ -5350,7 +5451,8 @@ impl ZaloNativeApp {
                     .or_else(|| {
                         self.media_textures
                             .get(item.thumb_url.trim())
-                            .or_else(|| self.media_textures.get(active_url.as_str()))
+                            .or_else(|| self.media_textures.get(active_url.trim()))
+                            .or_else(|| self.media_textures.get(item.file_url.trim()))
                             .map(|(tex, sz)| LightboxTex {
                                 tex: tex.clone(),
                                 size: *sz,
@@ -5363,107 +5465,150 @@ impl ZaloNativeApp {
                     .stroke(Stroke::new(1.0_f32, t.border))
                     .inner_margin(Margin::symmetric(14, 8))
                     .show(ui, |ui| {
-                        ui.set_width((screen_rect.width() - 28.0).max(200.0));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Đóng (Esc)").clicked() {
-                                close_req = true;
-                            }
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("Ảnh {}/{}", lb.index + 1, total))
-                                            .size(13.0)
-                                            .strong()
-                                            .color(t.text_primary),
-                                    );
-                                    let item_title = item.title.trim();
-                                    if !item_title.is_empty() && item_title != "[Hình ảnh]" {
-                                        let max_ch = if screen_rect.width() < 920.0 { 20 } else { 36 };
-                                        ui.label(
-                                            RichText::new(clamp_ui_text(item_title, max_ch))
+                        let bar_w = (screen_rect.width() - 30.0).max(200.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(bar_w, 0.0),
+                            Layout::right_to_left(Align::TOP),
+                            |ui| {
+                                if ui.button("Đóng (Esc)").clicked() {
+                                    close_req = true;
+                                }
+                                let left_w = ui.available_width().max(80.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(left_w, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Ảnh {}/{}",
+                                                    lb.index + 1,
+                                                    total
+                                                ))
+                                                .size(13.0)
+                                                .strong()
+                                                .color(t.text_primary),
+                                            );
+                                            let item_title = item.title.trim();
+                                            if !item_title.is_empty() && item_title != "[Hình ảnh]"
+                                            {
+                                                let max_ch = if screen_rect.width() < 920.0 {
+                                                    20
+                                                } else {
+                                                    36
+                                                };
+                                                ui.label(
+                                                    RichText::new(clamp_ui_text(
+                                                        item_title, max_ch,
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(t.text_muted),
+                                                );
+                                            }
+                                            if let Some(LightboxTex {
+                                                full_dims: Some((w, h)),
+                                                ..
+                                            }) = &tex_info
+                                            {
+                                                ui.label(
+                                                    RichText::new(format!("{w}×{h}px"))
+                                                        .size(11.5)
+                                                        .color(t.text_muted),
+                                                );
+                                            } else if lb.loading {
+                                                ui.spinner();
+                                                ui.label(
+                                                    RichText::new("Đang tải ảnh gốc...")
+                                                        .size(11.5)
+                                                        .color(t.accent),
+                                                );
+                                            }
+                                            if lb.index > 0 && ui.small_button("◀ Trước").clicked()
+                                            {
+                                                step_req = Some(lb.index - 1);
+                                            }
+                                            if lb.index + 1 < total
+                                                && ui.small_button("Sau ▶").clicked()
+                                            {
+                                                step_req = Some(lb.index + 1);
+                                            }
+                                            ui.separator();
+                                            if ui.small_button("−").on_hover_text("Thu nhỏ").clicked()
+                                            {
+                                                lb.zoom = (lb.zoom / 1.25).clamp(0.25, 5.0);
+                                            }
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}%",
+                                                    (lb.zoom * 100.0).round() as i32
+                                                ))
                                                 .size(11.5)
-                                                .color(t.text_muted),
-                                        );
-                                    }
-                                    if let Some(LightboxTex {
-                                        full_dims: Some((w, h)),
-                                        ..
-                                    }) = &tex_info
-                                    {
-                                        ui.label(
-                                            RichText::new(format!("{w}×{h}px"))
-                                                .size(11.5)
-                                                .color(t.text_muted),
-                                        );
-                                    } else if lb.loading {
-                                        ui.spinner();
-                                        ui.label(
-                                            RichText::new("Đang tải ảnh gốc...")
-                                                .size(11.5)
-                                                .color(t.accent),
-                                        );
-                                    }
-                                    if lb.index > 0 && ui.small_button("◀ Trước").clicked() {
-                                        step_req = Some(lb.index - 1);
-                                    }
-                                    if lb.index + 1 < total && ui.small_button("Sau ▶").clicked() {
-                                        step_req = Some(lb.index + 1);
-                                    }
-                                    ui.separator();
-                                    if ui.small_button("−").on_hover_text("Thu nhỏ").clicked() {
-                                        lb.zoom = (lb.zoom / 1.25).clamp(0.25, 5.0);
-                                    }
-                                    ui.label(
-                                        RichText::new(format!("{}%", (lb.zoom * 100.0).round() as i32))
-                                            .size(11.5)
-                                            .color(t.text_primary),
-                                    );
-                                    if ui.small_button("+").on_hover_text("Phóng to").clicked() {
-                                        lb.zoom = (lb.zoom * 1.25).clamp(0.25, 5.0);
-                                    }
-                                    if ui.small_button("Vừa màn").clicked() {
-                                        lb.zoom = 1.0;
-                                        lb.pan = Vec2::ZERO;
-                                    }
-                                    let has_full_rgba = lb
-                                        .full_tex
-                                        .as_ref()
-                                        .is_some_and(|ft| {
-                                            ft.url == active_url && !active_url.is_empty()
+                                                .color(t.text_primary),
+                                            );
+                                            if ui
+                                                .small_button("+")
+                                                .on_hover_text("Phóng to")
+                                                .clicked()
+                                            {
+                                                lb.zoom = (lb.zoom * 1.25).clamp(0.25, 5.0);
+                                            }
+                                            if ui.small_button("Vừa màn").clicked() {
+                                                lb.zoom = 1.0;
+                                                lb.pan = Vec2::ZERO;
+                                            }
+                                            let has_full_rgba = lb.full_tex.as_ref().is_some_and(|ft| {
+                                                ft.url.trim() == active_url.trim()
+                                                    && !active_url.trim().is_empty()
+                                            });
+                                            if has_full_rgba {
+                                                if ui.small_button("Sao chép ảnh").clicked() {
+                                                    copy_clicked = true;
+                                                }
+                                                let saving = self
+                                                    .save_dialog_in_flight
+                                                    .load(Ordering::Acquire);
+                                                if ui
+                                                    .add_enabled(
+                                                        !saving,
+                                                        egui::Button::new("Lưu ảnh PNG").small(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    save_clicked = true;
+                                                }
+                                            } else if !lb.loading
+                                                && item.has_any_http_url()
+                                                && ui.small_button("Thử tải lại").clicked()
+                                            {
+                                                retry_clicked = true;
+                                            }
+                                            if let Some(note) = &lb.status_note {
+                                                ui.label(
+                                                    RichText::new(note)
+                                                        .size(11.5)
+                                                        .color(t.online_dot),
+                                                );
+                                            }
+                                            if let Some(err) = &lb.error {
+                                                ui.label(
+                                                    RichText::new(clamp_ui_text(err, 64))
+                                                        .size(11.5)
+                                                        .color(t.error_fg),
+                                                );
+                                            }
                                         });
-                                    if has_full_rgba {
-                                        if ui.small_button("Sao chép ảnh").clicked() {
-                                            copy_clicked = true;
-                                        }
-                                        let saving = self.save_dialog_in_flight.load(Ordering::Acquire);
-                                        if ui
-                                            .add_enabled(
-                                                !saving,
-                                                egui::Button::new("Lưu ảnh PNG").small(),
-                                            )
-                                            .clicked()
-                                        {
-                                            save_clicked = true;
-                                        }
-                                    } else if !lb.loading && ui.small_button("Thử tải lại").clicked() {
-                                        retry_clicked = true;
-                                    }
-                                    if let Some(note) = &lb.status_note {
-                                        ui.label(RichText::new(note).size(11.5).color(t.online_dot));
-                                    }
-                                    if let Some(err) = &lb.error {
-                                        ui.label(
-                                            RichText::new(clamp_ui_text(err, 64))
-                                                .size(11.5)
-                                                .color(t.error_fg),
-                                        );
-                                    }
-                                });
-                            });
-                        });
+                                    },
+                                );
+                            },
+                        );
                     });
 
-                let view_top = top_bar_resp.response.rect.bottom().max(screen_rect.top() + 44.0);
+                let view_top = top_bar_resp
+                    .response
+                    .rect
+                    .bottom()
+                    .max(screen_rect.top() + 44.0)
+                    .min(screen_rect.bottom());
                 let view_rect = Rect::from_min_max(
                     Pos2::new(screen_rect.left(), view_top),
                     screen_rect.max,
@@ -5484,7 +5629,19 @@ impl ZaloNativeApp {
                         lb.last_wheel_zoom = Some(Instant::now());
                     }
                 }
-                if vp_resp.double_clicked() {
+                let inside_img_now = tex_info.as_ref().is_some_and(|ti| {
+                    let max_box = view_rect.size() * 0.88;
+                    let base_scale = (max_box.x / ti.size.x.max(1.0))
+                        .min(max_box.y / ti.size.y.max(1.0))
+                        .min(1.6);
+                    let disp = ti.size * (base_scale * lb.zoom);
+                    let pan = clamp_lightbox_pan(lb.pan, disp, view_rect.size());
+                    let img_r = Rect::from_center_size(view_rect.center() + pan, disp);
+                    vp_resp
+                        .interact_pointer_pos()
+                        .is_some_and(|p| img_r.contains(p))
+                });
+                if vp_resp.double_clicked() && inside_img_now {
                     if (lb.zoom - 1.0).abs() < 0.15 {
                         lb.zoom = 2.0;
                     } else {
@@ -5493,66 +5650,140 @@ impl ZaloNativeApp {
                     }
                 }
 
-                if let Some(LightboxTex { tex, size: sz, .. }) = tex_info {
-                    let max_box = view_rect.size() * 0.88;
-                    let base_scale = (max_box.x / sz.x.max(1.0))
-                        .min(max_box.y / sz.y.max(1.0))
-                        .min(1.6);
-                    let disp = sz * (base_scale * lb.zoom);
-                    lb.pan = clamp_lightbox_pan(lb.pan, disp, view_rect.size());
-                    let img_rect = Rect::from_center_size(view_rect.center() + lb.pan, disp);
-                    ui.painter().image(
-                        tex.id(),
-                        img_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                } else if lb.loading {
-                    ui.painter().text(
-                        view_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "Đang tải hình ảnh...",
-                        egui::FontId::proportional(15.0),
-                        t.text_muted,
-                    );
-                } else {
-                    let err_text = lb
-                        .error
-                        .as_deref()
-                        .unwrap_or("Không tải được hình ảnh.");
-                    let center_rect = Rect::from_center_size(
-                        view_rect.center(),
-                        Vec2::new((view_rect.width() - 60.0).clamp(220.0, 440.0), 120.0),
-                    );
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(center_rect), |ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("Không tải được hình ảnh")
-                                    .size(15.0)
-                                    .strong()
-                                    .color(t.error_fg),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(clamp_ui_text(err_text, 160))
-                                    .size(12.0)
-                                    .color(t.text_muted),
-                            );
-                            ui.add_space(10.0);
-                            if paint_gradient_cta_button(
-                                ui,
-                                "Thử tải lại",
-                                Vec2::new(136.0, 32.0),
-                                CornerRadius::same(10),
-                                &t,
-                            )
-                            .clicked()
-                            {
-                                retry_clicked = true;
-                            }
-                        });
-                    });
+                let mut img_rect_opt: Option<Rect> = None;
+                let mut card_rect_opt: Option<Rect> = None;
+
+                if view_rect.width() > 2.0 && view_rect.height() > 2.0 {
+                    if let Some(LightboxTex { tex, size: sz, .. }) = tex_info {
+                        let max_box = view_rect.size() * 0.88;
+                        let base_scale = (max_box.x / sz.x.max(1.0))
+                            .min(max_box.y / sz.y.max(1.0))
+                            .min(1.6);
+                        let disp = sz * (base_scale * lb.zoom);
+                        lb.pan = clamp_lightbox_pan(lb.pan, disp, view_rect.size());
+                        let img_rect = Rect::from_center_size(view_rect.center() + lb.pan, disp);
+                        img_rect_opt = Some(img_rect);
+                        ui.painter().with_clip_rect(view_rect).image(
+                            tex.id(),
+                            img_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else if lb.loading {
+                        let box_w = (view_rect.width() - 40.0).clamp(160.0, 320.0);
+                        let box_h = (view_rect.height() - 16.0).clamp(48.0, 84.0);
+                        let center_rect =
+                            Rect::from_center_size(view_rect.center(), Vec2::new(box_w, box_h));
+                        let card_r = ui
+                            .allocate_new_ui(egui::UiBuilder::new().max_rect(center_rect), |ui| {
+                                ui.vertical_centered(|ui| {
+                                    Frame::new()
+                                        .fill(t.card_bg)
+                                        .stroke(Stroke::new(1.0_f32, t.border))
+                                        .corner_radius(CornerRadius::same(t.card_radius.max(10)))
+                                        .inner_margin(Margin::symmetric(18, 12))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.label(
+                                                    RichText::new("Đang tải hình ảnh...")
+                                                        .size(14.0)
+                                                        .strong()
+                                                        .color(t.text_primary),
+                                                );
+                                            });
+                                        })
+                                        .response
+                                        .rect
+                                })
+                                .inner
+                            })
+                            .inner;
+                        card_rect_opt = Some(card_r);
+                    } else {
+                        let err_text = lb
+                            .error
+                            .as_deref()
+                            .unwrap_or("Không tải được hình ảnh.");
+                        let box_w = (view_rect.width() - 40.0).clamp(180.0, 440.0);
+                        let box_h = (view_rect.height() - 16.0).clamp(80.0, 172.0);
+                        let center_rect =
+                            Rect::from_center_size(view_rect.center(), Vec2::new(box_w, box_h));
+                        let card_r = ui
+                            .allocate_new_ui(egui::UiBuilder::new().max_rect(center_rect), |ui| {
+                                ui.vertical_centered(|ui| {
+                                    Frame::new()
+                                        .fill(t.card_bg)
+                                        .stroke(Stroke::new(1.0_f32, t.border))
+                                        .corner_radius(CornerRadius::same(t.card_radius.max(10)))
+                                        .inner_margin(Margin::symmetric(20, 14))
+                                        .show(ui, |ui| {
+                                            ui.set_max_width((box_w - 40.0).max(120.0));
+                                            ui.vertical_centered(|ui| {
+                                                ui.label(
+                                                    RichText::new("Không tải được hình ảnh")
+                                                        .size(15.0)
+                                                        .strong()
+                                                        .color(t.error_fg),
+                                                );
+                                                ui.add_space(6.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(clamp_ui_text(err_text, 160))
+                                                            .size(12.0)
+                                                            .color(t.text_primary),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                ui.add_space(10.0);
+                                                if item.has_any_http_url() {
+                                                    if paint_gradient_cta_button(
+                                                        ui,
+                                                        "Thử tải lại",
+                                                        Vec2::new(136.0, 32.0),
+                                                        CornerRadius::same(10),
+                                                        &t,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        retry_clicked = true;
+                                                    }
+                                                } else if paint_pill_button(
+                                                    ui,
+                                                    "Đóng",
+                                                    false,
+                                                    CornerRadius::same(10),
+                                                    &t,
+                                                )
+                                                .clicked()
+                                                {
+                                                    close_req = true;
+                                                }
+                                            });
+                                        })
+                                        .response
+                                        .rect
+                                })
+                                .inner
+                            })
+                            .inner;
+                        card_rect_opt = Some(card_r);
+                    }
                 }
+
+                if vp_resp.clicked() && !vp_resp.dragged() && !retry_clicked {
+                    if let Some(pos) = vp_resp.interact_pointer_pos() {
+                        let inside_content = img_rect_opt.is_some_and(|r| r.contains(pos))
+                            || card_rect_opt.is_some_and(|r| r.contains(pos));
+                        if !inside_content {
+                            close_req = true;
+                        }
+                    }
+                }
+                lb.last_top_bar_rect = top_bar_resp.response.rect;
+                lb.last_view_rect = view_rect;
+                lb.last_img_rect = img_rect_opt;
+                lb.last_card_rect = card_rect_opt;
             });
 
         if close_req {
@@ -5571,7 +5802,10 @@ impl ZaloNativeApp {
             if let Some(lb) = &mut self.lightbox {
                 if let Some(ft) = &lb.full_tex {
                     match copy_image_rgba_to_clipboard(ft.width, ft.height, &ft.rgba) {
-                        Ok(()) => lb.status_note = Some("Đã chép ảnh vào clipboard!".to_string()),
+                        Ok(()) => {
+                            lb.status_note = Some("Đã chép ảnh vào clipboard!".to_string());
+                            lb.error = None;
+                        }
                         Err(e) => lb.error = Some(e),
                     }
                 }
@@ -5677,7 +5911,9 @@ impl ZaloNativeApp {
             Layout::left_to_right(Align::TOP)
         };
 
-        let bubble_max_w = (ui.available_width() - 40.0).clamp(180.0, 470.0);
+        let avail_bubble_space = ui.available_width().max(80.0);
+        let bubble_max_w = (avail_bubble_space - 40.0).clamp(80.0, 470.0).min(avail_bubble_space);
+        let inner_card_max_w = (bubble_max_w - 24.0).max(80.0);
         let outer = ui.with_layout(layout, |ui| {
             ui.add_space(16.0);
             let bg_slot = ui.painter().add(Shape::Noop);
@@ -5725,12 +5961,15 @@ impl ZaloNativeApp {
                         }
 
                         if m.msg_type == "chat.sticker" {
-                            if let Some((tex, sz)) = self.media_textures.get(&m.thumb_url).cloned()
+                            let sticker_u = m.thumb_url.trim();
+                            if let Some((tex, sz)) = self.media_textures.get(sticker_u).cloned()
                             {
-                                let (_, frames, dur_ms) = parse_sprite_meta(&m.thumb_url);
+                                let (_, frames, dur_ms) = parse_sprite_meta(sticker_u);
                                 let frames_f = frames.max(1) as f32;
                                 let frame_w = sz.x / frames_f;
-                                let scale = (130.0_f32 / sz.y.max(1.0)).min(1.0);
+                                let scale = (130.0_f32 / sz.y.max(1.0))
+                                    .min(inner_card_max_w / frame_w.max(1.0))
+                                    .min(1.0);
                                 let disp = Vec2::new(frame_w * scale, sz.y * scale);
                                 let (rect, _) = ui.allocate_exact_size(disp, Sense::hover());
                                 if frames > 1 {
@@ -5760,15 +5999,15 @@ impl ZaloNativeApp {
                                     );
                                 }
                                 ui.add_space(4.0);
-                            } else if !m.thumb_url.is_empty()
-                                && self.failed_images.contains(&m.thumb_url)
+                            } else if !sticker_u.is_empty()
+                                && self.failed_images.contains(sticker_u)
                             {
                                 ui.label(
                                     RichText::new("[Sticker — không tải được ảnh]")
                                         .size(12.5)
                                         .color(meta_color),
                                 );
-                            } else if !m.thumb_url.is_empty() {
+                            } else if !sticker_u.is_empty() {
                                 ui.label(
                                     RichText::new("Đang tải sticker...")
                                         .size(12.0)
@@ -5794,7 +6033,7 @@ impl ZaloNativeApp {
                                 .corner_radius(CornerRadius::same(t.widget_radius))
                                 .inner_margin(Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
-                                    ui.set_max_width(300.0);
+                                    ui.set_max_width(300.0_f32.min(inner_card_max_w));
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
                                             ui.label(
@@ -5851,7 +6090,9 @@ impl ZaloNativeApp {
                                 .corner_radius(CornerRadius::same(t.widget_radius))
                                 .inner_margin(Margin::same(8))
                                 .show(ui, |ui| {
-                                    ui.set_max_width(276.0);
+                                    let map_card_w = 276.0_f32.min(inner_card_max_w);
+                                    let map_box_w = (map_card_w - 20.0).clamp(80.0, 256.0);
+                                    ui.set_max_width(map_card_w);
                                     ui.label(
                                         RichText::new(format!("📍 {}", coords.label))
                                             .size(13.0)
@@ -5868,7 +6109,7 @@ impl ZaloNativeApp {
                                     );
                                     ui.add_space(4.0);
                                     let (map_rect, map_resp) = ui.allocate_exact_size(
-                                        Vec2::new(256.0, 160.0),
+                                        Vec2::new(map_box_w, 160.0),
                                         Sense::click(),
                                     );
                                     let vc = map_rect.center();
@@ -5981,12 +6222,13 @@ impl ZaloNativeApp {
                                 .corner_radius(CornerRadius::same(t.widget_radius))
                                 .inner_margin(Margin::symmetric(10, 8))
                                 .show(ui, |ui| {
-                                    ui.set_max_width(420.0);
-                                    if !m.thumb_url.is_empty() {
+                                    ui.set_max_width(420.0_f32.min(inner_card_max_w));
+                                    let card_thumb = m.thumb_url.trim();
+                                    if !card_thumb.is_empty() {
                                         if let Some((tex, sz)) =
-                                            self.media_textures.get(&m.thumb_url).cloned()
+                                            self.media_textures.get(card_thumb).cloned()
                                         {
-                                            let max_w = 240.0_f32;
+                                            let max_w = 240.0_f32.min(inner_card_max_w);
                                             let scale = (max_w / sz.x.max(1.0)).min(1.0);
                                             let img_resp = ui.add(
                                                 egui::Image::new((tex.id(), sz * scale))
@@ -6054,26 +6296,33 @@ impl ZaloNativeApp {
                                         }
                                     }
                                     ui.add_space(3.0);
-                                    ui.horizontal(|ui| {
-                                        let short_u = clamp_ui_text(&card.url, 54);
-                                        let url_resp = ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new(short_u)
-                                                        .size(11.0)
-                                                        .color(link_color)
-                                                        .underline(),
+                                    render_right_action_row(
+                                        ui,
+                                        20.0,
+                                        |ui| {
+                                            if ui.small_button("Chép link").clicked() {
+                                                ctx.copy_text(card.url.clone());
+                                            }
+                                        },
+                                        |ui| {
+                                            let short_u = clamp_ui_text(&card.url, 54);
+                                            let url_resp = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(short_u)
+                                                            .size(11.0)
+                                                            .color(link_color)
+                                                            .underline(),
+                                                    )
+                                                    .truncate()
+                                                    .sense(Sense::click()),
                                                 )
-                                                .sense(Sense::click()),
-                                            )
-                                            .on_hover_text(&card.url);
-                                        if url_resp.clicked() {
-                                            self.open_external_url(&card.url);
-                                        }
-                                        if ui.small_button("Chép link").clicked() {
-                                            ctx.copy_text(card.url.clone());
-                                        }
-                                    });
+                                                .on_hover_text(&card.url);
+                                            if url_resp.clicked() {
+                                                self.open_external_url(&card.url);
+                                            }
+                                        },
+                                    );
                                 });
                             let cr = card_resp.response.rect;
                             ui.painter().rect_filled(
@@ -6083,15 +6332,25 @@ impl ZaloNativeApp {
                             );
                         } else {
                             let is_photo_msg = is_photo_msg_type(&m.msg_type);
+                            let is_vid_msg = is_video_msg_type(&m.msg_type);
                             let preview_u = if is_photo_msg {
-                                best_preview_thumb_url(m, &self.failed_images)
+                                best_preview_thumb_url_in_cache(
+                                    m,
+                                    &self.failed_images,
+                                    Some(&self.media_textures),
+                                )
                             } else {
-                                m.thumb_url.as_str()
+                                let tu = m.thumb_url.trim();
+                                if is_local_media_url(tu) && !self.media_textures.contains_key(tu) {
+                                    ""
+                                } else {
+                                    tu
+                                }
                             };
                             let mut hide_default_photo_label = false;
                             if !preview_u.is_empty() {
                                 if let Some((tex, sz)) = self.media_textures.get(preview_u).cloned() {
-                                    let max_w = 240.0_f32;
+                                    let max_w = 240.0_f32.min(inner_card_max_w);
                                     let scale = (max_w / sz.x.max(1.0)).min(1.0);
                                     let img_w = ui.add(
                                         egui::Image::new((tex.id(), sz * scale))
@@ -6134,7 +6393,25 @@ impl ZaloNativeApp {
                                         retry_media.push((
                                             m.thumb_url.clone(),
                                             m.file_url.clone(),
-                                            m.msg_type.contains("video"),
+                                            is_vid_msg,
+                                        ));
+                                    }
+                                } else if is_photo_msg {
+                                    let loading_resp = ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new("Đang tải ảnh... (bấm để xem)")
+                                                    .size(11.5)
+                                                    .color(meta_color),
+                                            )
+                                            .sense(Sense::click()),
+                                        )
+                                        .on_hover_text("Nhấp để mở trình xem ảnh phóng to");
+                                    if loading_resp.clicked() {
+                                        *open_lightbox = Some((
+                                            m.msg_id.clone(),
+                                            m.thumb_url.clone(),
+                                            m.file_url.clone(),
                                         ));
                                     }
                                 } else {
@@ -6144,7 +6421,9 @@ impl ZaloNativeApp {
                                             .color(meta_color),
                                     );
                                 }
-                            } else if !m.thumb_url.is_empty() || (is_photo_msg && !m.file_url.is_empty()) {
+                            } else if is_safe_http_url(&m.thumb_url)
+                                || (is_photo_msg && is_safe_http_url(&m.file_url))
+                            {
                                 let fail_reason = item_failure_reason(m, &self.failed_image_reasons);
                                 let is_expired = fail_reason
                                     .is_some_and(|r| classify_image_failure(r) == ImageFailKind::Expired);
@@ -6169,12 +6448,20 @@ impl ZaloNativeApp {
                                     retry_media.push((
                                         m.thumb_url.clone(),
                                         m.file_url.clone(),
-                                        m.msg_type.contains("video"),
+                                        is_vid_msg,
                                     ));
                                 }
                                 if is_photo_msg && m.content == "[Hình ảnh]" {
                                     hide_default_photo_label = true;
                                 }
+                            } else if !m.thumb_url.trim().is_empty()
+                                || (is_photo_msg && !m.file_url.trim().is_empty())
+                            {
+                                ui.label(
+                                    RichText::new("[Không có liên kết ảnh hợp lệ]")
+                                        .size(11.5)
+                                        .color(meta_color),
+                                );
                             }
                             if !hide_default_photo_label && !m.content.is_empty() {
                                 self.render_rich_text_block(
@@ -6188,7 +6475,7 @@ impl ZaloNativeApp {
                             }
                         }
 
-                        if !m.file_url.is_empty()
+                        if !m.file_url.trim().is_empty()
                             && !matches!(
                                 m.msg_type.as_str(),
                                 "chat.sticker" | "chat.recommended" | "chat.location.new"
@@ -6196,9 +6483,12 @@ impl ZaloNativeApp {
                         {
                             let is_photo_msg = is_photo_msg_type(&m.msg_type);
                             if is_photo_msg {
-                                if paint_ghost_chip(ui, "Xem ảnh", link_color, ghost_hover, 6)
-                                    .on_hover_text("Mở trình xem ảnh nội bộ (phóng to, lưu PNG, chép ảnh)")
-                                    .clicked()
+                                let has_local_thumb = is_local_media_url(&m.thumb_url)
+                                    && self.media_textures.contains_key(m.thumb_url.trim());
+                                if (is_safe_http_url(&m.file_url) || has_local_thumb)
+                                    && paint_ghost_chip(ui, "Xem ảnh", link_color, ghost_hover, 6)
+                                        .on_hover_text("Mở trình xem ảnh nội bộ (phóng to, lưu PNG, chép ảnh)")
+                                        .clicked()
                                 {
                                     *open_lightbox = Some((
                                         m.msg_id.clone(),
@@ -6207,11 +6497,14 @@ impl ZaloNativeApp {
                                     ));
                                 }
                             } else {
-                                let btn_label = match m.msg_type.as_str() {
-                                    "chat.video.msg" | "chat.video.live.msg" => "Mở video",
-                                    "chat.voice" => "Nghe tin nhắn thoại",
-                                    "chat.location.new" => "Mở bản đồ",
-                                    _ => "Mở / Tải tệp",
+                                let btn_label = if is_video_msg_type(&m.msg_type) {
+                                    "Mở video"
+                                } else {
+                                    match m.msg_type.as_str() {
+                                        "chat.voice" => "Nghe tin nhắn thoại",
+                                        "chat.location.new" => "Mở bản đồ",
+                                        _ => "Mở / Tải tệp",
+                                    }
                                 };
                                 if is_safe_http_url(&m.file_url)
                                     && paint_ghost_chip(ui, btn_label, link_color, ghost_hover, 6)
@@ -6512,9 +6805,18 @@ impl ZaloNativeApp {
         let mut sync_current_tab = false;
         let mut open_dm_user: Option<(String, String, String)> = None;
 
+        let screen_w = ctx.screen_rect().width();
+        let (min_w, def_w, max_w) = if screen_w < 880.0 {
+            let max_info = (screen_w - 64.0 - 230.0 - 260.0).clamp(190.0, 260.0);
+            (180.0_f32, 220.0_f32.min(max_info), max_info)
+        } else {
+            let max_info = (screen_w - 64.0 - 240.0 - 270.0).clamp(260.0, 380.0);
+            (260.0_f32, 300.0_f32.min(max_info), max_info)
+        };
+
         egui::SidePanel::right("zalo-conv-info")
-            .default_width(300.0)
-            .width_range(260.0..=380.0)
+            .default_width(def_w)
+            .width_range(min_w..=max_w)
             .resizable(true)
             .show_separator_line(false)
             .frame(Frame::new().fill(t.sidebar_bg).inner_margin(Margin::same(10)))
@@ -6527,22 +6829,29 @@ impl ZaloNativeApp {
                     ],
                     Stroke::new(1.0_f32, t.border),
                 );
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Thông tin hội thoại")
-                            .size(14.5)
-                            .strong()
-                            .color(t.text_primary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let _ = render_right_action_row(
+                    ui,
+                    26.0,
+                    |ui| {
                         if paint_pill_button(ui, "×", false, CornerRadius::same(9), &t)
                             .on_hover_text("Đóng (Ctrl+I)")
                             .clicked()
                         {
                             close_panel = true;
                         }
-                    });
-                });
+                    },
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Thông tin hội thoại")
+                                    .size(14.5)
+                                    .strong()
+                                    .color(t.text_primary),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
                 ui.add_space(8.0);
 
                 let sum_cr = CornerRadius::same(if t.card_radius <= 4 { 4 } else { 12 });
@@ -6678,24 +6987,32 @@ impl ZaloNativeApp {
                 match self.info_tab {
                     ConvInfoTab::Members => {
                         let is_loading = self.group_members_loading.contains(&conv.id);
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.group_member_filter)
-                                    .hint_text("Lọc thành viên...")
-                                    .desired_width((ui.available_width() - 62.0).max(90.0)),
-                            );
-                            if paint_pill_button(
-                                ui,
-                                "Tải lại",
-                                false,
-                                CornerRadius::same(9),
-                                &t,
-                            )
-                            .clicked()
-                            {
-                                sync_current_tab = true;
-                            }
-                        });
+                        let _ = render_right_action_row(
+                            ui,
+                            26.0,
+                            |ui| {
+                                if paint_pill_button(
+                                    ui,
+                                    "Tải lại",
+                                    false,
+                                    CornerRadius::same(9),
+                                    &t,
+                                )
+                                .clicked()
+                                {
+                                    sync_current_tab = true;
+                                }
+                            },
+                            |ui| {
+                                let w = ui.available_width().max(60.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.group_member_filter)
+                                        .hint_text("Lọc thành viên...")
+                                        .interactive(self.lightbox.is_none())
+                                        .desired_width(w),
+                                );
+                            },
+                        );
                         if let Some(err) = self.group_members_error.get(&conv.id) {
                             ui.add_space(4.0);
                             ui.label(RichText::new(err).size(11.0).color(t.error_fg));
@@ -6740,11 +7057,13 @@ impl ZaloNativeApp {
                                         || m.name.to_lowercase().contains(&mf)
                                         || m.uid.to_lowercase().contains(&mf)
                                 }) {
-                                    if !m.avatar_url.is_empty()
-                                        && !self.avatar_textures.contains_key(&m.avatar_url)
-                                        && !self.failed_images.contains(&m.avatar_url)
+                                    let av_u = m.avatar_url.trim();
+                                    if !av_u.is_empty()
+                                        && is_safe_http_url(av_u)
+                                        && !self.avatar_textures.contains_key(av_u)
+                                        && !self.failed_images.contains(av_u)
                                     {
-                                        queue_avatars.push(m.avatar_url.clone());
+                                        queue_avatars.push(av_u.to_string());
                                     }
                                     ui.horizontal(|ui| {
                                         render_avatar_with_cache(
@@ -6837,7 +7156,7 @@ impl ZaloNativeApp {
                                 }
 
                                 if kind == ConvMediaKind::PhotoVideo {
-                                    let thumb_sz = ((ui.available_width() - 16.0) / 3.0).clamp(64.0, 92.0);
+                                    let thumb_sz = ((ui.available_width() - 16.0) / 3.0).clamp(52.0, 92.0);
                                     for chunk in items.chunks(3) {
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing = Vec2::splat(5.0);
@@ -6857,13 +7176,20 @@ impl ZaloNativeApp {
                                                     &t,
                                                     &mut queue_media,
                                                 );
-                                                let thumb_u = best_preview_thumb_url(item, &self.failed_images);
-                                                let is_vid = item.msg_type.contains("video");
-                                                let vid_thumb_failed = is_vid
-                                                    && thumb_u.is_empty()
-                                                    && item_failure_reason(item, &self.failed_image_reasons)
-                                                        .is_some();
-                                                let is_failed = !is_vid && thumb_u.is_empty();
+                                                let thumb_u = best_preview_thumb_url_in_cache(
+                                                    item,
+                                                    &self.failed_images,
+                                                    Some(&self.media_textures),
+                                                );
+                                                let is_vid = is_video_msg_type(&item.msg_type);
+                                                let has_any_http = is_safe_http_url(&item.thumb_url)
+                                                    || is_safe_http_url(&item.file_url);
+                                                let vid_thumb_failed =
+                                                    is_vid && thumb_u.is_empty() && has_any_http;
+                                                let is_failed =
+                                                    !is_vid && thumb_u.is_empty() && has_any_http;
+                                                let is_unusable =
+                                                    !is_vid && thumb_u.is_empty() && !has_any_http;
                                                 let fail_reason = if is_failed || vid_thumb_failed {
                                                     item_failure_reason(item, &self.failed_image_reasons)
                                                 } else {
@@ -6876,7 +7202,7 @@ impl ZaloNativeApp {
                                                 let mut ctx_retry = false;
                                                 let mut ctx_jump = false;
                                                 resp.context_menu(|ui| {
-                                                    if is_failed && fail_reason.is_some() {
+                                                    if is_failed {
                                                         if ui.button("Thử tải lại ảnh").clicked() {
                                                             ctx_retry = true;
                                                             ui.close_menu();
@@ -6894,7 +7220,9 @@ impl ZaloNativeApp {
                                                             ctx_retry = true;
                                                             ui.close_menu();
                                                         }
-                                                    } else if ui.button("Xem ảnh phóng to").clicked() {
+                                                    } else if !is_unusable
+                                                        && ui.button("Xem ảnh phóng to").clicked()
+                                                    {
                                                         ctx_open = true;
                                                         ui.close_menu();
                                                     }
@@ -6906,7 +7234,7 @@ impl ZaloNativeApp {
                                                         ui.close_menu();
                                                     }
                                                 });
-                                                if ctx_retry || (resp.clicked() && is_failed && fail_reason.is_some()) {
+                                                if ctx_retry || (resp.clicked() && is_failed) {
                                                     retry_media.push((
                                                         item.thumb_url.clone(),
                                                         item.file_url.clone(),
@@ -6930,7 +7258,7 @@ impl ZaloNativeApp {
                                                         } else if !u.is_empty() {
                                                             open_external = Some(u.to_string());
                                                         }
-                                                    } else {
+                                                    } else if !is_unusable {
                                                         open_lightbox_items = Some((
                                                             Arc::clone(&items),
                                                             item.msg_id.clone(),
@@ -6944,7 +7272,7 @@ impl ZaloNativeApp {
                                                         item.msg_id.clone(),
                                                         item.timestamp_ms,
                                                     ));
-                                                } else if is_failed {
+                                                } else if is_failed || is_unusable {
                                                     let tip = if is_expired {
                                                         format!(
                                                             "{} • Ảnh đã hết hạn trên máy chủ Zalo (HTTP 404) và chưa được lưu đệm cục bộ • Nhấp để thử lại",
@@ -6953,6 +7281,11 @@ impl ZaloNativeApp {
                                                     } else if let Some(r) = fail_reason {
                                                         format!(
                                                             "{} • Lỗi tải ảnh: {r} • Nhấp để thử tải lại",
+                                                            format_search_ts(item.timestamp_ms)
+                                                        )
+                                                    } else if is_failed {
+                                                        format!(
+                                                            "{} • Chưa tải được ảnh • Nhấp để thử tải lại",
                                                             format_search_ts(item.timestamp_ms)
                                                         )
                                                     } else {
@@ -7152,45 +7485,61 @@ impl ZaloNativeApp {
         let mut trigger_search = false;
         let mut lookup_phone = false;
         let mut jump_hit: Option<SearchHit> = None;
-        let mut open_lightbox_global: Option<(String, String, String)> = None;
+        let mut open_lightbox_global: Option<(String, String, String, String)> = None;
         let mut open_external: Option<String> = None;
         let mut queue_media: Vec<String> = Vec::new();
         let mut retry_media: Vec<(String, String, bool)> = Vec::new();
         let mut open_conv_id: Option<String> = None;
         let mut open_dm: Option<PhoneLookupUser> = None;
+        let max_sz = modal_inner_max_size(ctx, Vec2::new(280.0, 200.0));
+        let def_sz = Vec2::new(680.0, 520.0).min(max_sz);
 
         egui::Window::new("Tìm kiếm chung & tra số điện thoại")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size(Vec2::new(680.0, 520.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let pill_w = (ui.available_width() - 78.0).max(180.0);
-                    Frame::new()
-                        .fill(t.input_bg)
-                        .stroke(Stroke::new(1.0_f32, t.border))
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            let te = ui.add(
-                                egui::TextEdit::singleline(&mut self.global_search_query)
-                                    .frame(false)
-                                    .hint_text("Tìm hội thoại, tin nhắn, file, link trên toàn bộ lịch sử...")
-                                    .desired_width((pill_w - 20.0).max(140.0)),
-                            );
-                            if te.changed()
-                                || (te.has_focus()
-                                    && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
-                            {
-                                trigger_search = true;
-                            }
-                        });
-                    if paint_pill_button(ui, "Tìm", false, CornerRadius::same(12), &t).clicked() {
-                        trigger_search = true;
-                    }
-                });
+                let mut trigger_search_btn = false;
+                let mut trigger_search_input = false;
+                let _ = render_right_action_row(
+                    ui,
+                    30.0,
+                    |ui| {
+                        if paint_pill_button(ui, "Tìm", false, CornerRadius::same(12), &t).clicked()
+                        {
+                            trigger_search_btn = true;
+                        }
+                    },
+                    |ui| {
+                        let pill_w = ui.available_width().max(100.0);
+                        Frame::new()
+                            .fill(t.input_bg)
+                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                let te = ui.add(
+                                    egui::TextEdit::singleline(&mut self.global_search_query)
+                                        .frame(false)
+                                        .hint_text("Tìm hội thoại, tin nhắn, file, link trên toàn bộ lịch sử...")
+                                        .interactive(self.lightbox.is_none())
+                                        .desired_width((pill_w - 22.0).max(70.0)),
+                                );
+                                if te.changed()
+                                    || (te.has_focus()
+                                        && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+                                {
+                                    trigger_search_input = true;
+                                }
+                            });
+                    },
+                );
+                if trigger_search_btn || trigger_search_input {
+                    trigger_search = true;
+                }
                 ui.add_space(8.0);
                 let prev_scope = self.global_search_scope;
                 paint_segmented_tabs(
@@ -7218,7 +7567,8 @@ impl ZaloNativeApp {
                     .corner_radius(phone_cr)
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        let phone_input_w = (ui.available_width() - 220.0).clamp(110.0, 175.0);
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new("Tìm bạn qua SĐT:")
                                     .size(12.0)
@@ -7235,7 +7585,8 @@ impl ZaloNativeApp {
                                         egui::TextEdit::singleline(&mut self.phone_lookup_input)
                                             .frame(false)
                                             .hint_text("Ví dụ: 0912345678 hoặc +84...")
-                                            .desired_width(175.0),
+                                            .interactive(self.lightbox.is_none())
+                                            .desired_width(phone_input_w),
                                     );
                                     if pe.has_focus()
                                         && ctx.input(|i| i.key_pressed(egui::Key::Enter))
@@ -7257,37 +7608,10 @@ impl ZaloNativeApp {
                         }
                         if let Some(u) = &self.phone_lookup_result {
                             ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                render_avatar_with_cache(
-                                    ui,
-                                    &self.avatar_textures,
-                                    &u.avatar_url,
-                                    &u.display_name,
-                                    false,
-                                    34.0,
-                                    None,
-                                );
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(&u.display_name)
-                                            .size(13.0)
-                                            .strong()
-                                            .color(t.text_primary),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("{} • UID {}", u.phone, u.uid))
-                                            .size(11.0)
-                                            .color(t.text_muted),
-                                    );
-                                    if !u.status.is_empty() {
-                                        ui.label(
-                                            RichText::new(clamp_ui_text(&u.status, 65))
-                                                .size(11.0)
-                                                .color(t.text_muted),
-                                        );
-                                    }
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let _ = render_right_action_row(
+                                ui,
+                                44.0,
+                                |ui| {
                                     if paint_gradient_cta_button(
                                         ui,
                                         "Nhắn tin ngay",
@@ -7299,8 +7623,50 @@ impl ZaloNativeApp {
                                     {
                                         open_dm = Some(u.clone());
                                     }
-                                });
-                            });
+                                },
+                                |ui| {
+                                    render_avatar_with_cache(
+                                        ui,
+                                        &self.avatar_textures,
+                                        &u.avatar_url,
+                                        &u.display_name,
+                                        false,
+                                        34.0,
+                                        None,
+                                    );
+                                    let txt_w = ui.available_width().max(40.0);
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(txt_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&u.display_name)
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(t.text_primary),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{} • UID {}", u.phone, u.uid))
+                                                    .size(11.0)
+                                                    .color(t.text_muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if !u.status.is_empty() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(clamp_ui_text(&u.status, 65))
+                                                        .size(11.0)
+                                                        .color(t.text_muted),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    });
+                                },
+                            );
                         }
                     });
                 paint_elevated_card_bg(
@@ -7361,23 +7727,10 @@ impl ZaloNativeApp {
                                 .corner_radius(res_cr)
                                 .inner_margin(Margin::symmetric(10, 6))
                                 .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(&c.name)
-                                                .size(13.0)
-                                                .strong()
-                                                .color(t.text_primary),
-                                        );
-                                        ui.label(
-                                            RichText::new(if c.is_group {
-                                                "[Hội thoại nhóm]"
-                                            } else {
-                                                "[Hội thoại 1-1]"
-                                            })
-                                            .size(11.0)
-                                            .color(t.text_muted),
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let _ = render_right_action_row(
+                                        ui,
+                                        26.0,
+                                        |ui| {
                                             if paint_pill_button(
                                                 ui,
                                                 "Mở chat",
@@ -7389,13 +7742,39 @@ impl ZaloNativeApp {
                                             {
                                                 open_conv_id = Some(c.id.clone());
                                             }
-                                        });
-                                    });
+                                        },
+                                        |ui| {
+                                            let left_w = ui.available_width().max(60.0);
+                                            let tag = if c.is_group {
+                                                "[Hội thoại nhóm]"
+                                            } else {
+                                                "[Hội thoại 1-1]"
+                                            };
+                                            let name_max = (left_w - 108.0).max(40.0);
+                                            ui.scope(|ui| {
+                                                ui.set_max_width(name_max);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&c.name)
+                                                            .size(13.0)
+                                                            .strong()
+                                                            .color(t.text_primary),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            });
+                                            ui.label(
+                                                RichText::new(tag)
+                                                    .size(11.0)
+                                                    .color(t.text_muted),
+                                            );
+                                        },
+                                    );
                                 });
                             ui.add_space(4.0);
                         }
                         if self.global_search_scope == GlobalSearchScope::Media {
-                            let cols = ((ui.available_width() + 8.0) / 132.0).floor().max(3.0) as usize;
+                            let cols = ((ui.available_width() + 8.0) / 132.0).floor().max(2.0) as usize;
                             let card_w = ((ui.available_width()
                                 - (cols.saturating_sub(1) as f32) * 8.0)
                                 / cols as f32)
@@ -7420,10 +7799,10 @@ impl ZaloNativeApp {
                                             retry_media.push((
                                                 hit.msg.thumb_url.clone(),
                                                 hit.msg.file_url.clone(),
-                                                hit.msg.msg_type.contains("video"),
+                                                is_video_msg_type(&hit.msg.msg_type),
                                             ));
                                         } else if ev.open_preview {
-                                            if hit.msg.msg_type.contains("video") {
+                                            if is_video_msg_type(&hit.msg.msg_type) {
                                                 let u = if is_safe_http_url(&hit.msg.file_url) {
                                                     hit.msg.file_url.as_str()
                                                 } else if is_safe_http_url(&hit.msg.thumb_url) {
@@ -7436,6 +7815,7 @@ impl ZaloNativeApp {
                                                 }
                                             } else {
                                                 open_lightbox_global = Some((
+                                                    hit.conv_id.clone(),
                                                     hit.msg.msg_id.clone(),
                                                     hit.msg.thumb_url.clone(),
                                                     hit.msg.file_url.clone(),
@@ -7478,13 +7858,27 @@ impl ZaloNativeApp {
                                                     &t,
                                                     &mut queue_media,
                                                 );
-                                                let has_thumb = !best_preview_thumb_url(&hit.msg, &self.failed_images).is_empty();
-                                                let is_vid = hit.msg.msg_type.contains("video");
-                                                let has_fail = !has_thumb
-                                                    && item_failure_reason(&hit.msg, &self.failed_image_reasons)
-                                                        .is_some();
+                                                let thumb_u = best_preview_thumb_url_in_cache(
+                                                    &hit.msg,
+                                                    &self.failed_images,
+                                                    Some(&self.media_textures),
+                                                );
+                                                let is_vid = is_video_msg_type(&hit.msg.msg_type);
+                                                let has_any_http =
+                                                    is_safe_http_url(&hit.msg.thumb_url)
+                                                        || is_safe_http_url(&hit.msg.file_url);
+                                                let has_fail = thumb_u.is_empty() && has_any_http;
                                                 t_resp.context_menu(|ui| {
-                                                    if is_vid && has_fail
+                                                    if !is_vid && has_fail
+                                                        && ui.button("Thử tải lại ảnh").clicked()
+                                                    {
+                                                        retry_media.push((
+                                                            hit.msg.thumb_url.clone(),
+                                                            hit.msg.file_url.clone(),
+                                                            false,
+                                                        ));
+                                                        ui.close_menu();
+                                                    } else if is_vid && has_fail
                                                         && ui.button("Thử tải lại ảnh xem trước").clicked()
                                                     {
                                                         retry_media.push((
@@ -7519,8 +7913,11 @@ impl ZaloNativeApp {
                                                             hit.msg.file_url.clone(),
                                                             false,
                                                         ));
-                                                    } else {
+                                                    } else if !thumb_u.is_empty()
+                                                        || is_safe_http_url(&hit.msg.file_url)
+                                                    {
                                                         open_lightbox_global = Some((
+                                                            hit.conv_id.clone(),
                                                             hit.msg.msg_id.clone(),
                                                             hit.msg.thumb_url.clone(),
                                                             hit.msg.file_url.clone(),
@@ -7528,22 +7925,13 @@ impl ZaloNativeApp {
                                                     }
                                                 }
                                             }
+                                            let body_w = ui.available_width().max(80.0);
                                             ui.vertical(|ui| {
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        RichText::new(&hit.conv_name)
-                                                            .size(13.0)
-                                                            .strong()
-                                                            .color(t.accent),
-                                                    );
-                                                    if hit.is_group {
-                                                        ui.label(
-                                                            RichText::new("[Nhóm]")
-                                                                .size(11.0)
-                                                                .color(t.text_muted),
-                                                        );
-                                                    }
-                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.set_max_width(body_w);
+                                                let _ = render_right_action_row(
+                                                    ui,
+                                                    24.0,
+                                                    |ui| {
                                                         if hit.msg.msg_id.is_empty() {
                                                             if paint_pill_button(
                                                                 ui,
@@ -7576,18 +7964,47 @@ impl ZaloNativeApp {
                                                                 .color(t.text_muted),
                                                             );
                                                         }
-                                                    });
-                                                });
+                                                    },
+                                                    |ui| {
+                                                        let lw = ui.available_width().max(40.0);
+                                                        let tag_reserve =
+                                                            if hit.is_group { 48.0 } else { 0.0 };
+                                                        ui.scope(|ui| {
+                                                            ui.set_max_width(
+                                                                (lw - tag_reserve).max(32.0),
+                                                            );
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&hit.conv_name)
+                                                                        .size(13.0)
+                                                                        .strong()
+                                                                        .color(t.accent),
+                                                                )
+                                                                .truncate(),
+                                                            );
+                                                        });
+                                                        if hit.is_group {
+                                                            ui.label(
+                                                                RichText::new("[Nhóm]")
+                                                                    .size(11.0)
+                                                                    .color(t.text_muted),
+                                                            );
+                                                        }
+                                                    },
+                                                );
                                                 let body = if !hit.msg.content.is_empty() {
                                                     clamp_ui_text(&hit.msg.content.replace('\n', " "), 110)
                                                 } else {
                                                     hit.msg.file_url.clone()
                                                 };
                                                 if !body.is_empty() {
-                                                    ui.label(
-                                                        RichText::new(body)
-                                                            .size(12.0)
-                                                            .color(t.text_primary),
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(body)
+                                                                .size(12.0)
+                                                                .color(t.text_primary),
+                                                        )
+                                                        .wrap(),
                                                     );
                                                 }
                                             });
@@ -7609,9 +8026,20 @@ impl ZaloNativeApp {
         if let Some(u) = open_external {
             self.open_external_url(&u);
         }
-        if let Some((msg_id, thumb_u, file_u)) = open_lightbox_global {
-            let items: Vec<ChatMessage> = self.global_search_hits.iter().map(|h| h.msg.clone()).collect();
-            self.open_image_lightbox(&items, &msg_id, &thumb_u, &file_u);
+        if let Some((conv_id, msg_id, thumb_u, file_u)) = open_lightbox_global {
+            let items: Vec<ChatMessage> = self
+                .global_search_hits
+                .iter()
+                .filter(|h| h.conv_id == conv_id)
+                .map(|h| {
+                    let mut m = h.msg.clone();
+                    if m.conv_id.is_empty() {
+                        m.conv_id = h.conv_id.clone();
+                    }
+                    m
+                })
+                .collect();
+            self.open_image_lightbox_scoped(&items, &conv_id, &msg_id, &thumb_u, &file_u);
         }
         if trigger_search {
             self.trigger_global_search();
@@ -7666,18 +8094,23 @@ impl ZaloNativeApp {
             "Xem vị trí trên bản đồ (OpenStreetMap)"
         };
 
+        let max_sz = modal_inner_max_size(ctx, Vec2::new(280.0, 200.0));
+        let def_sz = Vec2::new(660.0, 560.0).min(max_sz);
+
         egui::Window::new(title)
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size(Vec2::new(660.0, 560.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let se = ui.add(
                         egui::TextEdit::singleline(&mut mm.search_query)
                             .hint_text("Tìm địa điểm (Nominatim OSM)...")
-                            .desired_width((ui.available_width() - 230.0).max(130.0)),
+                            .interactive(self.lightbox.is_none())
+                            .desired_width((ui.available_width() - 230.0).clamp(110.0, 320.0)),
                     );
                     if se.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
                         trigger_place_search = true;
@@ -7698,12 +8131,13 @@ impl ZaloNativeApp {
                     }
                 });
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Tọa độ:").size(11.5).color(t.text_muted));
                     ui.add(
                         egui::TextEdit::singleline(&mut mm.coord_input)
                             .hint_text("lat, lon (VD: 10.7769, 106.7009)")
-                            .desired_width(185.0),
+                            .interactive(self.lightbox.is_none())
+                            .desired_width(185.0_f32.min((ui.available_width() - 120.0).max(100.0))),
                     );
                     if ui.small_button("Đi tới tọa độ").clicked() {
                         if let Some((lat, lon)) = parse_lat_lon_pair(&mm.coord_input) {
@@ -7756,8 +8190,8 @@ impl ZaloNativeApp {
 
                 ui.add_space(6.0);
                 let footer_reserve = if mm.pick_mode { 76.0 } else { 40.0 };
-                let map_h = (ui.available_height() - footer_reserve).max(240.0);
-                let map_size = Vec2::new(ui.available_width().max(320.0), map_h);
+                let map_h = (ui.available_height() - footer_reserve).max(140.0);
+                let map_size = Vec2::new(ui.available_width().max(220.0), map_h);
                 let (map_rect, resp) = ui.allocate_exact_size(map_size, Sense::click_and_drag());
                 let vc = map_rect.center();
 
@@ -7866,7 +8300,7 @@ impl ZaloNativeApp {
                 );
 
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.small_button("Google Maps").clicked() {
                         open_external = Some(google_maps_url(mm.marker_lat, mm.marker_lon));
                     }
@@ -7885,25 +8319,32 @@ impl ZaloNativeApp {
 
                 if mm.pick_mode {
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Nhãn vị trí:").size(12.0).color(t.text_muted));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut mm.label)
-                                .hint_text("Tên địa điểm...")
-                                .desired_width((ui.available_width() - 110.0).max(140.0)),
-                        );
-                        if paint_gradient_cta_button(
-                            ui,
-                            "Gửi vị trí",
-                            Vec2::new(98.0, 28.0),
-                            CornerRadius::same(10),
-                            &t,
-                        )
-                        .clicked()
-                        {
-                            trigger_send = true;
-                        }
-                    });
+                    let _ = render_right_action_row(
+                        ui,
+                        30.0,
+                        |ui| {
+                            if paint_gradient_cta_button(
+                                ui,
+                                "Gửi vị trí",
+                                Vec2::new(98.0, 28.0),
+                                CornerRadius::same(10),
+                                &t,
+                            )
+                            .clicked()
+                            {
+                                trigger_send = true;
+                            }
+                        },
+                        |ui| {
+                            ui.label(RichText::new("Nhãn vị trí:").size(12.0).color(t.text_muted));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut mm.label)
+                                    .hint_text("Tên địa điểm...")
+                                    .interactive(self.lightbox.is_none())
+                                    .desired_width(ui.available_width().max(80.0)),
+                            );
+                        },
+                    );
                 }
             });
 
@@ -7957,11 +8398,15 @@ impl ZaloNativeApp {
         let mut do_send = false;
         let convs = self.conversations.clone();
 
+        let max_sz = modal_inner_max_size(ctx, Vec2::new(260.0, 180.0));
+        let def_sz = Vec2::new(430.0, 480.0).min(max_sz);
+
         egui::Window::new("Chuyển tiếp tin nhắn")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size(Vec2::new(430.0, 480.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 Frame::new()
@@ -7975,19 +8420,24 @@ impl ZaloNativeApp {
                         } else {
                             fm.msg.file_url.clone()
                         };
-                        ui.label(RichText::new(preview).size(12.0).color(t.text_primary));
+                        ui.add(
+                            egui::Label::new(RichText::new(preview).size(12.0).color(t.text_primary))
+                                .wrap(),
+                        );
                     });
                 ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut fm.filter)
                         .hint_text("Tìm hội thoại để chuyển tiếp...")
+                        .interactive(self.lightbox.is_none())
                         .desired_width(ui.available_width()),
                 );
                 ui.add_space(6.0);
                 let q = fm.filter.trim().to_lowercase();
+                let list_h = (ui.available_height() - 48.0).clamp(100.0, 280.0);
                 ScrollArea::vertical()
                     .id_salt("forward-conv-list")
-                    .max_height(280.0)
+                    .max_height(list_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for c in convs
@@ -8083,11 +8533,15 @@ impl ZaloNativeApp {
             .map(|(_, arc_m)| Arc::clone(arc_m))
             .unwrap_or_default();
 
+        let max_sz = modal_inner_max_size(ctx, Vec2::new(260.0, 180.0));
+        let def_sz = Vec2::new(430.0, 480.0).min(max_sz);
+
         egui::Window::new(format!("Gọi nhóm — {}", clamp_ui_text(&modal.conv_name, 36)))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size(Vec2::new(430.0, 480.0))
+            .default_size(def_sz)
+            .max_size(max_sz)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -8137,9 +8591,10 @@ impl ZaloNativeApp {
                     });
                 }
 
+                let list_h = (ui.available_height() - 48.0).clamp(100.0, 290.0);
                 ScrollArea::vertical()
                     .id_salt(("group-call-member-list", &modal.conv_id))
-                    .max_height(290.0)
+                    .max_height(list_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let others: Vec<&GroupMemberItem> = members
@@ -8280,15 +8735,19 @@ impl ZaloNativeApp {
                     .corner_radius(cr)
                     .inner_margin(Margin::symmetric(14, 9))
                     .show(ui, |ui| {
+                        ui.set_max_width((screen.width() - 56.0).clamp(180.0, 560.0));
                         ui.horizontal(|ui| {
                             let (dot_r, _) =
                                 ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                             ui.painter().circle_filled(dot_r.center(), 4.0, accent_col);
-                            ui.label(
-                                RichText::new(text)
-                                    .size(12.5)
-                                    .strong()
-                                    .color(t.text_primary),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(text)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(t.text_primary),
+                                )
+                                .wrap(),
                             );
                         });
                     });
@@ -8389,28 +8848,56 @@ impl ZaloNativeApp {
         let t = cur.spec();
         let mut chosen: Option<ThemePreset> = None;
 
+        let max_sz = modal_inner_max_size(ctx, Vec2::new(260.0, 180.0));
+        let max_modal_w = max_sz.x;
+        let max_modal_h = max_sz.y;
+        let cols: usize = if max_modal_w >= 736.0 {
+            3
+        } else if max_modal_w >= 490.0 {
+            2
+        } else {
+            1
+        };
+        let card_w: f32 = if cols == 3 {
+            220.0
+        } else {
+            ((max_modal_w - 44.0 - (cols.saturating_sub(1) as f32) * 32.0) / cols as f32)
+                .clamp(170.0, 236.0)
+        };
+        let modal_w = (cols as f32 * (card_w + 20.0)
+            + (cols.saturating_sub(1) as f32) * 10.0
+            + 24.0)
+            .min(max_modal_w);
+        let max_grid_h = (max_modal_h - 110.0).clamp(140.0, 560.0);
+        let rows = ThemePreset::ALL.len().div_ceil(cols);
+        let est_grid_h = (rows as f32 * 116.0).min(max_grid_h);
+        let est_modal_h = (est_grid_h + 106.0).min(max_modal_h);
+
         egui::Window::new("Phong cách giao diện LVZ (Style Studio)")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
-            .default_width(736.0)
+            .default_size(Vec2::new(modal_w, est_modal_h))
+            .max_size(Vec2::new(max_modal_w, max_modal_h))
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("Chọn style pastel gradient hoặc cổ điển cho LVZ (tự động lưu theo profile; bấm Ctrl+Shift+T để đổi nhanh).")
-                        .size(12.0)
-                        .color(t.text_muted),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Chọn style pastel gradient hoặc cổ điển cho LVZ (tự động lưu theo profile; bấm Ctrl+Shift+T để đổi nhanh).")
+                            .size(12.0)
+                            .color(t.text_muted),
+                    )
+                    .wrap(),
                 );
                 ui.add_space(10.0);
 
-                let max_grid_h = (ctx.screen_rect().height() - 120.0).max(240.0);
                 ScrollArea::vertical()
                     .id_salt("lvz-theme-studio-scroll")
                     .max_height(max_grid_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         egui::Grid::new("lvz-theme-studio-grid")
-                            .num_columns(3)
+                            .num_columns(cols)
                             .spacing([10.0, 10.0])
                             .show(ui, |ui| {
                                 for (idx, &preset) in ThemePreset::ALL.iter().enumerate() {
@@ -8423,10 +8910,10 @@ impl ZaloNativeApp {
                                         .inner_margin(Margin::same(9))
                                         .show(ui, |ui| {
                                             ui.vertical(|ui| {
-                                                ui.set_width(220.0);
-                                                ui.set_max_width(220.0);
+                                                ui.set_width(card_w);
+                                                ui.set_max_width(card_w);
                                                 let (preview_rect, _) = ui.allocate_exact_size(
-                                                    Vec2::new(220.0, 54.0),
+                                                    Vec2::new(card_w, 54.0),
                                                     Sense::hover(),
                                                 );
                                                 paint_theme_preview(
@@ -8437,7 +8924,7 @@ impl ZaloNativeApp {
                                                 );
                                                 ui.add_space(6.0);
                                                 ui.allocate_ui_with_layout(
-                                                    Vec2::new(220.0, 20.0),
+                                                    Vec2::new(card_w, 20.0),
                                                     Layout::right_to_left(Align::Center),
                                                     |ui| {
                                                         if is_active {
@@ -8534,7 +9021,7 @@ impl ZaloNativeApp {
                                     if card_resp.clicked() {
                                         chosen = Some(preset);
                                     }
-                                    if idx % 3 == 2 {
+                                    if idx % cols == cols - 1 {
                                         ui.end_row();
                                     }
                                 }
@@ -8564,37 +9051,48 @@ impl ZaloNativeApp {
         let mut launch_target: Option<Option<String>> = None;
         let mut refresh_profiles = false;
 
+        let max_sz = modal_inner_max_size(ctx, Vec2::new(260.0, 180.0));
+        let def_w = 370.0_f32.min(max_sz.x);
+
         egui::Window::new("Nhiều tài khoản LVZ (Multi-Account)")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
-            .default_width(370.0)
+            .default_width(def_w)
+            .max_size(max_sz)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Profile hiện tại: [{}] {}",
-                        current_label,
-                        if self.logged_name.is_empty() {
-                            "(chưa đăng nhập)".to_string()
-                        } else {
-                            format!("— {}", self.logged_name)
-                        }
-                    ))
-                    .strong(),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Profile hiện tại: [{}] {}",
+                            current_label,
+                            if self.logged_name.is_empty() {
+                                "(chưa đăng nhập)".to_string()
+                            } else {
+                                format!("— {}", self.logged_name)
+                            }
+                        ))
+                        .strong(),
+                    )
+                    .wrap(),
                 );
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Mỗi profile có SQLite & session riêng (~47 MB RAM/cửa sổ), chạy song song không đụng nhau.")
-                        .size(11.5)
-                        .color(t.text_muted),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Mỗi profile có SQLite & session riêng (~47 MB RAM/cửa sổ), chạy song song không đụng nhau.")
+                            .size(11.5)
+                            .color(t.text_muted),
+                    )
+                    .wrap(),
                 );
                 ui.add_space(10.0);
 
+                let cta_w = ui.available_width().clamp(200.0, 340.0);
                 if paint_gradient_cta_button(
                     ui,
                     &format!("+ Mở cửa sổ tài khoản mới ({next_auto})"),
-                    Vec2::new(340.0, 34.0),
+                    Vec2::new(cta_w, 34.0),
                     CornerRadius::same(12),
                     &t,
                 )
@@ -8614,10 +9112,11 @@ impl ZaloNativeApp {
                 }
 
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Hoặc tên profile:");
                     let te = ui.add(
                         egui::TextEdit::singleline(&mut self.new_profile_input)
+                            .interactive(self.lightbox.is_none())
                             .desired_width(150.0)
                             .hint_text("vd: acc2, work, shop"),
                     );
@@ -8641,23 +9140,35 @@ impl ZaloNativeApp {
 
                 ui.add_space(10.0);
                 ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Các profile đã có trên máy:").strong().size(12.5));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let _ = render_right_action_row(
+                    ui,
+                    22.0,
+                    |ui| {
                         if ui.small_button("Làm mới").clicked() {
                             refresh_profiles = true;
                         }
-                    });
-                });
+                    },
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Các profile đã có trên máy:")
+                                    .strong()
+                                    .size(12.5),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
                 ui.add_space(4.0);
 
                 let default_launching = self
                     .recently_launched_profiles
                     .get("default")
                     .is_some_and(|ts| ts.elapsed() < Duration::from_secs(5));
-                ui.horizontal(|ui| {
-                    ui.label("• default (tài khoản chính)");
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let _ = render_right_action_row(
+                    ui,
+                    22.0,
+                    |ui| {
                         if self.active_profile.is_none() {
                             ui.label(RichText::new("Đang mở").size(11.5).color(t.online_dot));
                         } else if default_launching {
@@ -8665,8 +9176,11 @@ impl ZaloNativeApp {
                         } else if ui.small_button("Mở").clicked() {
                             launch_target = Some(None);
                         }
-                    });
-                });
+                    },
+                    |ui| {
+                        ui.add(egui::Label::new("• default (tài khoản chính)").truncate());
+                    },
+                );
 
                 for p in &saved_profiles {
                     let key = p.to_ascii_lowercase();
@@ -8675,9 +9189,10 @@ impl ZaloNativeApp {
                         .recently_launched_profiles
                         .get(&key)
                         .is_some_and(|ts| ts.elapsed() < Duration::from_secs(5));
-                    ui.horizontal(|ui| {
-                        ui.label(format!("• {p}"));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let _ = render_right_action_row(
+                        ui,
+                        22.0,
+                        |ui| {
                             if is_current {
                                 ui.label(RichText::new("Đang mở").size(11.5).color(t.online_dot));
                             } else if is_launching {
@@ -8685,8 +9200,11 @@ impl ZaloNativeApp {
                             } else if ui.small_button("Mở").clicked() {
                                 launch_target = Some(Some(p.clone()));
                             }
-                        });
-                    });
+                        },
+                        |ui| {
+                            ui.add(egui::Label::new(format!("• {p}")).truncate());
+                        },
+                    );
                 }
 
                 if let Some(err) = &self.account_launch_error {
@@ -8762,6 +9280,15 @@ impl eframe::App for ZaloNativeApp {
             self.set_theme(ctx, next);
         }
 
+        if let Some(lb) = &mut self.lightbox {
+            if !lb.took_focus {
+                if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(focused_id));
+                }
+                lb.took_focus = true;
+            }
+        }
+
         if self.auth_phase == AuthPhase::Authenticated {
             if !blocking_modal
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
@@ -8828,6 +9355,15 @@ impl eframe::App for ZaloNativeApp {
             self.last_ram_sample = Instant::now();
         }
 
+        if let Some(lb) = &mut self.lightbox {
+            if !lb.took_focus {
+                if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(focused_id));
+                }
+                lb.took_focus = true;
+            }
+        }
+
         if self.auth_phase == AuthPhase::Authenticated {
             self.render_main_chat(ctx);
         } else {
@@ -8859,8 +9395,12 @@ impl eframe::App for ZaloNativeApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let _ = self.worker.tx.send(UiCommand::Shutdown);
+        self.worker.shutdown_and_wait();
     }
+}
+
+fn modal_inner_max_size(ctx: &egui::Context, min_sz: Vec2) -> Vec2 {
+    (ctx.screen_rect().size() - Vec2::new(36.0, 64.0)).max(min_sz)
 }
 
 fn build_theme_visuals(t: ThemeSpec) -> egui::Visuals {
@@ -9016,6 +9556,313 @@ fn paint_pill_button(
     resp
 }
 
+fn render_active_call_banner(
+    ui: &mut egui::Ui,
+    call_label: &str,
+    t: &ThemeSpec,
+) -> (bool, Rect, Rect) {
+    let mut end_call_clicked = false;
+    let mut left_rect = Rect::NOTHING;
+    let mut right_rect = Rect::NOTHING;
+    let call_stroke = Stroke::new(
+        1.2_f32,
+        Color32::from_rgba_unmultiplied(t.online_dot.r(), t.online_dot.g(), t.online_dot.b(), 150),
+    );
+    Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .inner_margin(Margin::symmetric(16, 4))
+        .show(ui, |ui| {
+            let cr = CornerRadius::same(12);
+            let slot = ui.painter().add(Shape::Noop);
+            let br = Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .corner_radius(cr)
+                .inner_margin(Margin::symmetric(14, 7))
+                .show(ui, |ui| {
+                    let (lr, rr) = render_right_action_row(
+                        ui,
+                        28.0,
+                        |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Kết thúc")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(190, 24, 54))
+                                    .corner_radius(CornerRadius::same(9)),
+                                )
+                                .clicked()
+                            {
+                                end_call_clicked = true;
+                            }
+                        },
+                        |ui| {
+                            ui.spinner();
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(call_label)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(t.text_primary),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(call_label);
+                        },
+                    );
+                    left_rect = lr;
+                    right_rect = rr;
+                });
+            paint_elevated_card_bg(
+                ui.painter(),
+                slot,
+                br.response.rect,
+                cr,
+                t.card_bg,
+                call_stroke,
+                Some((t.shadow_color, 10, [0, 2])),
+            );
+        });
+    (end_call_clicked, left_rect, right_rect)
+}
+
+fn render_mobile_sync_banner(
+    ui: &mut egui::Ui,
+    active: bool,
+    banner_text: &str,
+    t: &ThemeSpec,
+) -> (bool, bool, Rect, Rect) {
+    let mut cancel_mobile = false;
+    let mut dismiss_banner = false;
+    let mut left_rect = Rect::NOTHING;
+    let mut right_rect = Rect::NOTHING;
+    let banner_kind = classify_mobile_sync_banner(active, banner_text);
+    let banner_base = match banner_kind {
+        MobileSyncBannerKind::Active => t.accent,
+        MobileSyncBannerKind::Success => t.online_dot,
+        MobileSyncBannerKind::Warning => t.warn_fg,
+        MobileSyncBannerKind::Error => t.error_fg,
+    };
+    let banner_stroke = Stroke::new(
+        1.2_f32,
+        Color32::from_rgba_unmultiplied(
+            banner_base.r(),
+            banner_base.g(),
+            banner_base.b(),
+            135,
+        ),
+    );
+    Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .inner_margin(Margin::symmetric(16, 6))
+        .show(ui, |ui| {
+            let cr = CornerRadius::same(12);
+            let slot = ui.painter().add(Shape::Noop);
+            let br = Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .corner_radius(cr)
+                .inner_margin(Margin::symmetric(14, 7))
+                .show(ui, |ui| {
+                    let (lr, rr) = render_right_action_row(
+                        ui,
+                        28.0,
+                        |ui| {
+                            if active {
+                                if paint_pill_button(ui, "Hủy", false, CornerRadius::same(9), t)
+                                    .clicked()
+                                {
+                                    cancel_mobile = true;
+                                }
+                            } else if paint_pill_button(
+                                ui,
+                                "Đóng",
+                                false,
+                                CornerRadius::same(9),
+                                t,
+                            )
+                            .clicked()
+                            {
+                                dismiss_banner = true;
+                            }
+                        },
+                        |ui| {
+                            if active {
+                                ui.spinner();
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(banner_text)
+                                        .size(12.0)
+                                        .color(t.text_primary),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(banner_text);
+                        },
+                    );
+                    left_rect = lr;
+                    right_rect = rr;
+                });
+            paint_elevated_card_bg(
+                ui.painter(),
+                slot,
+                br.response.rect,
+                cr,
+                t.card_bg,
+                banner_stroke,
+                Some((t.shadow_color, 10, [0, 2])),
+            );
+        });
+    (cancel_mobile, dismiss_banner, left_rect, right_rect)
+}
+
+fn render_history_context_banner(ui: &mut egui::Ui, t: &ThemeSpec) -> (bool, Rect, Rect) {
+    let mut jump_latest = false;
+    let mut left_rect = Rect::NOTHING;
+    let mut right_rect = Rect::NOTHING;
+    let label = "Đang xem ngữ cảnh lịch sử cũ (đã tải quanh kết quả tìm kiếm)";
+    Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .inner_margin(Margin::symmetric(16, 4))
+        .show(ui, |ui| {
+            let cr = CornerRadius::same(12);
+            let slot = ui.painter().add(Shape::Noop);
+            let hr = Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .corner_radius(cr)
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    let (lr, rr) = render_right_action_row(
+                        ui,
+                        28.0,
+                        |ui| {
+                            if paint_pill_button(
+                                ui,
+                                "Về tin nhắn mới nhất",
+                                true,
+                                CornerRadius::same(9),
+                                t,
+                            )
+                            .clicked()
+                            {
+                                jump_latest = true;
+                            }
+                        },
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(label)
+                                        .size(12.0)
+                                        .color(t.text_primary),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(label);
+                        },
+                    );
+                    left_rect = lr;
+                    right_rect = rr;
+                });
+            paint_elevated_card_bg(
+                ui.painter(),
+                slot,
+                hr.response.rect,
+                cr,
+                t.card_bg,
+                Stroke::new(1.2_f32, t.accent),
+                Some((t.shadow_color, 8, [0, 2])),
+            );
+        });
+    (jump_latest, left_rect, right_rect)
+}
+
+fn render_staged_photo_banner(
+    ui: &mut egui::Ui,
+    staged: &StagedPhoto,
+    t: &ThemeSpec,
+) -> (bool, Rect, Rect) {
+    let mut clear_staged = false;
+    let mut left_rect = Rect::NOTHING;
+    let mut right_rect = Rect::NOTHING;
+    Frame::new()
+        .fill(t.input_bg)
+        .stroke(Stroke::new(1.0_f32, t.border))
+        .corner_radius(CornerRadius::same(t.widget_radius))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            let (lr, rr) = render_right_action_row(
+                ui,
+                56.0,
+                |ui| {
+                    if paint_pill_button(ui, "Xóa", false, CornerRadius::same(8), t).clicked() {
+                        clear_staged = true;
+                    }
+                },
+                |ui| {
+                    ui.image((staged.preview_tex.id(), Vec2::splat(56.0)));
+                    let txt_w = ui.available_width().max(40.0);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(txt_w);
+                        let title = format!("{} ({}×{})", staged.filename, staged.width, staged.height);
+                        ui.add(
+                            egui::Label::new(RichText::new(&title).size(12.0).strong())
+                                .truncate(),
+                        )
+                        .on_hover_text(title);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Nhập chú thích (tùy chọn) rồi nhấn Enter/Gửi")
+                                    .size(11.0)
+                                    .color(t.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    });
+                },
+            );
+            left_rect = lr;
+            right_rect = rr;
+        });
+    (clear_staged, left_rect, right_rect)
+}
+
+fn render_right_action_row(
+    ui: &mut egui::Ui,
+    row_h: f32,
+    add_right: impl FnOnce(&mut egui::Ui),
+    add_left: impl FnOnce(&mut egui::Ui),
+) -> (Rect, Rect) {
+    let row_w = ui.available_width().max(80.0);
+    let mut right_rect = Rect::NOTHING;
+    let mut left_rect = Rect::NOTHING;
+    ui.allocate_ui_with_layout(
+        Vec2::new(row_w, row_h),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            let r_resp = ui.scope(|ui| {
+                add_right(ui);
+            });
+            right_rect = r_resp.response.rect;
+            let left_w = ui.available_width().max(0.0);
+            if left_w >= 8.0 {
+                let l_resp = ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, row_h),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_max_width(left_w);
+                        add_left(ui);
+                    },
+                );
+                left_rect = l_resp.response.rect;
+            }
+        },
+    );
+    (left_rect, right_rect)
+}
+
 fn paint_segmented_tabs<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     value: &mut T,
@@ -9039,6 +9886,22 @@ fn paint_segmented_tabs<T: Copy + PartialEq>(
             } else {
                 ((avail_w - gap * (items.len().saturating_sub(1) as f32)) / items.len() as f32)
                     .max(28.0)
+            };
+            let needed_w: f32 = if equal_width || items.is_empty() {
+                avail_w
+            } else {
+                let sum: f32 = items
+                    .iter()
+                    .map(|&(_, label)| {
+                        let g = ui.painter().layout_no_wrap(
+                            label.to_string(),
+                            FontId::proportional(11.5),
+                            t.text_muted,
+                        );
+                        (g.size().x + 16.0).max(40.0)
+                    })
+                    .sum();
+                sum + gap * (items.len().saturating_sub(1) as f32)
             };
             let mut render_tabs = |ui: &mut egui::Ui| {
                 for &(item_val, label) in items {
@@ -9092,7 +9955,7 @@ fn paint_segmented_tabs<T: Copy + PartialEq>(
                     }
                 }
             };
-            if !equal_width && avail_w < 360.0 {
+            if !equal_width && (avail_w < 360.0 || needed_w > avail_w) {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::splat(gap);
                     render_tabs(ui);
@@ -9526,9 +10389,12 @@ fn format_search_ts(ts_ms: i64) -> String {
     }
 }
 
+fn is_local_media_url(u: &str) -> bool {
+    u.trim().to_ascii_lowercase().starts_with("local://")
+}
+
 fn is_visual_media_msg(m: &ChatMessage) -> bool {
-    is_photo_msg_type(&m.msg_type)
-        || matches!(m.msg_type.as_str(), "chat.video.msg" | "chat.video.live.msg")
+    is_photo_msg_type(&m.msg_type) || is_video_msg_type(&m.msg_type)
 }
 
 fn is_http_candidate(u: &str, failed: &HashSet<String>) -> bool {
@@ -9544,24 +10410,40 @@ fn is_jxl_url(u: &str) -> bool {
     let trimmed = u.trim();
     let lower = trimmed.to_ascii_lowercase();
     let base = lower.split(['?', '#']).next().unwrap_or(lower.as_str());
-    base.ends_with(".jxl")
+    base.ends_with(".jxl") || base.contains("/jxl/") || base.ends_with("/jxl")
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn best_preview_thumb_url<'a>(m: &'a ChatMessage, failed: &HashSet<String>) -> &'a str {
+    best_preview_thumb_url_in_cache(m, failed, None)
+}
+
+fn best_preview_thumb_url_in_cache<'a>(
+    m: &'a ChatMessage,
+    failed: &HashSet<String>,
+    media_textures: Option<&HashMap<String, (TextureHandle, Vec2)>>,
+) -> &'a str {
     let thumb = m.thumb_url.trim();
     let file = m.file_url.trim();
+    let is_vid = is_video_msg_type(&m.msg_type);
+    if is_local_media_url(thumb) && media_textures.is_some_and(|mt| mt.contains_key(thumb)) {
+        return thumb;
+    }
     // Pass 1: prefer directly decodable non-JXL URLs.
     if is_http_candidate(thumb, failed) && !is_jxl_url(thumb) {
         return thumb;
     }
-    if !m.msg_type.contains("video") && is_http_candidate(file, failed) && !is_jxl_url(file) {
+    if !is_vid && is_http_candidate(file, failed) && !is_jxl_url(file) {
         return file;
     }
     // Pass 2: allow .jxl URLs so protocol::fetch_and_decode_image resolves their /jpg/ CDN variant.
     if is_http_candidate(thumb, failed) {
         return thumb;
     }
-    if !m.msg_type.contains("video") && is_http_candidate(file, failed) {
+    if !is_vid && is_http_candidate(file, failed) {
+        return file;
+    }
+    if !is_vid && is_local_media_url(file) && media_textures.is_some_and(|mt| mt.contains_key(file)) {
         return file;
     }
     ""
@@ -9640,8 +10522,10 @@ fn paint_media_thumb_box(
     t: &ThemeSpec,
     queue_media: &mut Vec<String>,
 ) {
-    let thumb_u = best_preview_thumb_url(item, failed_images);
+    let thumb_u = best_preview_thumb_url_in_cache(item, failed_images, Some(media_textures));
+    let is_vid = is_video_msg_type(&item.msg_type);
     if !thumb_u.is_empty()
+        && is_safe_http_url(thumb_u)
         && !media_textures.contains_key(thumb_u)
         && ui.is_rect_visible(rect.expand(180.0))
     {
@@ -9653,7 +10537,7 @@ fn paint_media_thumb_box(
         let uv = cover_uv_rect(*sz, rect.size());
         ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
     } else {
-        let placeholder = if item.msg_type.contains("video") {
+        let placeholder = if is_vid {
             "▶ Video"
         } else if thumb_u.is_empty() {
             match item_failure_reason(item, failed_reasons).map(classify_image_failure) {
@@ -9672,7 +10556,7 @@ fn paint_media_thumb_box(
             t.text_muted,
         );
     }
-    if item.msg_type.contains("video") {
+    if is_vid {
         let badge_r = Rect::from_min_size(rect.max - Vec2::new(24.0, 18.0), Vec2::new(20.0, 14.0));
         ui.painter().rect_filled(
             badge_r,
@@ -9700,6 +10584,10 @@ struct MediaCardAction {
     open_preview: bool,
     retry_media: bool,
     jump_msg: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    footer_ts_rect: Rect,
+    #[cfg_attr(not(test), allow(dead_code))]
+    footer_btn_rect: Rect,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9719,6 +10607,8 @@ fn render_media_search_card(
         open_preview: false,
         retry_media: false,
         jump_msg: false,
+        footer_ts_rect: Rect::NOTHING,
+        footer_btn_rect: Rect::NOTHING,
     };
     let inner_w = (card_w - 8.0).max(60.0);
     let card_cr = CornerRadius::same(if t.widget_radius <= 4 { 4 } else { 10 });
@@ -9727,15 +10617,16 @@ fn render_media_search_card(
     } else {
         Stroke::new(1.0_f32, t.border)
     };
-    let thumb_u = best_preview_thumb_url(msg, failed_images);
-    let is_vid = msg.msg_type.contains("video");
+    let thumb_u = best_preview_thumb_url_in_cache(msg, failed_images, Some(media_textures));
+    let is_vid = is_video_msg_type(&msg.msg_type);
+    let has_any_http = is_safe_http_url(&msg.thumb_url) || is_safe_http_url(&msg.file_url);
     let fail_reason = if thumb_u.is_empty() {
         item_failure_reason(msg, failed_reasons)
     } else {
         None
     };
-    let is_failed_photo = !is_vid && fail_reason.is_some();
-    let is_failed_video_thumb = is_vid && fail_reason.is_some();
+    let is_failed_photo = !is_vid && thumb_u.is_empty() && has_any_http;
+    let is_failed_video_thumb = is_vid && thumb_u.is_empty() && has_any_http;
     let slot = ui.painter().add(Shape::Noop);
     let card_resp = Frame::new()
         .fill(Color32::TRANSPARENT)
@@ -9829,14 +10720,11 @@ fn render_media_search_card(
                 )
                 .truncate(),
             );
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                ui.label(
-                    RichText::new(format_search_ts(msg.timestamp_ms))
-                        .size(9.5)
-                        .color(t.text_muted),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (ts_rect, btn_rect) = render_right_action_row(
+                ui,
+                18.0,
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     if !msg.msg_id.is_empty()
                         && !msg.msg_id.starts_with("cloud-")
                         && paint_ghost_chip(ui, "Tới tin", t.accent, t.sidebar_item_hover, 6)
@@ -9845,8 +10733,20 @@ fn render_media_search_card(
                     {
                         act.jump_msg = true;
                     }
-                });
-            });
+                },
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format_search_ts(msg.timestamp_ms))
+                                .size(9.5)
+                                .color(t.text_muted),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+            act.footer_ts_rect = ts_rect;
+            act.footer_btn_rect = btn_rect;
         });
     paint_elevated_card_bg(
         ui.painter(),
@@ -9924,8 +10824,9 @@ fn render_avatar_with_cache(
     diameter: f32,
     ring_style: Option<(Color32, Color32, Color32)>,
 ) -> egui::Response {
-    if !avatar_url.is_empty() {
-        if let Some(tex) = avatar_textures.get(avatar_url) {
+    let clean_url = avatar_url.trim();
+    if !clean_url.is_empty() {
+        if let Some(tex) = avatar_textures.get(clean_url) {
             let (rect, resp) = ui.allocate_exact_size(Vec2::splat(diameter), Sense::hover());
             ui.painter().image(
                 tex.id(),
@@ -9983,6 +10884,7 @@ fn render_avatar_with_cache(
     resp
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn render_conv_list_side_panel(
     ctx: &egui::Context,
@@ -9994,6 +10896,31 @@ fn render_conv_list_side_panel(
     failed_images: &HashSet<String>,
     t: ThemeSpec,
 ) -> ConvListRenderOutput {
+    render_conv_list_side_panel_ex(
+        ctx,
+        search_query,
+        conv_filter,
+        conversations,
+        selected_conv_id,
+        avatar_textures,
+        failed_images,
+        true,
+        t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_conv_list_side_panel_ex(
+    ctx: &egui::Context,
+    search_query: &mut String,
+    conv_filter: &mut ConvFilter,
+    conversations: &[Conversation],
+    selected_conv_id: Option<&str>,
+    avatar_textures: &HashMap<String, TextureHandle>,
+    failed_images: &HashSet<String>,
+    text_interactive: bool,
+    t: ThemeSpec,
+) -> ConvListRenderOutput {
     let mut to_fetch_avatars: Vec<String> = Vec::new();
     let mut clicked_conv: Option<String> = None;
     let mut open_global_search = false;
@@ -10001,9 +10928,18 @@ fn render_conv_list_side_panel(
     let mut toggle_unread: Option<(String, bool)> = None;
     let mut open_info: Option<String> = None;
 
+    let screen_w = ctx.screen_rect().width();
+    let (min_w, def_w, max_w) = if screen_w < 880.0 {
+        let max_conv = (screen_w - 64.0 - 280.0).clamp(200.0, 260.0);
+        (190.0_f32, 230.0_f32.min(max_conv), max_conv)
+    } else {
+        let max_conv = (screen_w - 360.0).clamp(240.0, 420.0);
+        (240.0_f32, 300.0_f32.min(max_conv), max_conv)
+    };
+
     let panel_resp = egui::SidePanel::left("zalo-conv-list")
-        .default_width(300.0)
-        .width_range(240.0..=420.0)
+        .default_width(def_w)
+        .width_range(min_w..=max_w)
         .resizable(true)
         .show_separator_line(false)
         .frame(Frame::new().fill(t.sidebar_bg).inner_margin(Margin::ZERO))
@@ -10048,6 +10984,7 @@ fn render_conv_list_side_panel(
                                             egui::TextEdit::singleline(search_query)
                                                 .frame(false)
                                                 .hint_text("Tìm hội thoại...")
+                                                .interactive(text_interactive)
                                                 .desired_width(edit_w),
                                         );
                                     });
@@ -10101,11 +11038,12 @@ fn render_conv_list_side_panel(
 
                     for idx in row_range {
                         let c = filtered[idx];
-                        if !c.avatar_url.is_empty()
-                            && !avatar_textures.contains_key(&c.avatar_url)
-                            && !failed_images.contains(&c.avatar_url)
+                        let av_u = c.avatar_url.trim();
+                        if !av_u.is_empty()
+                            && !avatar_textures.contains_key(av_u)
+                            && !failed_images.contains(av_u)
                         {
-                            to_fetch_avatars.push(c.avatar_url.clone());
+                            to_fetch_avatars.push(av_u.to_string());
                         }
                         let is_sel = selected_conv_id == Some(c.id.as_str());
 
@@ -10435,7 +11373,7 @@ fn render_chat_header_bar(
         .fill(t.surface_glass)
         .inner_margin(Margin::symmetric(compact_pad, 10))
         .show(ui, |ui| {
-            let header_w = ui.available_width().max(200.0);
+            let header_w = ui.available_width().max(120.0);
             ui.allocate_ui_with_layout(
                 Vec2::new(header_w, 42.0),
                 Layout::right_to_left(Align::Center),
@@ -10475,55 +11413,64 @@ fn render_chat_header_bar(
                         )
                     };
 
-                    // 1. Compact Status + RAM Pill
-                    let ram_text = if header_w >= 520.0 {
-                        format!("RAM {ram_private_mb:.1} MB")
-                    } else if header_w >= 380.0 {
-                        format!("{ram_private_mb:.1} MB")
-                    } else {
-                        format!("{ram_private_mb:.0}M")
-                    };
-                    let ram_pill_bg = Color32::from_rgba_unmultiplied(
-                        t.online_dot.r(),
-                        t.online_dot.g(),
-                        t.online_dot.b(),
-                        22,
-                    );
-                    let ram_pill_border = Color32::from_rgba_unmultiplied(
-                        t.online_dot.r(),
-                        t.online_dot.g(),
-                        t.online_dot.b(),
-                        70,
-                    );
-                    let ram_resp = Frame::new()
-                        .fill(ram_pill_bg)
-                        .stroke(Stroke::new(1.0_f32, ram_pill_border))
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::symmetric(9, 4))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                let (dot_r, _) =
-                                    ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                                ui.painter().circle_filled(dot_r.center(), 3.5, dot_col);
-                                ui.label(
-                                    RichText::new(ram_text)
-                                        .size(11.5)
-                                        .strong()
-                                        .color(t.online_dot),
-                                );
+                    // 1. Compact Status + RAM Pill (hidden below 305px so title keeps readable width; tooltip stays on Đồng bộ)
+                    if header_w >= 305.0 {
+                        let ram_text = if header_w >= 520.0 {
+                            format!("RAM {ram_private_mb:.1} MB")
+                        } else if header_w >= 380.0 {
+                            format!("{ram_private_mb:.1} MB")
+                        } else {
+                            format!("{ram_private_mb:.0}M")
+                        };
+                        let ram_pill_bg = Color32::from_rgba_unmultiplied(
+                            t.online_dot.r(),
+                            t.online_dot.g(),
+                            t.online_dot.b(),
+                            22,
+                        );
+                        let ram_pill_border = Color32::from_rgba_unmultiplied(
+                            t.online_dot.r(),
+                            t.online_dot.g(),
+                            t.online_dot.b(),
+                            70,
+                        );
+                        let ram_resp = Frame::new()
+                            .fill(ram_pill_bg)
+                            .stroke(Stroke::new(1.0_f32, ram_pill_border))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(9, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let (dot_r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                                    ui.painter().circle_filled(dot_r.center(), 3.5, dot_col);
+                                    ui.label(
+                                        RichText::new(ram_text)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(t.online_dot),
+                                    );
+                                });
                             });
-                        });
-                    track_right(ram_resp.response.rect);
-                    ram_resp.response.on_hover_text(status_tip);
+                        track_right(ram_resp.response.rect);
+                        ram_resp.response.on_hover_text(status_tip.clone());
+                    }
 
                     // 2. Đồng bộ ▾ Dropdown Pill
                     let sync_popup_id = ui.make_persistent_id("lvz-header-sync-menu");
                     let sync_open = ui.memory(|m| m.is_popup_open(sync_popup_id));
-                    let sync_label = if header_w < 360.0 {
+                    let sync_label = if header_w < 260.0 {
+                        "Đ.bộ"
+                    } else if header_w < 360.0 {
                         "Đ.bộ ▾"
                     } else {
                         "Đồng bộ ▾"
+                    };
+                    let sync_tip = if header_w < 305.0 {
+                        format!("Đồng bộ ĐT, đồng bộ sâu, làm mới & test thông báo\n{status_tip}")
+                    } else {
+                        "Đồng bộ ĐT, đồng bộ sâu, làm mới & test thông báo".to_string()
                     };
                     let sync_btn = paint_pill_button(
                         ui,
@@ -10532,7 +11479,7 @@ fn render_chat_header_bar(
                         CornerRadius::same(12),
                         &t,
                     )
-                    .on_hover_text("Đồng bộ ĐT, đồng bộ sâu, làm mới & test thông báo");
+                    .on_hover_text(sync_tip);
                     actions.sync_btn_rect = sync_btn.rect;
                     track_right(sync_btn.rect);
                     if sync_btn.clicked() {
@@ -10734,49 +11681,69 @@ fn render_chat_header_bar(
                     }
 
                     // Left Title & Avatar clamped strictly within remaining width
-                    let left_avail_w = ui.available_width().max(20.0);
-                    let left_resp = ui.allocate_ui_with_layout(
-                        Vec2::new(left_avail_w, 38.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.set_max_width(left_avail_w);
-                            if let Some(conv) = selected {
-                                if left_avail_w >= 88.0 {
-                                    render_avatar_with_cache(
-                                        ui,
-                                        avatar_textures,
-                                        &conv.avatar_url,
-                                        &conv.name,
-                                        conv.is_group,
-                                        36.0,
-                                        None,
-                                    );
-                                }
-                                let title_w = ui.available_width().max(16.0);
-                                ui.vertical(|ui| {
-                                    ui.set_max_width(title_w);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&conv.name)
-                                                .size(15.5)
-                                                .strong()
-                                                .color(t.text_primary),
+                    let left_avail_w = ui.available_width().max(0.0);
+                    if left_avail_w >= 12.0 {
+                        let left_resp = ui.allocate_ui_with_layout(
+                            Vec2::new(left_avail_w, 38.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(left_avail_w);
+                                if let Some(conv) = selected {
+                                    if left_avail_w >= 88.0 {
+                                        render_avatar_with_cache(
+                                            ui,
+                                            avatar_textures,
+                                            &conv.avatar_url,
+                                            &conv.name,
+                                            conv.is_group,
+                                            36.0,
+                                            None,
+                                        );
+                                    }
+                                    let title_w = ui.available_width().max(8.0);
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(title_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&conv.name)
+                                                    .size(15.5)
+                                                    .strong()
+                                                    .color(t.text_primary),
+                                            )
+                                            .truncate(),
                                         )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(&conv.name);
-                                    let sub = if conv.is_group {
-                                        format!("Nhóm • ID {}", conv.peer_id)
-                                    } else {
-                                        format!("Trò chuyện 1-1 • UID {}", conv.peer_id)
-                                    };
-                                    let show_sync_chip = !sync_status.is_empty()
-                                        && sync_status != "Realtime + Đã đồng bộ"
-                                        && header_w >= 460.0
-                                        && title_w >= 180.0;
-                                    if show_sync_chip {
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                        .on_hover_text(&conv.name);
+                                        let sub = if conv.is_group {
+                                            format!("Nhóm • ID {}", conv.peer_id)
+                                        } else {
+                                            format!("Trò chuyện 1-1 • UID {}", conv.peer_id)
+                                        };
+                                        let show_sync_chip = !sync_status.is_empty()
+                                            && sync_status != "Realtime + Đã đồng bộ"
+                                            && header_w >= 460.0
+                                            && title_w >= 180.0;
+                                        if show_sync_chip {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&sub)
+                                                            .size(11.5)
+                                                            .color(t.text_muted),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!("• {sync_status}"))
+                                                            .size(11.0)
+                                                            .color(t.accent),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(sync_status);
+                                            });
+                                        } else {
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(&sub)
@@ -10785,41 +11752,25 @@ fn render_chat_header_bar(
                                                 )
                                                 .truncate(),
                                             );
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(format!("• {sync_status}"))
-                                                        .size(11.0)
-                                                        .color(t.accent),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(sync_status);
-                                        });
-                                    } else {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&sub)
-                                                    .size(11.5)
-                                                    .color(t.text_muted),
-                                            )
-                                            .truncate(),
-                                        );
-                                    }
-                                });
-                            } else {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new("Chọn một hội thoại để bắt đầu")
-                                            .size(15.0)
-                                            .strong()
-                                            .color(t.text_primary),
-                                    )
-                                    .truncate(),
-                                );
-                            }
-                        },
-                    );
-                    actions.left_rect = left_resp.response.rect;
+                                        }
+                                    });
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Chọn một hội thoại để bắt đầu")
+                                                .size(15.0)
+                                                .strong()
+                                                .color(t.text_primary),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                            },
+                        );
+                        actions.left_rect = left_resp.response.rect;
+                    } else {
+                        actions.left_rect = Rect::from_min_size(ui.cursor().min, Vec2::ZERO);
+                    }
                 },
             );
         });
@@ -12716,5 +13667,753 @@ mod tests {
                 "w={win_w}: right controls clipped past panel: right={right_rect:?} panel={central_rect:?}"
             );
         }
+    }
+
+    fn simulate_click(
+        ctx: &egui::Context,
+        screen: Rect,
+        pos: Pos2,
+        t_base: f64,
+        mut draw: impl FnMut(&egui::Context),
+    ) {
+        for (dt, events) in [
+            (0.0, vec![egui::Event::PointerMoved(pos)]),
+            (
+                0.03,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            (
+                0.06,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t_base + dt),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| draw(ctx),
+            );
+        }
+    }
+
+    #[test]
+    fn lightbox_renders_compact_top_bar_and_visible_image_across_sizes_and_themes() {
+        let portrait_rgba = vec![210u8; 1536 * 2048 * 4];
+        let full_url = "https://cdn.example/portrait_1536x2048.jpg";
+        let thumb_url = "https://cdn.example/portrait_thumb.jpg";
+
+        for preset in [
+            ThemePreset::PastelAura,
+            ThemePreset::ZaloClassic,
+            ThemePreset::PastelDusk,
+            ThemePreset::ObsidianPrism,
+            ThemePreset::NordicSlate,
+        ] {
+            for (win_w, win_h) in [(1280.0_f32, 800.0_f32), (960.0, 700.0), (640.0, 480.0)] {
+                let ctx = egui::Context::default();
+                install_system_fonts(&ctx, false, false);
+                let (mut app, ev_tx, _cmd_rx) = ZaloNativeApp::new_for_test();
+                app.set_theme(&ctx, preset);
+                let msgs = vec![test_msg(
+                    "u1",
+                    "p1",
+                    "chat.photo",
+                    "[Hình ảnh] Anh doc 1536x2048",
+                    thumb_url,
+                    full_url,
+                )];
+                app.open_image_lightbox(&msgs, "p1", thumb_url, full_url);
+                let _ = ev_tx.send(AppEvent::FullImageReady {
+                    url: full_url.to_string(),
+                    width: 1536,
+                    height: 2048,
+                    rgba: portrait_rgba.clone(),
+                });
+                app.drain_events(&ctx);
+
+                let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(win_w, win_h));
+                for frame in 0..2 {
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            time: Some(frame as f64 * 0.05),
+                            ..Default::default()
+                        },
+                        |ctx| app.render_image_lightbox(ctx),
+                    );
+                }
+
+                let lb = app.lightbox.as_ref().expect("lightbox open");
+                assert!(
+                    lb.last_top_bar_rect.top() <= 1.0,
+                    "{} @ {win_w}x{win_h}: top bar shifted down: {:?}",
+                    preset.display_name(),
+                    lb.last_top_bar_rect
+                );
+                assert!(
+                    lb.last_top_bar_rect.height() < 110.0,
+                    "{} @ {win_w}x{win_h}: top bar expanded vertically: {:?}",
+                    preset.display_name(),
+                    lb.last_top_bar_rect
+                );
+                assert!(
+                    lb.last_top_bar_rect.right() <= win_w + 1.0,
+                    "{} @ {win_w}x{win_h}: top bar overflowed width: {:?}",
+                    preset.display_name(),
+                    lb.last_top_bar_rect
+                );
+                assert!(
+                    (lb.last_view_rect.top() - lb.last_top_bar_rect.bottom()).abs() <= 1.0
+                        || lb.last_view_rect.top() >= lb.last_top_bar_rect.bottom() - 0.5,
+                    "{} @ {win_w}x{win_h}: view_rect top {:?} invalid vs bar {:?}",
+                    preset.display_name(),
+                    lb.last_view_rect,
+                    lb.last_top_bar_rect
+                );
+                assert!(
+                    (lb.last_view_rect.bottom() - win_h).abs() <= 1.0
+                        && lb.last_view_rect.height() > 200.0,
+                    "{} @ {win_w}x{win_h}: view_rect didn't span remainder: {:?}",
+                    preset.display_name(),
+                    lb.last_view_rect
+                );
+
+                let img_rect = lb.last_img_rect.expect("image rect must be present");
+                assert!(
+                    img_rect.width() >= 100.0 && img_rect.height() >= 100.0,
+                    "{} @ {win_w}x{win_h}: img_rect too small: {:?}",
+                    preset.display_name(),
+                    img_rect
+                );
+                let aspect = img_rect.width() / img_rect.height();
+                assert!(
+                    (aspect - 1536.0 / 2048.0).abs() < 0.02,
+                    "{} @ {win_w}x{win_h}: aspect drifted: {aspect}",
+                    preset.display_name()
+                );
+
+                // Zoomed + panned image mesh must be clipped to view_rect (never over top bar).
+                let tex_id = lb.full_tex.as_ref().expect("full_tex").tex.id();
+                let view_rect = lb.last_view_rect;
+                if let Some(lb_mut) = &mut app.lightbox {
+                    lb_mut.zoom = 3.0;
+                    lb_mut.pan = Vec2::new(0.0, -500.0);
+                }
+                let zoomed_out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(0.15),
+                        ..Default::default()
+                    },
+                    |ctx| app.render_image_lightbox(ctx),
+                );
+                let mut found_img_shape = false;
+                for clipped in &zoomed_out.shapes {
+                    if let Shape::Mesh(mesh) = &clipped.shape {
+                        if mesh.texture_id == tex_id {
+                            found_img_shape = true;
+                            assert!(
+                                clipped.clip_rect.top() >= view_rect.top() - 0.5
+                                    && clipped.clip_rect.bottom() <= view_rect.bottom() + 0.5,
+                                "{} @ {win_w}x{win_h}: zoomed image clip {:?} bled outside view_rect {:?}",
+                                preset.display_name(),
+                                clipped.clip_rect,
+                                view_rect
+                            );
+                        }
+                    }
+                }
+                assert!(found_img_shape, "expected zoomed image mesh shape");
+
+                // Reset zoom=1.0: clicking inside image must NOT close; clicking backdrop MUST close.
+                if let Some(lb_mut) = &mut app.lightbox {
+                    lb_mut.zoom = 1.0;
+                    lb_mut.pan = Vec2::ZERO;
+                }
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(0.20),
+                        ..Default::default()
+                    },
+                    |ctx| app.render_image_lightbox(ctx),
+                );
+                let click_img_pos = app.lightbox.as_ref().unwrap().last_img_rect.unwrap().center();
+                simulate_click(&ctx, screen, click_img_pos, 0.25, |ctx| {
+                    app.render_image_lightbox(ctx);
+                });
+                assert!(
+                    app.lightbox.is_some(),
+                    "{} @ {win_w}x{win_h}: clicking image should NOT close lightbox",
+                    preset.display_name()
+                );
+
+                let view_r = app.lightbox.as_ref().unwrap().last_view_rect;
+                let cur_img = app.lightbox.as_ref().unwrap().last_img_rect.unwrap();
+                let backdrop_pos = Pos2::new(view_r.left() + 10.0, view_r.center().y);
+                assert!(!cur_img.contains(backdrop_pos));
+                simulate_click(&ctx, screen, backdrop_pos, 0.40, |ctx| {
+                    app.render_image_lightbox(ctx);
+                });
+                assert!(
+                    app.lightbox.is_none(),
+                    "{} @ {win_w}x{win_h}: clicking backdrop should close lightbox",
+                    preset.display_name()
+                );
+            }
+        }
+
+        // Loading & Error cards stay inside view_rect, and tiny height never panics or inverts view_rect.
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        let (mut app, ev_tx, _cmd_rx) = ZaloNativeApp::new_for_test();
+        let msgs = vec![test_msg("u1", "p_err", "chat.photo", "", "", full_url)];
+        app.open_image_lightbox(&msgs, "p_err", "", full_url);
+        let tiny_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 36.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(tiny_screen),
+                ..Default::default()
+            },
+            |ctx| app.render_image_lightbox(ctx),
+        );
+        let lb = app.lightbox.as_ref().unwrap();
+        assert!(lb.last_view_rect.height() >= 0.0, "view_rect height became negative");
+
+        let _ = ev_tx.send(AppEvent::FullImageFailed {
+            url: full_url.to_string(),
+            error: "HTTP 404 Not Found".to_string(),
+        });
+        app.drain_events(&ctx);
+        let normal_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(normal_screen),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ctx| app.render_image_lightbox(ctx),
+        );
+        let lb = app.lightbox.as_ref().unwrap();
+        let card_r = lb.last_card_rect.expect("error card rect");
+        assert!(lb.last_view_rect.contains_rect(card_r.shrink(1.0)));
+
+        // Background TextEdit must surrender focus and not capture typing while lightbox is open.
+        let conv = test_conv("u1", "1", false);
+        app.conversations.push(conv);
+        app.select_conversation("u1".to_string());
+        let draft_id = egui::Id::new(("draft-input", "u1"));
+        ctx.memory_mut(|m| m.request_focus(draft_id));
+        app.open_image_lightbox(&msgs, "p_err", "", full_url);
+        assert!(app.lightbox.is_some());
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(normal_screen),
+                time: Some(0.2),
+                events: vec![egui::Event::Text("leaked".to_string())],
+                ..Default::default()
+            },
+            |ctx| {
+                app.render_main_chat(ctx);
+                app.render_image_lightbox(ctx);
+            },
+        );
+        assert!(
+            app.draft_text.is_empty(),
+            "background draft TextEdit captured input while lightbox was open: {:?}",
+            app.draft_text
+        );
+        assert!(
+            ctx.memory(|m| m.focused()).is_none(),
+            "lightbox must clear background widget focus"
+        );
+    }
+
+    #[test]
+    fn all_banners_modals_and_media_cards_maintain_non_overlapping_bounds() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        let t = ThemePreset::PastelAura.spec();
+
+        // 1. Banners at narrow CentralPanel width (360px).
+        let dummy_tex = ctx.load_texture(
+            "staged-banner-test",
+            ColorImage::from_rgba_unmultiplied([8, 8], &[120u8; 8 * 8 * 4]),
+            TextureOptions::LINEAR,
+        );
+        let staged = StagedPhoto {
+            filename: "anh_chup_man_hinh_ten_rat_dai_khong_duoc_tran_nut_xoa_2026_final_v2.png"
+                .to_string(),
+            rgba_bytes: vec![120u8; 8 * 8 * 4],
+            width: 1920,
+            height: 1080,
+            preview_tex: dummy_tex.clone(),
+        };
+        let mut call_bounds = (Rect::NOTHING, Rect::NOTHING);
+        let mut sync_bounds = (Rect::NOTHING, Rect::NOTHING);
+        let mut hist_bounds = (Rect::NOTHING, Rect::NOTHING);
+        let mut staged_bounds = (Rect::NOTHING, Rect::NOTHING);
+        let mut card_bounds = (Rect::NOTHING, Rect::NOTHING);
+        let mut card_rect = Rect::NOTHING;
+        let mut panel_rect = Rect::NOTHING;
+
+        let media_msg = test_msg(
+            "u1",
+            "m_card",
+            "chat.photo",
+            "[Hình ảnh]",
+            "https://cdn.example/t.jpg",
+            "https://cdn.example/f.jpg",
+        );
+        let mut media_textures = HashMap::new();
+        media_textures.insert(
+            "https://cdn.example/t.jpg".to_string(),
+            (dummy_tex, Vec2::new(64.0, 64.0)),
+        );
+        let failed_images = HashSet::new();
+        let failed_reasons = HashMap::new();
+        let mut queue_media = Vec::new();
+
+        for frame in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 540.0))),
+                    time: Some(frame as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let cp = egui::CentralPanel::default().show(ctx, |ui| {
+                        let (_, cl, cr) = render_active_call_banner(
+                            ui,
+                            "Đang gọi video với Nguyễn Văn A — tên cuộc gọi cực dài kiểm tra truncate",
+                            &t,
+                        );
+                        call_bounds = (cl, cr);
+                        let (_, _, sl, sr) = render_mobile_sync_banner(
+                            ui,
+                            true,
+                            "Đang tải và giải mã kho sao lưu CrossDB từ Zalo điện thoại (1250/5000 tin nhắn)...",
+                            &t,
+                        );
+                        sync_bounds = (sl, sr);
+                        let (_, hl, hr) = render_history_context_banner(ui, &t);
+                        hist_bounds = (hl, hr);
+                        let (_, stl, str_r) = render_staged_photo_banner(ui, &staged, &t);
+                        staged_bounds = (stl, str_r);
+
+                        let card_resp = ui.scope(|ui| {
+                            let ev = render_media_search_card(
+                                ui,
+                                &media_msg,
+                                "Người gửi có tên cực kỳ dài để kiểm tra",
+                                78.0,
+                                false,
+                                &media_textures,
+                                &failed_images,
+                                &failed_reasons,
+                                &t,
+                                &mut queue_media,
+                            );
+                            card_bounds = (ev.footer_ts_rect, ev.footer_btn_rect);
+                        });
+                        card_rect = card_resp.response.rect;
+                    });
+                    panel_rect = cp.response.rect;
+                },
+            );
+        }
+
+        for (name, (l, r)) in [
+            ("call_banner", call_bounds),
+            ("sync_banner", sync_bounds),
+            ("hist_banner", hist_bounds),
+            ("staged_banner", staged_bounds),
+        ] {
+            assert!(
+                l.max.x <= r.min.x + 1.0,
+                "{name}: left {l:?} overlapped right {r:?}"
+            );
+            assert!(
+                r.max.x <= panel_rect.max.x + 1.0,
+                "{name}: right {r:?} overflowed panel {panel_rect:?}"
+            );
+        }
+        assert!(
+            card_bounds.0.max.x <= card_bounds.1.min.x + 1.0,
+            "media card footer ts {:?} overlapped button {:?}",
+            card_bounds.0,
+            card_bounds.1
+        );
+        assert!(
+            card_bounds.1.max.x <= card_rect.max.x + 1.0,
+            "media card button {:?} overflowed card {:?}",
+            card_bounds.1,
+            card_rect
+        );
+
+        // 2. Nav Rail + 3 panes + Info Drawer + Call Header at 780x540 (min_inner_size).
+        let (mut app, _ev_tx, _cmd_rx) = ZaloNativeApp::new_for_test();
+        app.conversations = sample_conversations();
+        app.selected_conv_id = Some(app.conversations[0].id.clone());
+        app.show_info_panel = true;
+        app.call_available = true;
+        let convs = app.conversations.clone();
+        let mut nav_top = Rect::NOTHING;
+        let mut nav_bot = Rect::NOTHING;
+        let mut nav_panel = Rect::NOTHING;
+        let mut header_left = Rect::NOTHING;
+        let mut header_right = Rect::NOTHING;
+        let mut central_r = Rect::NOTHING;
+
+        for frame in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(780.0, 540.0))),
+                    time: Some(frame as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let (np, nt, nb) = app.render_nav_rail(ctx, t);
+                    nav_panel = np;
+                    nav_top = nt;
+                    nav_bot = nb;
+                    let _ = render_conv_list_side_panel_ex(
+                        ctx,
+                        &mut app.search_query,
+                        &mut app.conv_filter,
+                        &convs,
+                        app.selected_conv_id.as_deref(),
+                        &app.avatar_textures,
+                        &app.failed_images,
+                        true,
+                        t,
+                    );
+                    app.render_conv_info_panel(ctx, t);
+                    let cp = egui::CentralPanel::default().show(ctx, |ui| {
+                        let act = render_chat_header_bar(
+                            ui,
+                            Some(&convs[1]),
+                            &app.avatar_textures,
+                            52.0,
+                            &WsStatus::Connected,
+                            "Đang đồng bộ",
+                            true,
+                            true,
+                            CallHeaderState {
+                                can_call: true,
+                                is_group: true,
+                                available: true,
+                                in_call: false,
+                            },
+                            t,
+                        );
+                        header_left = act.left_rect;
+                        header_right = act.right_rect;
+                    });
+                    central_r = cp.response.rect;
+                },
+            );
+        }
+        assert!(
+            nav_top.bottom() <= nav_bot.top() + 1.0,
+            "Nav rail top {nav_top:?} overlapped bottom {nav_bot:?} at 780x540"
+        );
+        assert!(
+            nav_top.max.x <= nav_panel.max.x + 1.0 && nav_bot.max.x <= nav_panel.max.x + 1.0,
+            "Nav rail icons overflowed 64px rail: top={nav_top:?} bot={nav_bot:?}"
+        );
+        assert!(
+            header_left.max.x <= header_right.min.x + 1.0,
+            "780x540 header left {header_left:?} overlapped right {header_right:?}"
+        );
+        assert!(
+            header_right.max.x <= central_r.max.x + 1.0,
+            "780x540 header right {header_right:?} overflowed central {central_r:?}"
+        );
+
+        // 3. Global Search & Style Studio modals stay inside 640x480 viewport.
+        app.show_global_search = true;
+        app.phone_lookup_result = Some(PhoneLookupUser {
+            uid: "998877".to_string(),
+            display_name: "Nguyễn Trần Hoàng Minh Khang Tên Siêu Dài Để Test Truncate".to_string(),
+            phone: "0912345678".to_string(),
+            avatar_url: String::new(),
+            status: "Trạng thái dài kiểm tra không đè nút Nhắn tin ngay".to_string(),
+        });
+        app.global_search_convs = vec![convs[1].clone()];
+        app.global_search_hits = vec![SearchHit {
+            conv_id: convs[1].id.clone(),
+            conv_name: convs[1].name.clone(),
+            is_group: true,
+            msg: test_msg(
+                &convs[1].id,
+                "h1",
+                "webchat",
+                "https://example.com/very/long/url/without/spaces/to/verify/wrapping/inside/global/search/modal",
+                "",
+                "",
+            ),
+        }];
+        let small_screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        for frame in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(small_screen),
+                    time: Some(frame as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.render_global_search_modal(ctx);
+                },
+            );
+        }
+        let gs_id = egui::Id::new("Tìm kiếm chung & tra số điện thoại");
+        if let Some(gs_rect) = ctx.memory(|m| m.area_rect(gs_id)) {
+            assert!(
+                gs_rect.width() <= 640.0 && gs_rect.height() <= 480.0,
+                "Global Search exceeded 640x480: {gs_rect:?}"
+            );
+        }
+
+        app.show_global_search = false;
+        app.show_theme_modal = true;
+        for frame in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(small_screen),
+                    time: Some(frame as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.render_theme_modal(ctx);
+                },
+            );
+        }
+        let studio_id = egui::Id::new("Phong cách giao diện LVZ (Style Studio)");
+        let studio_rect = ctx
+            .memory(|m| m.area_rect(studio_id))
+            .expect("Style Studio area rect");
+        assert!(
+            studio_rect.left() >= -1.0
+                && studio_rect.right() <= 641.0
+                && studio_rect.top() >= -1.0
+                && studio_rect.bottom() <= 481.0,
+            "Style Studio clipped out of 640x480 viewport: {studio_rect:?}"
+        );
+    }
+
+    #[test]
+    fn local_photo_preview_displays_in_bubble_and_lightbox_and_merges_ws_url() {
+        let ctx = egui::Context::default();
+        let (mut app, ev_tx, mut cmd_rx) = ZaloNativeApp::new_for_test();
+        let conv = test_conv("u1", "1", false);
+        app.conversations.push(conv);
+        app.select_conversation("u1".to_string());
+        while cmd_rx.try_recv().is_ok() {}
+
+        let local_key = "local://photo/srv-99";
+        let _ = ev_tx.send(AppEvent::ImageReady {
+            url: local_key.to_string(),
+            width: 80,
+            height: 60,
+            rgba: vec![180u8; 80 * 60 * 4],
+            is_avatar: false,
+        });
+        let mut sent_msg = test_msg("u1", "srv-99", "chat.photo", "[Hình ảnh] test.png", local_key, "");
+        sent_msg.cli_msg_id = "cli-99".to_string();
+        sent_msg.is_self = true;
+        let _ = ev_tx.send(AppEvent::MessageSent(sent_msg));
+        app.drain_events(&ctx);
+
+        let msgs = app.messages_by_conv.get("u1").unwrap().clone();
+        assert_eq!(
+            best_preview_thumb_url_in_cache(&msgs[0], &app.failed_images, Some(&app.media_textures)),
+            local_key
+        );
+
+        app.request_image_once(local_key, false);
+        assert!(cmd_rx.try_recv().is_err(), "local:// must not trigger FetchImage");
+
+        app.open_image_lightbox(&msgs, "srv-99", local_key, "");
+        let lb = app.lightbox.as_ref().expect("lightbox open for local://");
+        assert_eq!(lb.active_url, local_key);
+        assert!(!lb.loading);
+        assert!(lb.error.is_none());
+        assert!(cmd_rx.try_recv().is_err(), "local:// lightbox must not fetch HTTP");
+
+        // WS echo arrives with real CDN URLs for same cli_msg_id -> must merge into existing entry.
+        let mut ws_echo = test_msg(
+            "u1",
+            "srv-99",
+            "chat.photo",
+            "[Hình ảnh] test.png",
+            "https://cdn.example/real_thumb.jpg",
+            "https://cdn.example/real_full.jpg",
+        );
+        ws_echo.cli_msg_id = "cli-99".to_string();
+        ws_echo.is_self = true;
+        let _ = ev_tx.send(AppEvent::IncomingMessage(ws_echo));
+        app.drain_events(&ctx);
+
+        let updated = &app.messages_by_conv.get("u1").unwrap()[0];
+        assert_eq!(updated.thumb_url, "https://cdn.example/real_thumb.jpg");
+        assert_eq!(updated.file_url, "https://cdn.example/real_full.jpg");
+    }
+
+    #[test]
+    fn message_removed_before_active_lightbox_index_shifts_index_without_stale_display() {
+        let ctx = egui::Context::default();
+        let (mut app, ev_tx, mut cmd_rx) = ZaloNativeApp::new_for_test();
+        let msgs = vec![
+            test_msg("u1", "p1", "chat.photo", "one", "https://cdn.example/t1.jpg", "https://cdn.example/f1.jpg"),
+            test_msg("u1", "p2", "chat.photo", "two", "https://cdn.example/t2.jpg", "https://cdn.example/f2.jpg"),
+            test_msg("u1", "p3", "chat.photo", "three", "https://cdn.example/t3.jpg", "https://cdn.example/f3.jpg"),
+        ];
+        app.open_image_lightbox(&msgs, "p3", "https://cdn.example/t3.jpg", "https://cdn.example/f3.jpg");
+        while cmd_rx.try_recv().is_ok() {}
+        let _ = ev_tx.send(AppEvent::FullImageReady {
+            url: "https://cdn.example/f3.jpg".to_string(),
+            width: 100,
+            height: 100,
+            rgba: vec![255u8; 100 * 100 * 4],
+        });
+        app.drain_events(&ctx);
+
+        // Remove p1 (before active index 2) -> active index must shift to 1, keeping p3 active!
+        let _ = ev_tx.send(AppEvent::MessageRemoved {
+            conv_id: "u1".to_string(),
+            msg_id: "p1".to_string(),
+        });
+        app.drain_events(&ctx);
+        let lb = app.lightbox.as_ref().expect("lightbox stays open");
+        assert_eq!(lb.items.len(), 2);
+        assert_eq!(lb.index, 1);
+        assert_eq!(lb.items[lb.index].msg_id, "p3");
+        assert_eq!(lb.active_url, "https://cdn.example/f3.jpg");
+        assert!(cmd_rx.try_recv().is_err(), "no re-fetch when active item unchanged");
+
+        // Now remove active item p3 -> switches to remaining item p2.
+        let _ = ev_tx.send(AppEvent::MessageRemoved {
+            conv_id: "u1".to_string(),
+            msg_id: "p3".to_string(),
+        });
+        app.drain_events(&ctx);
+        let lb = app.lightbox.as_ref().expect("lightbox stays open on p2");
+        assert_eq!(lb.items.len(), 1);
+        assert_eq!(lb.index, 0);
+        assert_eq!(lb.items[0].msg_id, "p2");
+        assert_eq!(lb.active_url, "https://cdn.example/f2.jpg");
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(UiCommand::FetchFullImage { url }) if url == "https://cdn.example/f2.jpg"
+        ));
+    }
+
+    #[test]
+    fn full_image_ready_clears_failed_images_and_per_item_failed_urls_persist_across_switches() {
+        let ctx = egui::Context::default();
+        let (mut app, ev_tx, mut cmd_rx) = ZaloNativeApp::new_for_test();
+        let f1 = "https://cdn.example/dead_f1.jpg";
+        let t1 = "https://cdn.example/ok_t1.jpg";
+        let f2 = "https://cdn.example/f2.jpg";
+        let t2 = "https://cdn.example/t2.jpg";
+        let msgs = vec![
+            test_msg("u1", "m1", "chat.photo", "m1", t1, f1),
+            test_msg("u1", "m2", "chat.photo", "m2", t2, f2),
+        ];
+
+        app.open_image_lightbox(&msgs, "m1", t1, f1);
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(UiCommand::FetchFullImage { url }) if url == f1
+        ));
+
+        // f1 fails -> falls back to t1 and records f1 failure.
+        let _ = ev_tx.send(AppEvent::FullImageFailed {
+            url: f1.to_string(),
+            error: "HTTP 404".to_string(),
+        });
+        app.drain_events(&ctx);
+        assert!(app.failed_images.contains(f1));
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(UiCommand::FetchFullImage { url }) if url == t1
+        ));
+
+        // Switch Next -> Prev back to m1: must NOT re-request dead f1!
+        app.switch_lightbox_index(1);
+        while cmd_rx.try_recv().is_ok() {}
+        app.switch_lightbox_index(0);
+        let cmd = cmd_rx.try_recv().expect("m1 switch fetches t1 directly");
+        assert!(matches!(cmd, UiCommand::FetchFullImage { url } if url == t1));
+
+        // Mark t1 previously failed in chat tile cache, then FullImageReady for t1 must clear it!
+        app.record_failed_image(t1.to_string(), "timeout".to_string());
+        assert!(app.failed_images.contains(t1));
+        let _ = ev_tx.send(AppEvent::FullImageReady {
+            url: format!(" {t1} "),
+            width: 64,
+            height: 64,
+            rgba: vec![255u8; 64 * 64 * 4],
+        });
+        app.drain_events(&ctx);
+        assert!(
+            !app.failed_images.contains(t1),
+            "FullImageReady must clear failed_images entry"
+        );
+    }
+
+    #[test]
+    fn global_search_lightbox_scopes_by_conv_id_and_disambiguates_msg_id_collisions() {
+        let (mut app, _ev_tx, mut cmd_rx) = ZaloNativeApp::new_for_test();
+        let m1 = test_msg(
+            "u1",
+            "dup-1",
+            "PHOTO",
+            "[Hình ảnh] conv 1",
+            "https://cdn.example/u1_t.jpg",
+            "https://cdn.example/u1_f.jpg",
+        );
+        let m2 = test_msg(
+            "u2",
+            "dup-1",
+            "chat.photo.HD",
+            "[Hình ảnh] conv 2",
+            "https://cdn.example/u2_t.jpg",
+            "https://cdn.example/u2_f.jpg",
+        );
+        assert!(is_visual_media_msg(&m1));
+        assert!(is_visual_media_msg(&m2));
+        assert!(is_visual_media_msg(&test_msg("u2", "v1", "chat.Video.Msg", "", "", "")));
+        assert!(is_jxl_url("https://photo-stal-13.zdn.vn/gr/jxl/12345"));
+
+        app.open_image_lightbox_scoped(
+            &[m1, m2],
+            "u2",
+            "dup-1",
+            "https://cdn.example/u2_t.jpg",
+            "https://cdn.example/u2_f.jpg",
+        );
+        let lb = app.lightbox.as_ref().expect("lightbox open");
+        assert_eq!(lb.items.len(), 1);
+        assert_eq!(lb.items[0].conv_id, "u2");
+        assert_eq!(lb.active_url, "https://cdn.example/u2_f.jpg");
+        assert!(matches!(
+            cmd_rx.try_recv().ok(),
+            Some(UiCommand::FetchFullImage { url }) if url == "https://cdn.example/u2_f.jpg"
+        ));
     }
 }

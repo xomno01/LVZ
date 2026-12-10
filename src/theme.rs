@@ -590,7 +590,7 @@ impl ThemePreset {
                 badge_fg: Color32::from_rgb(20, 24, 31),
                 online_dot: Color32::from_rgb(63, 185, 80),
                 warn_fg: Color32::from_rgb(210, 153, 34),
-                error_fg: Color32::from_rgb(248, 81, 73),
+                error_fg: Color32::from_rgb(255, 118, 114),
                 window_radius: 12,
                 card_radius: 14,
                 widget_radius: 9,
@@ -1810,6 +1810,16 @@ mod tests {
             assert!(contrast_ratio(s.accent_fg, stop) >= 4.5);
         }
         assert!(contrast_ratio(s.badge_fg, s.badge_bg) >= 4.5);
+        assert!(
+            contrast_ratio(s.error_fg, s.card_bg) >= 4.5,
+            "NordicSlate error_fg vs card_bg contrast {:.2} < 4.5",
+            contrast_ratio(s.error_fg, s.card_bg)
+        );
+        assert!(
+            contrast_ratio(s.error_fg, s.header_bg) >= 4.5,
+            "NordicSlate error_fg vs header_bg contrast {:.2} < 4.5",
+            contrast_ratio(s.error_fg, s.header_bg)
+        );
     }
 
     #[test]

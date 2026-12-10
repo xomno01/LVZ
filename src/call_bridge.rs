@@ -14,6 +14,7 @@
 use crate::config::{API_VERSION, CALL_V2_TRANSPORT_AES_KEY_B64};
 use crate::crypto::{aes_cbc_decrypt, aes_cbc_encrypt};
 use crate::models::SessionInfo;
+use crate::win_native::CallJobObject;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
@@ -694,6 +695,23 @@ impl ActiveCallTracker {
         *self = Self::default();
     }
 
+    pub fn clear_if_matching(&mut self, command: i64, call_id: Option<&Value>) {
+        if !self.active || self.connected {
+            return;
+        }
+        let matches_group = match command {
+            401 | 416 => !self.is_group,
+            12433 | 12434 => self.is_group,
+            _ => return,
+        };
+        if !matches_group {
+            return;
+        }
+        if self.call_id.is_none() || same_call_id(&self.call_id, call_id) {
+            self.clear();
+        }
+    }
+
     pub fn on_outgoing_start(
         &mut self,
         peer_or_group_id: &str,
@@ -732,7 +750,7 @@ impl ActiveCallTracker {
         let cid = inner.get("callId").or_else(|| inner.get("call_id"));
 
         match act {
-            "request" if !self.active => {
+            "request" if !self.active || self.remote_ended => {
                 self.clear();
                 self.active = true;
                 self.is_group = false;
@@ -755,7 +773,7 @@ impl ActiveCallTracker {
                     .and_then(json_val_to_i64)
                     .is_some_and(|t| matches!(t, 3 | 6));
             }
-            "group_request" if !self.active => {
+            "group_request" if !self.active || self.remote_ended => {
                 self.clear();
                 self.active = true;
                 self.is_group = true;
@@ -798,14 +816,32 @@ impl ActiveCallTracker {
     }
 
     pub fn on_send_signal(&mut self, command: i64, data: &Value) {
-        if let Some(cid) = extract_call_id(data) {
-            self.call_id = Some(cid);
-        }
+        let incoming_cid = extract_call_id(data);
         match command {
             401 | 416 => {
+                if self.active && !self.remote_ended && !self.hangup_signal_sent {
+                    if self.is_group
+                        || (self.call_id.is_some()
+                            && incoming_cid.is_some()
+                            && !same_call_id(&self.call_id, incoming_cid.as_ref()))
+                    {
+                        return;
+                    }
+                    if command == 401 && self.connected {
+                        self.clear();
+                    }
+                } else {
+                    self.clear();
+                }
+                if let Some(cid) = incoming_cid {
+                    self.call_id = Some(cid);
+                }
                 self.active = true;
                 self.is_group = false;
                 self.is_caller = true;
+                self.connected = false;
+                self.remote_ended = false;
+                self.hangup_signal_sent = false;
                 if let Some(callee) = data.get("calleeId").and_then(val_to_nonempty_str) {
                     self.peer_id = callee;
                 }
@@ -818,6 +854,19 @@ impl ActiveCallTracker {
                 }
             }
             407 => {
+                if self.active && !self.remote_ended {
+                    if self.is_group
+                        || (self.call_id.is_some()
+                            && !same_call_id(&self.call_id, incoming_cid.as_ref()))
+                    {
+                        return;
+                    }
+                } else {
+                    self.clear();
+                }
+                if let Some(cid) = incoming_cid {
+                    self.call_id = Some(cid);
+                }
                 self.active = true;
                 self.is_group = false;
                 self.is_caller = false;
@@ -826,6 +875,19 @@ impl ActiveCallTracker {
                 }
             }
             408 => {
+                if self.active && !self.remote_ended {
+                    if self.is_group
+                        || (self.call_id.is_some()
+                            && !same_call_id(&self.call_id, incoming_cid.as_ref()))
+                    {
+                        return;
+                    }
+                } else {
+                    self.clear();
+                }
+                if let Some(cid) = incoming_cid {
+                    self.call_id = Some(cid);
+                }
                 self.active = true;
                 self.is_group = false;
                 self.connected = true;
@@ -834,24 +896,69 @@ impl ActiveCallTracker {
                 }
             }
             402 => {
-                self.active = true;
-                self.is_group = false;
+                let status = data.get("status").and_then(json_val_to_i64);
+                if self.active && !self.remote_ended {
+                    if self.is_group
+                        || self.is_caller
+                        || (self.call_id.is_some()
+                            && (incoming_cid.is_none()
+                                || !same_call_id(&self.call_id, incoming_cid.as_ref())))
+                    {
+                        return;
+                    }
+                } else if status != Some(0) {
+                    return;
+                } else {
+                    self.clear();
+                    self.active = true;
+                    self.is_group = false;
+                    self.is_caller = false;
+                }
+                if let Some(cid) = incoming_cid {
+                    self.call_id = Some(cid);
+                }
                 if let Some(caller) = data.get("callerId").and_then(val_to_nonempty_str) {
                     self.peer_id = caller;
                 }
-                match data.get("status").and_then(json_val_to_i64) {
+                match status {
                     Some(0) => self.connected = true,
                     Some(_) => self.hangup_signal_sent = true,
                     None => {}
                 }
             }
             405 | 409 | 12437 | 12438 => {
-                self.hangup_signal_sent = true;
+                let expected_group = matches!(command, 12437 | 12438);
+                if self.active
+                    && self.is_group == expected_group
+                    && same_call_id(&self.call_id, incoming_cid.as_ref())
+                {
+                    self.hangup_signal_sent = true;
+                }
             }
             12433 | 12434 => {
+                if self.active && !self.remote_ended && !self.hangup_signal_sent {
+                    if !self.is_group
+                        || (self.call_id.is_some()
+                            && incoming_cid.is_some()
+                            && !same_call_id(&self.call_id, incoming_cid.as_ref()))
+                    {
+                        return;
+                    }
+                    if command == 12433 && self.connected {
+                        self.clear();
+                    }
+                } else {
+                    self.clear();
+                }
+                if let Some(cid) = incoming_cid {
+                    self.call_id = Some(cid);
+                }
                 self.active = true;
                 self.is_group = true;
                 self.is_caller = true;
+                self.connected = false;
+                self.remote_ended = false;
+                self.hangup_signal_sent = false;
                 if let Some(gid) = data.get("groupId").and_then(val_to_nonempty_str) {
                     self.group_id = Some(gid);
                 }
@@ -870,6 +977,19 @@ impl ActiveCallTracker {
                 }
             }
             12436 => {
+                if self.active && !self.remote_ended {
+                    if !self.is_group
+                        || (self.call_id.is_some()
+                            && !same_call_id(&self.call_id, incoming_cid.as_ref()))
+                    {
+                        return;
+                    }
+                } else {
+                    self.clear();
+                }
+                if let Some(cid) = incoming_cid {
+                    self.call_id = Some(cid);
+                }
                 self.active = true;
                 self.is_group = true;
                 self.connected = true;
@@ -889,10 +1009,18 @@ impl ActiveCallTracker {
 
     pub fn on_recv_signal(&mut self, command: i64, data: &Value) {
         if matches!(command, 401 | 12433) {
-            let nested = data.get("data");
-            let cid = extract_call_id(data).or_else(|| nested.and_then(extract_call_id));
-            if let Some(c) = cid {
-                self.call_id = Some(c);
+            let expected_group = command == 12433;
+            if self.active
+                && !self.remote_ended
+                && !self.connected
+                && self.is_caller
+                && self.is_group == expected_group
+            {
+                let nested = data.get("data");
+                let cid = extract_call_id(data).or_else(|| nested.and_then(extract_call_id));
+                if let Some(c) = cid {
+                    self.call_id = Some(c);
+                }
             }
         }
     }
@@ -971,11 +1099,9 @@ impl ActiveCallTracker {
             self.hangup_signal_sent = true;
             return Some((12438, self.build_group_hangup_payload(call_id)));
         }
-        if self.is_caller {
-            self.hangup_signal_sent = true;
-            return Some((12437, self.build_group_hangup_payload(call_id)));
-        }
-        None
+        self.hangup_signal_sent = true;
+        let cmd = if self.is_caller { 12437 } else { 12438 };
+        Some((cmd, self.build_group_hangup_payload(call_id)))
     }
 }
 
@@ -1091,6 +1217,28 @@ impl CallBridge {
             let child = cmd
                 .spawn()
                 .map_err(|e| format!("Không khởi chạy được ZaloCall.exe: {e}"))?;
+            let call_job = match CallJobObject::new_kill_on_close() {
+                Ok(job) => {
+                    if let Some(raw_handle) = child.raw_handle() {
+                        if let Err(err) = job.assign_process_raw(raw_handle) {
+                            let _ = self.ev_tx.send(CallBridgeEvent::Log(format!(
+                                "[CALL] Warning: failed to assign ZaloCall.exe to Job Object: {err}"
+                            )));
+                            None
+                        } else {
+                            Some(job)
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Err(err) => {
+                    let _ = self.ev_tx.send(CallBridgeEvent::Log(format!(
+                        "[CALL] Warning: failed to create CallJobObject: {err}"
+                    )));
+                    None
+                }
+            };
 
             let (out_tx, out_rx) = mpsc::unbounded_channel();
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -1102,6 +1250,7 @@ impl CallBridge {
 
             let task = tokio::spawn(run_call_session(
                 child,
+                call_job,
                 recv_server,
                 send_server,
                 init_payload,
@@ -1132,7 +1281,25 @@ impl CallBridge {
             if let Some(tx) = active.shutdown_tx.take() {
                 let _ = tx.send(());
             }
-            active.task.abort();
+            // Drop `out_tx` and detach `task` without calling `abort()` so `run_call_session`
+            // drains pending outgoing `endCall` frames, kills/awaits `child`, and emits `Exited`.
+        }
+    }
+
+    pub async fn shutdown_async(&mut self) {
+        self.in_call = false;
+        if let Some(mut active) = self.active.take() {
+            drop(active.out_tx);
+            if let Some(tx) = active.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+            if tokio::time::timeout(Duration::from_millis(1200), &mut active.task)
+                .await
+                .is_err()
+            {
+                active.task.abort();
+                let _ = active.task.await;
+            }
         }
     }
 }
@@ -1159,8 +1326,46 @@ async fn write_encrypted_msg(
     Ok(())
 }
 
+async fn drain_outgoing_on_shutdown(
+    out_rx: &mut mpsc::UnboundedReceiver<Value>,
+    send_server: &mut tokio::net::windows::named_pipe::NamedPipeServer,
+    native_ready: bool,
+) -> bool {
+    if !native_ready {
+        return false;
+    }
+    let mut wrote_any = false;
+    let _ = tokio::time::timeout(Duration::from_millis(180), async {
+        while let Ok(msg) = out_rx.try_recv() {
+            if write_encrypted_msg(send_server, &msg).await.is_err() {
+                return;
+            }
+            wrote_any = true;
+        }
+        if !wrote_any {
+            if let Ok(Some(msg)) =
+                tokio::time::timeout(Duration::from_millis(40), out_rx.recv()).await
+            {
+                if write_encrypted_msg(send_server, &msg).await.is_ok() {
+                    wrote_any = true;
+                }
+            }
+            while let Ok(msg) = out_rx.try_recv() {
+                if write_encrypted_msg(send_server, &msg).await.is_err() {
+                    break;
+                }
+                wrote_any = true;
+            }
+        }
+    })
+    .await;
+    wrote_any
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_call_session(
     mut child: tokio::process::Child,
+    call_job: Option<CallJobObject>,
     mut recv_server: tokio::net::windows::named_pipe::NamedPipeServer,
     mut send_server: tokio::net::windows::named_pipe::NamedPipeServer,
     mut init_payload: Option<Value>,
@@ -1168,6 +1373,7 @@ async fn run_call_session(
     mut shutdown_rx: oneshot::Receiver<()>,
     ev_tx: mpsc::UnboundedSender<CallBridgeEvent>,
 ) {
+    let _call_job = call_job;
     let mut exit_reason = "completed".to_string();
 
     // Phase 1: wait up to 15s for ZaloCall.exe to connect to both Named Pipes.
@@ -1206,6 +1412,10 @@ async fn run_call_session(
         'session: loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
+                    let drained = drain_outgoing_on_shutdown(&mut out_rx, &mut send_server, native_ready).await;
+                    if drained {
+                        let _ = tokio::time::timeout(Duration::from_millis(120), child.wait()).await;
+                    }
                     exit_reason = "shutdown requested".to_string();
                     break 'session;
                 }
@@ -1787,6 +1997,203 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(250)).await;
             assert!(got_ready, "expected NativeReady from real ZaloCall.exe");
             assert!(got_devices, "expected DeviceListReceived from real ZaloCall.exe");
+        });
+    }
+
+    #[test]
+    fn active_call_tracker_guards_call_waiting_resets_flags_and_rejects_incoming_group() {
+        // 1. Call-waiting 402 busy-reject for Call B must NOT overwrite active 1-1 Call A.
+        let mut t = ActiveCallTracker::default();
+        t.on_outgoing_start("20002", false, false, "10001");
+        t.on_send_signal(401, &json!({"calleeId": "20002", "callId": 0, "type": 1}));
+        t.on_recv_signal(401, &json!({"callId": 111222}));
+        t.on_send_signal(408, &json!({"calleeId": "20002", "callId": 111222}));
+        // Incoming Call B arrives while Call A is active -> ignored by tracker.
+        t.on_incoming_voip_control(&json!({
+            "type": "control",
+            "data": { "act": "request", "act_type": "voip", "data": { "callId": 999888, "callerId": "30003", "callType": 1 } }
+        }));
+        // ZaloCall busy-rejects Call B with 402 status=1 -> must NOT clobber Call A.
+        t.on_send_signal(402, &json!({"callerId": "30003", "callId": 999888, "status": 1}));
+        let (cmd, data) = t.take_hangup_signal(true).expect("Call A hangup must stay intact");
+        assert_eq!(cmd, 409);
+        assert_eq!(data["callId"], 111222);
+        assert_eq!(data["toId"], "20002");
+
+        // 2. Call-waiting 402 while active Group Call A also leaves Group Call A intact.
+        let mut g = ActiveCallTracker::default();
+        g.on_outgoing_start("888999", true, false, "10001");
+        g.on_send_signal(12433, &json!({"groupId": "888999", "callId": 0, "typeRequest": 5, "partners": [{"id": "u2"}]}));
+        g.on_recv_signal(12433, &json!({"callId": 777111}));
+        g.on_send_signal(402, &json!({"callerId": "30003", "callId": 999888, "status": 3}));
+        let (gcmd, gdata) = g.take_hangup_signal(true).expect("Group Call A cancel must stay intact");
+        assert_eq!(gcmd, 12437);
+        assert_eq!(gdata["callId"], 777111);
+
+        // 3. New call 401/416 and 12433/12434 reset connected, remote_ended, and hangup_signal_sent.
+        let mut r = ActiveCallTracker::default();
+        r.on_outgoing_start("20002", false, false, "10001");
+        r.on_send_signal(416, &json!({"calleeId": "20002", "callId": 1001}));
+        r.on_send_signal(408, &json!({"calleeId": "20002", "callId": 1001}));
+        r.on_send_signal(409, &json!({"toId": "20002", "callId": 1001}));
+        // New call starts before callState:"free" clears tracker.
+        r.on_send_signal(401, &json!({"calleeId": "50005", "callId": 0, "type": 3}));
+        r.on_recv_signal(401, &json!({"callId": 2002}));
+        let (ncmd, ndata) = r.take_hangup_signal(true).expect("new call must emit 405 video cancel");
+        assert_eq!(ncmd, 405);
+        assert_eq!(ndata["callId"], 2002);
+        assert_eq!(ndata["toId"], "50005");
+        assert_eq!(ndata["callType"], 1);
+
+        // 4. Incoming request / group_request accepted when previous call has remote_ended == true.
+        let mut e = ActiveCallTracker::default();
+        e.on_outgoing_start("20002", false, false, "10001");
+        e.on_send_signal(416, &json!({"calleeId": "20002", "callId": 3003}));
+        e.on_incoming_voip_control(&json!({
+            "type": "control",
+            "data": { "act": "endcall", "act_type": "voip", "data": { "callId": 3003 } }
+        }));
+        assert!(e.take_hangup_signal(true).is_none());
+        e.on_incoming_voip_control(&json!({
+            "type": "control",
+            "data": {
+                "act": "group_request",
+                "act_type": "voip",
+                "data": { "callId": 4004, "hostCall": "60006", "groupId": "777", "callType": 5, "partners": [{"id": "60006"}] }
+            }
+        }));
+        // 5. Incoming ringing group call (!is_caller && is_group) emits 12438 reject/endcall.
+        let (ig_cmd, ig_data) = e
+            .take_hangup_signal(true)
+            .expect("incoming ringing group call must emit 12438");
+        assert_eq!(ig_cmd, 12438);
+        assert_eq!(ig_data["callId"], 4004);
+        assert_eq!(ig_data["hostCall"], "60006");
+        assert!(e.take_hangup_signal(true).is_none(), "must deduplicate");
+    }
+
+    #[test]
+    fn call_bridge_shutdown_async_drains_end_call_and_terminates_child() {
+        use tokio::net::windows::named_pipe::ClientOptions;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+            let mut bridge = CallBridge::new(ev_tx);
+
+            let seq = NEXT_SPAWN_SEQ.fetch_add(1, AtomicOrdering::AcqRel);
+            let pid = std::process::id();
+            let recv_pipe = format!(r"\\.\pipe\PipeLVZTestRecv_{pid}_{seq}");
+            let send_pipe = format!(r"\\.\pipe\PipeLVZTestSend_{pid}_{seq}");
+
+            let recv_server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&recv_pipe)
+                .unwrap();
+            let send_server = ServerOptions::new()
+                .first_pipe_instance(true)
+                .create(&send_pipe)
+                .unwrap();
+
+            let mut cmd = tokio::process::Command::new("sort.exe");
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let child = cmd.spawn().expect("spawn sort.exe");
+            let job = CallJobObject::new_kill_on_close().expect("CallJobObject");
+            job.assign_process_raw(child.raw_handle().unwrap()).unwrap();
+
+            let (out_tx, out_rx) = mpsc::unbounded_channel();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let task = tokio::spawn(run_call_session(
+                child,
+                Some(job),
+                recv_server,
+                send_server,
+                None,
+                out_rx,
+                shutdown_rx,
+                bridge.ev_tx.clone(),
+            ));
+            bridge.active = Some(ActiveCallSession {
+                out_tx,
+                shutdown_tx: Some(shutdown_tx),
+                task,
+            });
+
+            // Connect simulated ZaloCall.exe pipe clients.
+            let mut client_send_to_lvz = ClientOptions::new().open(&recv_pipe).unwrap();
+            let mut client_recv_from_lvz = ClientOptions::new().open(&send_pipe).unwrap();
+
+            let ready_wire = encode_wire_message(&json!({
+                "type": "update",
+                "command": "native-ready",
+                "data": null
+            }))
+            .unwrap();
+            client_send_to_lvz.write_all(&ready_wire).await.unwrap();
+            client_send_to_lvz.flush().await.unwrap();
+
+            // Wait until NativeReady arrives so native_ready == true in run_call_session.
+            let got_ready = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(ev) = ev_rx.recv().await {
+                    if matches!(ev, CallBridgeEvent::NativeReady) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            assert!(got_ready, "expected NativeReady");
+
+            // Enqueue endCall immediately followed by shutdown_async (no sleep in between).
+            assert!(bridge.send_if_running(json!({
+                "type": "request",
+                "command": "endCall",
+                "data": null
+            })));
+            let reader_handle = tokio::spawn(async move {
+                let mut dec = IpcFrameDecoder::new();
+                let mut buf = [0u8; 4096];
+                let mut frames = Vec::new();
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while tokio::time::Instant::now() < deadline {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    match tokio::time::timeout(rem, client_recv_from_lvz.read(&mut buf)).await {
+                        Ok(Ok(0)) | Err(_) => break,
+                        Ok(Ok(n)) => {
+                            for v in dec.push_bytes(&buf[..n]).into_iter().flatten() {
+                                frames.push(v);
+                            }
+                            if frames.iter().any(|f| f["command"] == "endCall") {
+                                break;
+                            }
+                        }
+                        Ok(Err(_)) => break,
+                    }
+                }
+                frames
+            });
+
+            bridge.shutdown_async().await;
+            let frames = reader_handle.await.unwrap();
+            assert!(
+                frames.iter().any(|f| f["command"] == "endCall"),
+                "expected drained endCall frame on pipe, got: {frames:?}"
+            );
+
+            let mut got_exited = false;
+            while let Ok(ev) = ev_rx.try_recv() {
+                if matches!(ev, CallBridgeEvent::Exited { .. }) {
+                    got_exited = true;
+                }
+            }
+            assert!(got_exited, "expected CallBridgeEvent::Exited after shutdown_async");
         });
     }
 }

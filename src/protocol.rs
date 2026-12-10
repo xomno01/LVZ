@@ -39,16 +39,19 @@ use crate::storage::{canonical_conv_id, compare_zalo_msg_id, Storage};
 use crate::url_guard::{is_blocked_ssrf_ip, is_safe_http_url};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
-use image::{imageops::FilterType, DynamicImage, ImageBuffer, ImageDecoder, ImageFormat, Luma};
+use image::{
+    imageops::FilterType, metadata::Orientation, DynamicImage, ImageBuffer, ImageDecoder,
+    ImageFormat, ImageReader, Limits, Luma,
+};
 use jxl_oxide::integration::JxlDecoder;
 use md5::{Digest, Md5};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use qrcode::{Color as QrColor, QrCode};
 use reqwest::cookie::CookieStore;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{hash_map::Entry, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Cursor;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -671,7 +674,61 @@ async fn read_response_prefix(
     Ok(out)
 }
 
-async fn validate_public_url_dns(parsed: &url::Url) -> Result<(), BoundedFetchErr> {
+struct SsrfSafeDnsResolver;
+
+impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().trim_end_matches('.').to_ascii_lowercase();
+        Box::pin(async move {
+            if host.is_empty() || host == "localhost" || host.ends_with(".localhost") {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Blocked localhost destination",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if is_blocked_ssrf_ip(ip) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Blocked non-public IP address",
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+                let addrs: reqwest::dns::Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(addrs);
+            }
+            let lookup = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((host.as_str(), 0)),
+            )
+            .await
+            .map_err(|_| {
+                Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "DNS lookup timed out",
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })?
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+
+            let addrs: Vec<SocketAddr> = lookup.collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "DNS resolved no addresses",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if addrs.iter().any(|addr| is_blocked_ssrf_ip(addr.ip())) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Blocked non-public resolved IP",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+async fn validate_public_url_dns(parsed: &url::Url) -> Result<Vec<SocketAddr>, BoundedFetchErr> {
     let host_label = parsed
         .host_str()
         .unwrap_or("")
@@ -688,7 +745,7 @@ async fn validate_public_url_dns(parsed: &url::Url) -> Result<(), BoundedFetchEr
                     "Blocked non-public IPv4 address".to_string(),
                 ));
             }
-            Ok(())
+            Ok(Vec::new())
         }
         Some(url::Host::Ipv6(v6)) => {
             if is_blocked_ssrf_ip(IpAddr::V6(v6)) {
@@ -696,7 +753,7 @@ async fn validate_public_url_dns(parsed: &url::Url) -> Result<(), BoundedFetchEr
                     "Blocked non-public IPv6 address".to_string(),
                 ));
             }
-            Ok(())
+            Ok(Vec::new())
         }
         Some(url::Host::Domain(domain)) => {
             let low = domain.trim_end_matches('.').to_ascii_lowercase();
@@ -719,22 +776,21 @@ async fn validate_public_url_dns(parsed: &url::Url) -> Result<(), BoundedFetchEr
                 msg: format!("DNS lookup failed: {e}"),
             })?;
 
-            let mut count = 0usize;
-            for addr in lookup {
-                count += 1;
+            let addrs: Vec<SocketAddr> = lookup.collect();
+            if addrs.is_empty() {
+                return Err(BoundedFetchErr::Transport {
+                    host: host_label,
+                    msg: "DNS resolved no addresses".to_string(),
+                });
+            }
+            for addr in &addrs {
                 if is_blocked_ssrf_ip(addr.ip()) {
                     return Err(BoundedFetchErr::Other(
                         "Blocked non-public resolved IP".to_string(),
                     ));
                 }
             }
-            if count == 0 {
-                return Err(BoundedFetchErr::Transport {
-                    host: host_label,
-                    msg: "DNS resolved no addresses".to_string(),
-                });
-            }
-            Ok(())
+            Ok(addrs)
         }
         None => Err(BoundedFetchErr::Other("Missing URL host".to_string())),
     }
@@ -757,7 +813,7 @@ async fn fetch_bounded_public_bytes_with_meta(
         .map_err(|e| BoundedFetchErr::Other(format!("URL parse err: {e}")))?;
 
     for hop in 0..=max_hops {
-        validate_public_url_dns(&current).await?;
+        let _ = validate_public_url_dns(&current).await?;
         let host_label = current
             .host_str()
             .unwrap_or("")
@@ -769,10 +825,10 @@ async fn fetch_bounded_public_bytes_with_meta(
             .send()
             .await
             .map_err(|e| {
-                if e.is_connect() || e.is_timeout() {
+                if e.is_connect() {
                     BoundedFetchErr::Transport {
                         host: host_label.clone(),
-                        msg: format!("HTTP connect/timeout err: {e}"),
+                        msg: format!("HTTP connect err: {e}"),
                     }
                 } else {
                     BoundedFetchErr::Other(format!("HTTP err: {e}"))
@@ -962,7 +1018,7 @@ fn build_zalo_http_client() -> (reqwest::Client, Arc<reqwest::cookie::Jar>) {
 
 /// Hardened HTTP client for all non-Zalo public URLs (link previews, third-party thumbnails,
 /// forwarded third-party media, OSM tiles, Nominatim): NO cookies, NO Zalo Origin/Referer,
-/// NO automatic redirects (validated hop-by-hop against SSRF IPs).
+/// NO system proxy bypass, atomic SSRF-safe DNS resolution, NO automatic redirects.
 fn build_safe_public_http_client() -> reqwest::Client {
     let mut pub_headers = reqwest::header::HeaderMap::new();
     pub_headers.insert(
@@ -972,6 +1028,8 @@ fn build_safe_public_http_client() -> reqwest::Client {
     apply_env_root_cert(
         reqwest::Client::builder()
             .default_headers(pub_headers)
+            .no_proxy()
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver))
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(20)),
@@ -996,6 +1054,31 @@ fn build_backup_download_client() -> reqwest::Client {
     apply_env_root_cert(builder)
         .build()
         .expect("backup reqwest client build")
+}
+
+/// Hardened backup download client for non-Zalo redirect hops: disables proxies and pins
+/// validated public IP addresses (plus `SsrfSafeDnsResolver` defense-in-depth).
+fn build_backup_public_hop_client(pin_domain: Option<(&str, &[SocketAddr])>) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::USER_AGENT,
+        reqwest::header::HeaderValue::from_static(USER_AGENT),
+    );
+    let mut builder = reqwest::Client::builder()
+        .default_headers(headers)
+        .no_proxy()
+        .dns_resolver(Arc::new(SsrfSafeDnsResolver))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(300));
+    if let Some((domain, addrs)) = pin_domain {
+        if !addrs.is_empty() {
+            builder = builder.resolve_to_addrs(domain, addrs);
+        }
+    }
+    apply_env_root_cert(builder)
+        .build()
+        .expect("backup public reqwest client build")
 }
 
 /// Merges session cookies from jar headers with explicit `zpw_sek`, deduplicated by name.
@@ -1154,6 +1237,66 @@ pub fn format_file_size(bytes: u64) -> String {
 
 pub struct WorkerHandle {
     pub tx: mpsc::UnboundedSender<UiCommand>,
+    stopped: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    shutdown_sent: AtomicBool,
+}
+
+impl WorkerHandle {
+    #[cfg(test)]
+    pub fn new_for_test(tx: mpsc::UnboundedSender<UiCommand>) -> Self {
+        Self {
+            tx,
+            stopped: Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new())),
+            shutdown_sent: AtomicBool::new(false),
+        }
+    }
+
+    pub fn shutdown_and_wait(&self) {
+        if !self.shutdown_sent.swap(true, Ordering::AcqRel) {
+            let _ = self.tx.send(UiCommand::Shutdown);
+        }
+        let (lock, cvar) = &*self.stopped;
+        let Ok(mut done) = lock.lock() else {
+            return;
+        };
+        if *done {
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(3500);
+        while !*done {
+            let remain = deadline.saturating_duration_since(std::time::Instant::now());
+            if remain.is_zero() {
+                break;
+            }
+            match cvar.wait_timeout(done, remain) {
+                Ok((guard, timeout_res)) => {
+                    done = guard;
+                    if timeout_res.timed_out() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        self.shutdown_and_wait();
+    }
+}
+
+struct WorkerStopGuard(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl Drop for WorkerStopGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+    }
 }
 
 pub fn spawn_worker(
@@ -1161,7 +1304,10 @@ pub fn spawn_worker(
     repaint_fn: Arc<dyn Fn() + Send + Sync>,
 ) -> WorkerHandle {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let stopped = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let stopped_worker = Arc::clone(&stopped);
     std::thread::spawn(move || {
+        let _stop_guard = WorkerStopGuard(stopped_worker);
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(3)
             .enable_all()
@@ -1169,7 +1315,11 @@ pub fn spawn_worker(
             .expect("Tokio runtime init failed");
         rt.block_on(worker_main(cmd_rx, event_tx, repaint_fn));
     });
-    WorkerHandle { tx: cmd_tx }
+    WorkerHandle {
+        tx: cmd_tx,
+        stopped,
+        shutdown_sent: AtomicBool::new(false),
+    }
 }
 
 const MAX_AVATAR_DISK_CACHE_BYTES: u64 = 120 * 1024 * 1024;
@@ -1423,6 +1573,42 @@ impl Drop for InflightKeyGuard {
     }
 }
 
+struct FullImageWaiterGuard {
+    map: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    key: String,
+    armed: bool,
+    deps: WorkerDeps,
+}
+
+impl FullImageWaiterGuard {
+    fn take_waiters(&mut self) -> Vec<String> {
+        self.armed = false;
+        let Ok(mut map) = self.map.lock() else {
+            return Vec::new();
+        };
+        map.remove(&self.key).unwrap_or_default()
+    }
+}
+
+impl Drop for FullImageWaiterGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let waiters = if let Ok(mut map) = self.map.lock() {
+            map.remove(&self.key).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for w in waiters {
+            self.deps.emit(AppEvent::FullImageFailed {
+                url: w,
+                error: "Tải ảnh đầy đủ bị hủy.".to_string(),
+            });
+        }
+    }
+}
+
 fn with_read_only_storage<T>(
     fallback: &Arc<Mutex<Storage>>,
     f: impl FnOnce(&Storage) -> T,
@@ -1442,11 +1628,13 @@ struct WorkerDeps {
     repaint: Arc<dyn Fn() + Send + Sync>,
     img_sem: Arc<Semaphore>,
     img_inflight: Arc<Mutex<HashSet<String>>>,
+    full_img_waiters: Arc<Mutex<HashMap<String, Vec<String>>>>,
     sticker_sem: Arc<Semaphore>,
     sticker_cache: Arc<Mutex<StickerCacheState>>,
     resolve_tracker: Arc<Mutex<ResolveTracker>>,
     async_files: Arc<AsyncFileWaiterHub>,
     active_conv_id: Arc<Mutex<Option<String>>>,
+    latest_global_search_req_id: Arc<AtomicU64>,
     session_epoch: Arc<AtomicU64>,
     captured_epoch: u64,
 }
@@ -1479,6 +1667,8 @@ struct VoiceCallSignalJob {
     command: i64,
     data: Value,
     forward_recv_signal: bool,
+    exempt_session_abort: bool,
+    retry_transient: bool,
     done_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -1496,6 +1686,7 @@ struct WorkerCtx {
     ws_repull_tx: Option<mpsc::UnboundedSender<WsControlCmd>>,
     img_sem: Arc<Semaphore>,
     img_inflight: Arc<Mutex<HashSet<String>>>,
+    full_img_waiters: Arc<Mutex<HashMap<String, Vec<String>>>>,
     sticker_sem: Arc<Semaphore>,
     sticker_cache: Arc<Mutex<StickerCacheState>>,
     resolve_tracker: Arc<Mutex<ResolveTracker>>,
@@ -1504,6 +1695,7 @@ struct WorkerCtx {
     hist_cooldown: HashMap<String, std::time::Instant>,
     async_files: Arc<AsyncFileWaiterHub>,
     active_conv_id: Arc<Mutex<Option<String>>>,
+    latest_global_search_req_id: Arc<AtomicU64>,
     session_epoch: Arc<AtomicU64>,
     sync_in_flight: Arc<AtomicBool>,
     in_offline_retry: bool,
@@ -1531,11 +1723,13 @@ impl WorkerCtx {
             repaint: self.repaint.clone(),
             img_sem: self.img_sem.clone(),
             img_inflight: self.img_inflight.clone(),
+            full_img_waiters: self.full_img_waiters.clone(),
             sticker_sem: self.sticker_sem.clone(),
             sticker_cache: self.sticker_cache.clone(),
             resolve_tracker: self.resolve_tracker.clone(),
             async_files: self.async_files.clone(),
             active_conv_id: self.active_conv_id.clone(),
+            latest_global_search_req_id: self.latest_global_search_req_id.clone(),
             session_epoch: self.session_epoch.clone(),
             captured_epoch: self.current_epoch(),
         }
@@ -1588,6 +1782,7 @@ impl WorkerCtx {
 
     async fn clear_account_caches_and_media(&mut self, rebuild_http: bool) {
         self.session_epoch.fetch_add(1, Ordering::AcqRel);
+        self.latest_global_search_req_id.store(0, Ordering::Release);
         self.cancel_active_mobile_sync_flag();
         self.hist_cooldown.clear();
         self.async_files.clear();
@@ -1599,6 +1794,16 @@ impl WorkerCtx {
         }
         if let Ok(mut inf) = self.img_inflight.lock() {
             inf.clear();
+        }
+        if let Ok(mut fw) = self.full_img_waiters.lock() {
+            for (_, waiters) in fw.drain() {
+                for w in waiters {
+                    self.emit(AppEvent::FullImageFailed {
+                        url: w,
+                        error: "Đã đăng xuất phiên làm việc.".to_string(),
+                    });
+                }
+            }
         }
         if rebuild_http {
             self.rebuild_zalo_http();
@@ -1727,6 +1932,8 @@ async fn worker_main(
                 job.command,
                 job.data,
                 job.forward_recv_signal,
+                job.exempt_session_abort,
+                job.retry_transient,
             )
             .await;
             if let Some(tx) = job.done_tx {
@@ -1749,6 +1956,7 @@ async fn worker_main(
         ws_repull_tx: None,
         img_sem: Arc::new(Semaphore::new(6)),
         img_inflight: Arc::new(Mutex::new(HashSet::new())),
+        full_img_waiters: Arc::new(Mutex::new(HashMap::new())),
         sticker_sem: Arc::new(Semaphore::new(4)),
         sticker_cache: Arc::new(Mutex::new(StickerCacheState::default())),
         resolve_tracker: Arc::new(Mutex::new(ResolveTracker::default())),
@@ -1757,6 +1965,7 @@ async fn worker_main(
         hist_cooldown: HashMap::new(),
         async_files: Arc::new(AsyncFileWaiterHub::default()),
         active_conv_id: Arc::new(Mutex::new(None)),
+        latest_global_search_req_id: Arc::new(AtomicU64::new(0)),
         session_epoch: Arc::new(AtomicU64::new(1)),
         sync_in_flight: Arc::new(AtomicBool::new(false)),
         in_offline_retry: false,
@@ -1975,7 +2184,7 @@ async fn worker_main(
                                             }
                                             let _ = st.insert_messages_batch(&fetched);
                                             st.backfill_missing_sender_names();
-                                            st.reconcile_conversation_timestamps();
+                                            st.reconcile_conversation_by_id(&conv_id);
                                             st.reconcile_unread_counts();
                                             let is_active = deps
                                                 .active_conv_id
@@ -2140,15 +2349,23 @@ async fn worker_main(
                         query,
                         scope,
                     } => {
+                        ctx.latest_global_search_req_id
+                            .store(req_id, Ordering::Release);
                         let deps = ctx.deps();
                         tokio::task::spawn_blocking(move || {
-                            if !deps.is_current_session() {
+                            if !deps.is_current_session()
+                                || deps.latest_global_search_req_id.load(Ordering::Acquire)
+                                    != req_id
+                            {
                                 return;
                             }
                             let (convs, hits) = with_read_only_storage(&deps.storage, |st| {
                                 st.search_global(&query, scope, 120).unwrap_or_default()
                             })
                             .unwrap_or_default();
+                            if deps.latest_global_search_req_id.load(Ordering::Acquire) != req_id {
+                                return;
+                            }
                             deps.emit_if_current(AppEvent::GlobalSearchResults {
                                 req_id,
                                 query,
@@ -2358,7 +2575,7 @@ async fn worker_main(
                         ctx.cancel_qr();
                         ctx.cancel_ws();
                         ctx.cancel_active_mobile_sync_flag();
-                        ctx.call_bridge.shutdown();
+                        ctx.call_bridge.shutdown_async().await;
                         break;
                     }
                     UiCommand::Logout => {
@@ -2367,7 +2584,7 @@ async fn worker_main(
                         ctx.in_offline_retry = false;
                         ctx.cancel_qr();
                         ctx.cancel_ws();
-                        ctx.call_bridge.shutdown();
+                        ctx.call_bridge.shutdown_async().await;
                         ctx.session = None;
                         if let Ok(mut active) = ctx.active_conv_id.lock() {
                             *active = None;
@@ -2604,13 +2821,23 @@ async fn worker_main(
                             }));
                         }
                     }
+                    InternalMsg::CallStartFailed {
+                        command,
+                        call_id,
+                        epoch,
+                    } => {
+                        if ctx.current_epoch() == epoch {
+                            ctx.active_call
+                                .clear_if_matching(command, call_id.as_ref());
+                        }
+                    }
                 }
             }
             else => break,
         }
     }
     ctx.active_call.clear();
-    ctx.call_bridge.shutdown();
+    ctx.call_bridge.shutdown_async().await;
 }
 
 enum InternalMsg {
@@ -2660,6 +2887,11 @@ enum InternalMsg {
     CallRecvSignal {
         command: i64,
         data: Value,
+        epoch: u64,
+    },
+    CallStartFailed {
+        command: i64,
+        call_id: Option<Value>,
         epoch: u64,
     },
 }
@@ -2896,23 +3128,26 @@ fn handle_incoming_voip_control(ctx: &mut WorkerCtx, ctrl: &Value) {
             (false, true) => format!("{caller_name} đang gọi video cho bạn"),
             (false, false) => format!("{caller_name} đang gọi thoại cho bạn"),
         };
-        ctx.emit(AppEvent::NotifyUser {
-            title: "Cuộc gọi Zalo đến".to_string(),
-            body,
-        });
-    }
 
-    ctx.active_call.on_incoming_voip_control(&wire_msg);
-    if is_incoming_req {
         ctx.update_call_bridge_init();
-        if let Err(err) = ctx.call_bridge.send_and_start(wire_msg) {
+        if let Err(err) = ctx.call_bridge.send_and_start(wire_msg.clone()) {
             ctx.log(format!("[CALL] Incoming VoIP control failed ({act}): {err}"));
+            if !ctx.call_bridge.is_running() {
+                ctx.active_call.clear();
+            }
             ctx.emit(AppEvent::ToastNotice {
                 message: err,
                 is_error: true,
             });
+        } else {
+            ctx.active_call.on_incoming_voip_control(&wire_msg);
+            ctx.emit(AppEvent::NotifyUser {
+                title: "Cuộc gọi Zalo đến".to_string(),
+                body,
+            });
         }
     } else {
+        ctx.active_call.on_incoming_voip_control(&wire_msg);
         let _ = ctx.call_bridge.send_if_running(wire_msg);
     }
 }
@@ -2970,6 +3205,7 @@ fn handle_call_bridge_event(
         CallBridgeEvent::SendSignal { command, data } => {
             ctx.active_call.on_send_signal(command, &data);
             if let Some(sess) = ctx.session.clone() {
+                let is_hangup = is_hangup_signal_cmd(command, &data);
                 let job = VoiceCallSignalJob {
                     deps: ctx.deps(),
                     session: sess,
@@ -2977,9 +3213,25 @@ fn handle_call_bridge_event(
                     command,
                     data,
                     forward_recv_signal: true,
+                    exempt_session_abort: is_hangup,
+                    retry_transient: is_hangup,
                     done_tx: None,
                 };
-                if ctx.call_signal_tx.send(job).is_err() {
+                if is_hangup {
+                    tokio::spawn(async move {
+                        execute_voicecall_signal(
+                            job.deps,
+                            job.session,
+                            job.internal_tx,
+                            job.command,
+                            job.data,
+                            job.forward_recv_signal,
+                            job.exempt_session_abort,
+                            job.retry_transient,
+                        )
+                        .await;
+                    });
+                } else if ctx.call_signal_tx.send(job).is_err() {
                     ctx.log(format!(
                         "[CALL] Dropped sendSignal cmd={command}: signal queue closed"
                     ));
@@ -3060,6 +3312,15 @@ fn handle_call_bridge_event(
     }
 }
 
+fn is_hangup_signal_cmd(command: i64, data: &Value) -> bool {
+    matches!(command, 405 | 409 | 12437 | 12438)
+        || (command == 402
+            && data
+                .get("status")
+                .and_then(val_to_i64)
+                .is_some_and(|s| s != 0))
+}
+
 async fn handle_end_call(
     ctx: &mut WorkerCtx,
     internal_tx: &mpsc::UnboundedSender<InternalMsg>,
@@ -3086,21 +3347,19 @@ async fn handle_end_call(
             } else {
                 (None, None)
             };
-            let job = VoiceCallSignalJob {
-                deps: ctx.deps(),
-                session: sess,
-                internal_tx: internal_tx.clone(),
-                command: cmd,
-                data,
-                forward_recv_signal: false,
-                done_tx,
-            };
-            let enqueued = ctx.call_signal_tx.send(job).is_ok();
-            let _ = ctx.call_bridge.send_if_running(end_msg);
-            if enqueued {
-                if let Some(rx) = done_rx {
-                    let _ = tokio::time::timeout(Duration::from_millis(2500), rx).await;
+            let deps = ctx.deps();
+            let itx = internal_tx.clone();
+            // Dispatch hangup directly in its own task using captured HTTP/session snapshot
+            // so stalled non-hangup queue entries or Logout epoch bumps never drop teardown.
+            tokio::spawn(async move {
+                execute_voicecall_signal(deps, sess, itx, cmd, data, false, true, true).await;
+                if let Some(tx) = done_tx {
+                    let _ = tx.send(());
                 }
+            });
+            let _ = ctx.call_bridge.send_if_running(end_msg);
+            if let Some(rx) = done_rx {
+                let _ = tokio::time::timeout(Duration::from_millis(2200), rx).await;
             }
             return;
         }
@@ -3130,7 +3389,9 @@ async fn send_voicecall_http_once(
         .map_err(|e| (format!("HTTP error: {e}"), true))?;
 
     if !resp.status().is_success() {
-        return Err((format!("HTTP {}", resp.status()), true));
+        let retryable = resp.status().is_server_error()
+            || matches!(resp.status().as_u16(), 408 | 429);
+        return Err((format!("HTTP {}", resp.status()), retryable));
     }
 
     let body = resp
@@ -3172,6 +3433,7 @@ async fn send_voicecall_http_once(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_voicecall_signal(
     deps: WorkerDeps,
     session: SessionInfo,
@@ -3179,6 +3441,8 @@ async fn execute_voicecall_signal(
     command: i64,
     data: Value,
     forward_recv_signal: bool,
+    exempt_session_abort: bool,
+    retry_transient: bool,
 ) {
     let (path, payload) = match build_voicecall_signal_request(command, &data, &session.imei) {
         Ok(v) => v,
@@ -3197,21 +3461,35 @@ async fn execute_voicecall_signal(
     let domain = session.domain_for("voice_call", DEFAULT_VOICE_CALL_DOMAIN);
     let url = format!("{domain}{path}");
 
-    if !deps.is_current_session() {
+    if !exempt_session_abort && !deps.is_current_session() {
         return;
     }
 
-    match send_voicecall_http_once(&deps, &session, &url, &enc).await {
+    let mut res = send_voicecall_http_once(&deps, &session, &url, &enc).await;
+    if retry_transient {
+        for delay_ms in [250_u64, 600] {
+            let Err((_, true)) = res else {
+                break;
+            };
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            if !exempt_session_abort && !deps.is_current_session() {
+                return;
+            }
+            res = send_voicecall_http_once(&deps, &session, &url, &enc).await;
+        }
+    }
+
+    match res {
         Ok(resp_data) => {
-            if deps.is_current_session() {
+            if exempt_session_abort || deps.is_current_session() {
                 deps.log(format!("[CALL] sendSignal cmd={command} ({path}) ok"));
-                if forward_recv_signal {
-                    let _ = internal_tx.send(InternalMsg::CallRecvSignal {
-                        command,
-                        data: resp_data,
-                        epoch: deps.captured_epoch,
-                    });
-                }
+            }
+            if forward_recv_signal && deps.is_current_session() {
+                let _ = internal_tx.send(InternalMsg::CallRecvSignal {
+                    command,
+                    data: resp_data,
+                    epoch: deps.captured_epoch,
+                });
             }
         }
         Err((last_err, retryable)) if command == 406 && retryable && deps.is_current_session() => {
@@ -3257,6 +3535,15 @@ async fn execute_voicecall_signal(
                 "[CALL] sendSignal cmd={command} ({path}) failed: {last_err}"
             ));
             if matches!(command, 401 | 416 | 12433 | 12434) && deps.is_current_session() {
+                let call_id = data
+                    .get("callId")
+                    .or_else(|| data.get("call_id"))
+                    .cloned();
+                let _ = internal_tx.send(InternalMsg::CallStartFailed {
+                    command,
+                    call_id,
+                    epoch: deps.captured_epoch,
+                });
                 deps.emit_if_current(AppEvent::ToastNotice {
                     message: format!("Không gửi được tín hiệu cuộc gọi ({last_err})."),
                     is_error: true,
@@ -3270,11 +3557,21 @@ fn spawn_image_fetch(deps: &WorkerDeps, url: String, is_avatar: bool) {
     let clean = url.trim().to_string();
     let (http_url, _, _) = parse_sprite_meta(&clean);
     if !is_safe_http_url(http_url) {
+        deps.emit_if_current(AppEvent::ImageFailed {
+            url: clean,
+            reason: "URL ảnh không hợp lệ.".to_string(),
+        });
         return;
     }
     let key = format!("{}:{}", if is_avatar { "avt" } else { "med" }, clean);
     {
-        let Ok(mut set) = deps.img_inflight.lock() else { return };
+        let Ok(mut set) = deps.img_inflight.lock() else {
+            deps.emit_if_current(AppEvent::ImageFailed {
+                url: clean,
+                reason: "Lỗi hàng đợi tải ảnh.".to_string(),
+            });
+            return;
+        };
         if !set.insert(key.clone()) {
             return;
         }
@@ -3288,6 +3585,10 @@ fn spawn_image_fetch(deps: &WorkerDeps, url: String, is_avatar: bool) {
         };
         let _permit = deps.img_sem.clone().acquire_owned().await;
         if !deps.is_current_session() {
+            deps.emit(AppEvent::ImageFailed {
+                url: clean,
+                reason: "Phiên làm việc đã thay đổi.".to_string(),
+            });
             return;
         }
         match load_or_fetch_image(&deps.http, &deps.safe_public_http, &clean, is_avatar).await {
@@ -3315,8 +3616,13 @@ fn spawn_image_fetch(deps: &WorkerDeps, url: String, is_avatar: bool) {
 }
 
 pub fn is_jxl_url(u: &str) -> bool {
-    let path = u.split(['?', '#']).next().unwrap_or(u);
-    path.to_ascii_lowercase().ends_with(".jxl")
+    let path = u
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    path.ends_with(".jxl") || path.contains("/jxl/") || path.ends_with("/jxl")
 }
 
 fn replace_jxl_segment(stem: &str, replacement: &str) -> Option<String> {
@@ -3334,20 +3640,33 @@ fn jxl_fallback_candidates(u: &str) -> Vec<String> {
         Some(idx) => (&u[..idx], &u[idx..]),
         None => (u, ""),
     };
-    if !base.to_ascii_lowercase().ends_with(".jxl") {
-        return Vec::new();
+    let base_low = base.to_ascii_lowercase();
+    if base_low.ends_with(".jxl") {
+        let stem = &base[..base.len() - 4];
+        let mut cands = Vec::with_capacity(2);
+        if let Some(jpg_seg) = replace_jxl_segment(stem, "/jpg/") {
+            cands.push(format!("{jpg_seg}.jpg{rest}"));
+            if let Some(slash_seg) = replace_jxl_segment(stem, "/") {
+                cands.push(format!("{slash_seg}.jpg{rest}"));
+            }
+        } else {
+            cands.push(format!("{stem}.jpg{rest}"));
+        }
+        return cands;
     }
-    let stem = &base[..base.len() - 4];
-    let mut cands = Vec::with_capacity(2);
-    if let Some(jpg_seg) = replace_jxl_segment(stem, "/jpg/") {
-        cands.push(format!("{jpg_seg}.jpg{rest}"));
-        if let Some(slash_seg) = replace_jxl_segment(stem, "/") {
+    if base_low.contains("/jxl/") {
+        let mut cands = Vec::with_capacity(4);
+        if let Some(jpg_seg) = replace_jxl_segment(base, "/jpg/") {
+            cands.push(format!("{jpg_seg}{rest}"));
+            cands.push(format!("{jpg_seg}.jpg{rest}"));
+        }
+        if let Some(slash_seg) = replace_jxl_segment(base, "/") {
+            cands.push(format!("{slash_seg}{rest}"));
             cands.push(format!("{slash_seg}.jpg{rest}"));
         }
-    } else {
-        cands.push(format!("{stem}.jpg{rest}"));
+        return cands;
     }
-    cands
+    Vec::new()
 }
 
 fn jpg_to_jxl_fallback(u: &str) -> Option<String> {
@@ -3374,6 +3693,39 @@ fn jpg_to_jxl_fallback(u: &str) -> Option<String> {
     Some(out)
 }
 
+fn jpg_fallback_candidates(u: &str) -> Vec<String> {
+    if let Some(exact) = jpg_to_jxl_fallback(u) {
+        return vec![exact];
+    }
+    let (base, rest) = match u.find(['?', '#']) {
+        Some(idx) => (&u[..idx], &u[idx..]),
+        None => (u, ""),
+    };
+    let lower = base.to_ascii_lowercase();
+    let stem = if lower.ends_with(".jpeg") {
+        &base[..base.len() - 5]
+    } else if lower.ends_with(".jpg") {
+        &base[..base.len() - 4]
+    } else {
+        return Vec::new();
+    };
+    let lower_stem = stem.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for seg in ["/gr/", "/no/"] {
+        if let Some(idx) = lower_stem.find(seg) {
+            let mut jxl_seg = String::with_capacity(base.len() + 8);
+            jxl_seg.push_str(&stem[..idx + seg.len()]);
+            jxl_seg.push_str("jxl/");
+            jxl_seg.push_str(&stem[idx + seg.len()..]);
+            out.push(format!("{jxl_seg}.jxl{rest}"));
+            out.push(format!("{jxl_seg}{rest}"));
+            out.push(format!("{stem}.jxl{rest}"));
+            break;
+        }
+    }
+    out
+}
+
 fn image_fetch_candidates(url: &str) -> Vec<String> {
     let mut out = Vec::with_capacity(4);
     let mut push_unique = |cand: String| {
@@ -3392,7 +3744,7 @@ fn image_fetch_candidates(url: &str) -> Vec<String> {
         }
     } else {
         push_unique(url.to_string());
-        if let Some(jxl_u) = jpg_to_jxl_fallback(url) {
+        for jxl_u in jpg_fallback_candidates(url) {
             push_unique(jxl_u);
         }
     }
@@ -3405,14 +3757,53 @@ fn is_jxl_bytes(bytes: &[u8]) -> bool {
         || (bytes.len() >= 12 && &bytes[..12] == JXL_CONTAINER_SIG)
 }
 
+const MAX_DECODE_IMAGE_PIXELS: u64 = 64_000_000;
+const MAX_DECODE_IMAGE_DIM: u32 = 16_384;
+const MAX_DECODE_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
 fn decode_jxl_bytes(bytes: &[u8]) -> Result<DynamicImage, String> {
     let decoder = JxlDecoder::new(Cursor::new(bytes))
         .map_err(|e| format!("jxl init err: {e}"))?;
     let (w, h) = decoder.dimensions();
-    if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > 64_000_000 {
+    if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > MAX_DECODE_IMAGE_PIXELS {
         return Err(format!("jxl dimensions out of bounds: {w}x{h}"));
     }
     DynamicImage::from_decoder(decoder).map_err(|e| format!("jxl decode err: {e}"))
+}
+
+fn decode_standard_image_with_limits(bytes: &[u8]) -> Result<DynamicImage, String> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("img probe err: {e}"))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_DECODE_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_IMAGE_ALLOC_BYTES);
+    reader.limits(limits.clone());
+
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("img decoder err: {e}"))?;
+    let (w, h) = decoder.dimensions();
+    if w == 0
+        || h == 0
+        || w > MAX_DECODE_IMAGE_DIM
+        || h > MAX_DECODE_IMAGE_DIM
+        || (w as u64).saturating_mul(h as u64) > MAX_DECODE_IMAGE_PIXELS
+    {
+        return Err(format!("img dimensions out of bounds: {w}x{h}"));
+    }
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|e| format!("img limits err: {e}"))?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).map_err(|e| format!("img decode err: {e}"))?;
+    if orientation != Orientation::NoTransforms {
+        img.apply_orientation(orientation);
+    }
+    Ok(img)
 }
 
 fn decode_image_bytes(bytes: &[u8]) -> Result<DynamicImage, String> {
@@ -3422,10 +3813,10 @@ fn decode_image_bytes(bytes: &[u8]) -> Result<DynamicImage, String> {
     if is_jxl_bytes(bytes) {
         return decode_jxl_bytes(bytes);
     }
-    match image::load_from_memory(bytes) {
+    match decode_standard_image_with_limits(bytes) {
         Ok(img) => Ok(img),
         Err(img_err) => {
-            decode_jxl_bytes(bytes).map_err(|jxl_err| format!("img decode err: {img_err} ({jxl_err})"))
+            decode_jxl_bytes(bytes).map_err(|jxl_err| format!("{img_err} ({jxl_err})"))
         }
     }
 }
@@ -3504,10 +3895,10 @@ async fn fetch_image_bytes(
         .send()
         .await
         .map_err(|e| {
-            if e.is_connect() || e.is_timeout() {
+            if e.is_connect() {
                 ImgFetchErr::Transport {
                     host: host_label.clone(),
-                    msg: format!("img http err: {e}"),
+                    msg: format!("img http connect err: {e}"),
                 }
             } else {
                 ImgFetchErr::Other(format!("img http err: {e}"))
@@ -3611,42 +4002,88 @@ async fn fetch_and_decode_image(
 
 fn spawn_full_image_fetch(deps: &WorkerDeps, url: String) {
     let clean = url.trim().to_string();
+    let emit_failed = |target: String, err: &str| {
+        deps.emit_if_current(AppEvent::FullImageFailed {
+            url: target,
+            error: err.to_string(),
+        });
+    };
     let (http_url, _, _) = parse_sprite_meta(&clean);
     if !is_safe_http_url(http_url) {
-        deps.emit_if_current(AppEvent::FullImageFailed {
-            url: clean,
-            error: "URL ảnh không hợp lệ.".to_string(),
-        });
+        emit_failed(clean.clone(), "URL ảnh không hợp lệ.");
+        if url != clean {
+            emit_failed(url, "URL ảnh không hợp lệ.");
+        }
         return;
     }
     let key = format!("full:{clean}");
     {
-        let Ok(mut set) = deps.img_inflight.lock() else { return };
-        if !set.insert(key.clone()) {
+        let Ok(mut map) = deps.full_img_waiters.lock() else {
+            emit_failed(clean.clone(), "Lỗi hàng đợi tải ảnh đầy đủ.");
+            if url != clean {
+                emit_failed(url, "Lỗi hàng đợi tải ảnh đầy đủ.");
+            }
             return;
+        };
+        match map.entry(key.clone()) {
+            Entry::Occupied(mut ent) => {
+                let waiters = ent.get_mut();
+                if !waiters.contains(&clean) {
+                    waiters.push(clean);
+                }
+                if !waiters.contains(&url) {
+                    waiters.push(url);
+                }
+                return;
+            }
+            Entry::Vacant(ent) => {
+                let mut waiters = vec![clean.clone()];
+                if url != clean {
+                    waiters.push(url.clone());
+                }
+                ent.insert(waiters);
+            }
         }
     }
     let deps = deps.clone();
     tokio::spawn(async move {
-        let _inflight_guard = InflightKeyGuard {
-            set: deps.img_inflight.clone(),
+        let mut waiter_guard = FullImageWaiterGuard {
+            map: deps.full_img_waiters.clone(),
             key,
+            armed: true,
+            deps: deps.clone(),
         };
         let _permit = deps.img_sem.clone().acquire_owned().await;
         if !deps.is_current_session() {
-            return;
-        }
-        match load_or_fetch_full_image(&deps.http, &deps.safe_public_http, &clean).await {
-            Ok((width, height, rgba)) => {
-                deps.emit_if_current(AppEvent::FullImageReady {
-                    url: clean,
-                    width,
-                    height,
-                    rgba,
+            let waiters = waiter_guard.take_waiters();
+            for w in waiters {
+                deps.emit(AppEvent::FullImageFailed {
+                    url: w,
+                    error: "Phiên làm việc đã thay đổi.".to_string(),
                 });
             }
+            return;
+        }
+        let res = load_or_fetch_full_image(&deps.http, &deps.safe_public_http, &clean).await;
+        let waiters = waiter_guard.take_waiters();
+        match res {
+            Ok((width, height, rgba)) => {
+                for w in waiters {
+                    deps.emit_if_current(AppEvent::FullImageReady {
+                        url: w,
+                        width,
+                        height,
+                        rgba: rgba.clone(),
+                    });
+                }
+            }
             Err(error) => {
-                deps.emit_if_current(AppEvent::FullImageFailed { url: clean, error });
+                for w in waiters {
+                    deps.emit_if_current(AppEvent::FullImageFailed {
+                        url: w,
+                        error: error.clone(),
+                    });
+                }
             }
         }
     });
@@ -5188,7 +5625,7 @@ async fn handle_load_older_history(
             }
             let _ = st.insert_messages_batch(&collected);
             st.backfill_missing_sender_names();
-            st.reconcile_conversation_timestamps();
+            st.reconcile_conversation_by_id(&conv_id);
             st.reconcile_unread_counts();
             if let Ok(merged) = st.load_messages(&conv_id, 1000) {
                 deps.emit_if_current(AppEvent::MessagesLoaded {
@@ -5225,7 +5662,7 @@ async fn handle_load_older_history(
                         return;
                     }
                     let _ = st.insert_messages_batch(&cloud);
-                    st.reconcile_conversation_timestamps();
+                    st.reconcile_conversation_by_id(&conv_id);
                     if let Ok(merged) = st.load_messages(&conv_id, 1000) {
                         deps.emit_if_current(AppEvent::MessagesLoaded {
                             conv_id: conv_id.clone(),
@@ -5290,9 +5727,18 @@ async fn handle_load_older_history(
                             }
                         }
                     }
+                    let mut touched_convs: BTreeSet<String> = BTreeSet::new();
+                    touched_convs.insert(conv_id.clone());
+                    for m in &preloaded {
+                        if !m.conv_id.is_empty() {
+                            touched_convs.insert(m.conv_id.clone());
+                        }
+                    }
                     let _ = st.insert_messages_batch(&preloaded);
                     st.backfill_missing_sender_names();
-                    st.reconcile_conversation_timestamps();
+                    for cid in &touched_convs {
+                        st.reconcile_conversation_by_id(cid);
+                    }
                     st.reconcile_unread_counts();
                     if let Ok(merged) = st.load_messages(&conv_id, 1000) {
                         deps.emit_if_current(AppEvent::MessagesLoaded {
@@ -8559,7 +9005,7 @@ async fn handle_load_conversation_media(
                     }
                     let _ = st.insert_messages_batch(&fetched);
                     st.backfill_missing_sender_names();
-                    st.reconcile_conversation_timestamps();
+                    st.reconcile_conversation_by_id(&conv_id);
                 }
             }
             emit_local_conversation_media(&deps, &conv_id, kind, false).await;
@@ -8884,7 +9330,7 @@ async fn handle_delete_message_only_me(
     if let Ok(st) = deps.storage.lock() {
         if deps.is_current_session() {
             let _ = st.delete_message_local(&conv_id, &msg.msg_id, &msg.cli_msg_id);
-            st.reconcile_conversation_timestamps();
+            st.reconcile_conversation_by_id(&conv_id);
             if let Ok(convs) = st.load_conversations() {
                 deps.emit_if_current(AppEvent::ConversationsLoaded(convs));
             }
@@ -9032,13 +9478,19 @@ async fn handle_forward_message(
         return;
     }
 
-    if matches!(msg.msg_type.as_str(), "chat.photo" | "chat.doodle" | "chat.gif") {
-        let src_url = if !msg.file_url.trim().is_empty() {
-            msg.file_url.trim()
-        } else {
-            msg.thumb_url.trim()
-        };
-        if !is_safe_http_url(src_url) {
+    if is_photo_msg_type(&msg.msg_type) {
+        let mut candidate_urls: Vec<String> = Vec::new();
+        for raw in [msg.file_url.trim(), msg.thumb_url.trim()] {
+            let (http_raw, _, _) = parse_sprite_meta(raw);
+            if is_safe_http_url(http_raw) {
+                for cand in image_fetch_candidates(http_raw) {
+                    if is_safe_http_url(&cand) && !candidate_urls.contains(&cand) {
+                        candidate_urls.push(cand);
+                    }
+                }
+            }
+        }
+        if candidate_urls.is_empty() {
             deps.emit_if_current(AppEvent::ToastNotice {
                 message: "Không thể chuyển tiếp ảnh: liên kết hình ảnh không hợp lệ hoặc đã hết hạn."
                     .to_string(),
@@ -9046,31 +9498,55 @@ async fn handle_forward_message(
             });
             return;
         }
-        let bytes = match download_forward_media_bytes(
-            &deps.http,
-            &deps.safe_public_http,
-            src_url,
-            25 * 1024 * 1024,
-        )
-        .await
-        {
-            Ok(b) => b,
-            Err(e) => {
-                deps.emit_if_current(AppEvent::ToastNotice {
-                    message: format!("Không tải được ảnh để chuyển tiếp: {e}"),
-                    is_error: true,
-                });
-                return;
-            }
-        };
-        let prepared = tokio::task::spawn_blocking(move || prepare_forwarded_photo_upload(bytes))
+        let mut prepared_ok: Option<(String, Vec<u8>, u32, u32)> = None;
+        let mut first_dl_err: Option<String> = None;
+        let mut first_decode_err: Option<String> = None;
+        for cand_url in &candidate_urls {
+            match download_forward_media_bytes(
+                &deps.http,
+                &deps.safe_public_http,
+                cand_url,
+                25 * 1024 * 1024,
+            )
             .await
-            .unwrap_or_else(|e| Err(format!("Lỗi xử lý ảnh chuyển tiếp: {e}")));
-        let (filename, upload_bytes, w, h) = match prepared {
-            Ok(p) => p,
-            Err(e) => {
+            {
+                Ok(bytes) => {
+                    let prep =
+                        tokio::task::spawn_blocking(move || prepare_forwarded_photo_upload(bytes))
+                            .await
+                            .unwrap_or_else(|e| Err(format!("Lỗi xử lý ảnh chuyển tiếp: {e}")));
+                    match prep {
+                        Ok(p) => {
+                            prepared_ok = Some(p);
+                            break;
+                        }
+                        Err(e) => {
+                            if first_decode_err.is_none() {
+                                first_decode_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if first_dl_err.is_none() {
+                        first_dl_err = Some(e);
+                    }
+                }
+            }
+        }
+        let (filename, upload_bytes, w, h) = match prepared_ok {
+            Some(p) => p,
+            None => {
+                let msg = if let Some(e) = first_decode_err {
+                    format!("Không giải mã được ảnh chuyển tiếp: {e}")
+                } else {
+                    format!(
+                        "Không tải được ảnh để chuyển tiếp: {}",
+                        first_dl_err.unwrap_or_else(|| "lỗi không xác định".to_string())
+                    )
+                };
                 deps.emit_if_current(AppEvent::ToastNotice {
-                    message: format!("Không giải mã được ảnh chuyển tiếp: {e}"),
+                    message: msg,
                     is_error: true,
                 });
                 return;
@@ -9630,7 +10106,7 @@ async fn handle_undo_message(
             if let Ok(st) = deps.storage.lock() {
                 if deps.is_current_session() {
                     if let Some(updated) = st.mark_message_undone(&conv_id, &msg_id) {
-                        st.reconcile_conversation_timestamps();
+                        st.reconcile_conversation_by_id(&conv_id);
                         deps.emit_if_current(AppEvent::MessageUpdated(updated));
                         if let Some(conv) = st.get_conversation(&conv_id) {
                             deps.emit_if_current(AppEvent::ConversationUpdated(conv));
@@ -10905,7 +11381,7 @@ fn process_control_frame(
                             st.mark_message_deleted(&conv_id, &mid)
                         };
                         if let Some(updated) = updated_opt {
-                            st.reconcile_conversation_timestamps();
+                            st.reconcile_conversation_by_id(&conv_id);
                             let _ = event_tx.send(AppEvent::MessageUpdated(updated));
                             if let Some(conv) = st.get_conversation(&conv_id) {
                                 let _ = event_tx.send(AppEvent::ConversationUpdated(conv));
@@ -11266,18 +11742,7 @@ pub fn parse_ws_msg_with_meta(
     let (content, thumb_url, file_url, sticker_id) =
         parse_rich_content(item.get("content"), &msg_type);
 
-    let quote_preview = item
-        .get("quote")
-        .map(|q| {
-            let qowner = q.get("fromD").and_then(|v| v.as_str()).unwrap_or("Trả lời");
-            let qmsg = q.get("msg").and_then(|v| v.as_str()).unwrap_or("");
-            if qmsg.is_empty() {
-                String::new()
-            } else {
-                format!("{qowner}: {qmsg}")
-            }
-        })
-        .unwrap_or_default();
+    let quote_preview = parse_ws_quote_preview(item.get("quote"));
 
     let raw_ts = item.get("ts").and_then(val_to_i64).unwrap_or_else(now_ms);
     let timestamp_ms = normalize_ts_ms(raw_ts);
@@ -11310,11 +11775,144 @@ pub fn parse_ws_msg_with_meta(
     Some((msg, sticker_id))
 }
 
+fn is_photo_msg_type(msg_type: &str) -> bool {
+    let mt = msg_type.trim().to_ascii_lowercase();
+    matches!(mt.as_str(), "chat.photo" | "chat.doodle" | "chat.gif" | "photo")
+        || mt.starts_with("chat.photo.")
+}
+
+fn extract_quote_text_from_val(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if trimmed.starts_with('{') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    return extract_quote_text_from_val(&parsed);
+                }
+            }
+            Some(trimmed.to_string())
+        }
+        Value::Object(_) => {
+            let nested_params = parse_nested_params(v);
+            for layer in [Some(v), nested_params.as_ref()].into_iter().flatten() {
+                for key in [
+                    "title",
+                    "msg",
+                    "text",
+                    "description",
+                    "desc",
+                    "fileName",
+                    "file_name",
+                    "href",
+                ] {
+                    if let Some(s) = layer.get(key).and_then(|x| x.as_str()) {
+                        let t = s.trim();
+                        if !t.is_empty() && !t.starts_with('{') {
+                            return Some(t.to_string());
+                        }
+                    }
+                }
+            }
+            let has_img = [Some(v), nested_params.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|layer| {
+                    ["thumb", "thumbUrl", "hdThumb", "normalUrl", "oriUrl"]
+                        .iter()
+                        .any(|k| {
+                            layer
+                                .get(*k)
+                                .and_then(|x| x.as_str())
+                                .is_some_and(|s| !s.trim().is_empty())
+                        })
+                });
+            if has_img {
+                Some("[Hình ảnh]".to_string())
+            } else {
+                Some("[Đính kèm]".to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_ws_quote_preview(raw_quote: Option<&Value>) -> String {
+    let Some(q) = parse_nested_json_opt(raw_quote) else {
+        return String::new();
+    };
+    let qowner = q
+        .get("fromD")
+        .or_else(|| q.get("ownerName"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Trả lời");
+    let body = q
+        .get("msg")
+        .and_then(extract_quote_text_from_val)
+        .or_else(|| {
+            parse_nested_json_opt(q.get("attach"))
+                .and_then(|att| extract_quote_text_from_val(&att))
+                .or_else(|| {
+                    q.get("attach")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|_| "[Đính kèm]".to_string())
+                })
+        })
+        .unwrap_or_default();
+    if body.is_empty() {
+        String::new()
+    } else {
+        format!("{qowner}: {body}")
+    }
+}
+
+fn first_valid_url_in(layers: &[Option<&Value>], keys: &[&str]) -> String {
+    for layer in layers.iter().flatten() {
+        for &k in keys {
+            if let Some(raw) = layer.get(k).and_then(|v| v.as_str()) {
+                if let Some(clean) = normalize_media_url(raw) {
+                    return clean;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 fn first_valid_url(obj: &Value, keys: &[&str]) -> String {
-    for &k in keys {
-        if let Some(raw) = obj.get(k).and_then(|v| v.as_str()) {
-            if let Some(clean) = normalize_media_url(raw) {
-                return clean;
+    first_valid_url_in(&[Some(obj)], keys)
+}
+
+fn first_valid_image_url_in(
+    layers: &[Option<&Value>],
+    keys: &[&str],
+    exclude_href: &str,
+) -> String {
+    for layer in layers.iter().flatten() {
+        for &k in keys {
+            if let Some(raw) = layer.get(k).and_then(|v| v.as_str()) {
+                if let Some(clean) = normalize_media_url(raw) {
+                    if !is_jxl_url(&clean) && is_valid_image_url(&clean, exclude_href) {
+                        return clean;
+                    }
+                }
+            }
+        }
+    }
+    for layer in layers.iter().flatten() {
+        for &k in keys {
+            if let Some(raw) = layer.get(k).and_then(|v| v.as_str()) {
+                if let Some(clean) = normalize_media_url(raw) {
+                    if is_valid_image_url(&clean, exclude_href) {
+                        return clean;
+                    }
+                }
             }
         }
     }
@@ -11322,25 +11920,7 @@ fn first_valid_url(obj: &Value, keys: &[&str]) -> String {
 }
 
 fn first_valid_image_url(obj: &Value, keys: &[&str], exclude_href: &str) -> String {
-    for &k in keys {
-        if let Some(raw) = obj.get(k).and_then(|v| v.as_str()) {
-            if let Some(clean) = normalize_media_url(raw) {
-                if !is_jxl_url(&clean) && is_valid_image_url(&clean, exclude_href) {
-                    return clean;
-                }
-            }
-        }
-    }
-    for &k in keys {
-        if let Some(raw) = obj.get(k).and_then(|v| v.as_str()) {
-            if let Some(clean) = normalize_media_url(raw) {
-                if is_valid_image_url(&clean, exclude_href) {
-                    return clean;
-                }
-            }
-        }
-    }
-    String::new()
+    first_valid_image_url_in(&[Some(obj)], keys, exclude_href)
 }
 
 fn parse_nested_json_opt(v: Option<&Value>) -> Option<Value> {
@@ -11474,27 +12054,31 @@ fn parse_rich_content(
         return (label.to_string(), String::new(), String::new(), None);
     }
 
-    let mut file_url = first_valid_url(
-        &obj,
+    let layers = [Some(&obj), params_val.as_ref()];
+    let mut file_url = first_valid_url_in(
+        &layers,
         &["hdUrl", "oriUrl", "href", "normalUrl", "thumb", "thumbUrl"],
     );
-    let thumb_url = match msg_type {
-        "chat.photo" | "chat.doodle" | "chat.gif" => first_valid_image_url(
-            &obj,
+    let thumb_url = if is_photo_msg_type(msg_type) {
+        first_valid_image_url_in(
+            &layers,
             &["thumb", "thumbUrl", "hdThumb", "normalUrl", "oriUrl", "href"],
             "",
-        ),
-        "chat.video.msg" | "chat.video.live.msg" => {
-            first_valid_image_url(&obj, &["thumb", "thumbUrl", "hdThumb"], &file_url)
+        )
+    } else {
+        match msg_type {
+            "chat.video.msg" | "chat.video.live.msg" => {
+                first_valid_image_url_in(&layers, &["thumb", "thumbUrl", "hdThumb"], &file_url)
+            }
+            "chat.voice" | "chat.location.new" => String::new(),
+            "share.file" | "chat.file" => {
+                first_valid_image_url_in(&layers, &["thumb", "thumbUrl"], &file_url)
+            }
+            "chat.recommended" => {
+                first_valid_image_url_in(&layers, &["thumb", "thumbUrl", "hdThumb"], &file_url)
+            }
+            _ => first_valid_image_url_in(&layers, &["thumb", "thumbUrl", "hdThumb"], &file_url),
         }
-        "chat.voice" | "chat.location.new" => String::new(),
-        "share.file" | "chat.file" => {
-            first_valid_image_url(&obj, &["thumb", "thumbUrl"], &file_url)
-        }
-        "chat.recommended" => {
-            first_valid_image_url(&obj, &["thumb", "thumbUrl", "hdThumb"], &file_url)
-        }
-        _ => first_valid_image_url(&obj, &["thumb", "thumbUrl", "hdThumb"], &file_url),
     };
     if file_url.is_empty() && !thumb_url.is_empty() {
         file_url = thumb_url.clone();
@@ -12229,15 +12813,26 @@ async fn download_backup_bytes(
                 break BackupAttemptOutcome::Fatal("Đã hủy đồng bộ từ điện thoại.".to_string());
             }
             let attach_cookie = is_allowed_zalo_cookie_url(current_url.as_str());
-            if !attach_cookie {
-                if let Err(e) = validate_public_url_dns(&current_url).await {
-                    break BackupAttemptOutcome::Fatal(format!(
-                        "Từ chối tải sao lưu từ địa chỉ không an toàn: {}",
-                        e.into_string()
-                    ));
-                }
-            }
-            let mut req = backup_http.get(current_url.clone());
+            let mut req = if !attach_cookie {
+                let validated_addrs = match validate_public_url_dns(&current_url).await {
+                    Ok(addrs) => addrs,
+                    Err(e) => {
+                        break BackupAttemptOutcome::Fatal(format!(
+                            "Từ chối tải sao lưu từ địa chỉ không an toàn: {}",
+                            e.into_string()
+                        ));
+                    }
+                };
+                let pin_domain = match current_url.host() {
+                    Some(url::Host::Domain(domain)) if !validated_addrs.is_empty() => {
+                        Some((domain, validated_addrs.as_slice()))
+                    }
+                    _ => None,
+                };
+                build_backup_public_hop_client(pin_domain).get(current_url.clone())
+            } else {
+                backup_http.get(current_url.clone())
+            };
             let mut cookie_names = Vec::new();
             if attach_cookie {
                 let jar_chat = chat_cookie_url
@@ -14287,5 +14882,235 @@ mod tests {
         });
         let parsed_miss = parse_ws_msg(&miss_raw, false, "10001").unwrap();
         assert_eq!(parsed_miss.content, "[Cuộc gọi nhỡ]");
+    }
+
+    #[test]
+    fn jxl_extensionless_and_no_gr_fallback_candidates_cover_cdn_paths() {
+        assert!(is_jxl_url("https://photo-stal-13.zdn.vn/no/jxl/tok123"));
+        assert!(is_jxl_url("https://photo-stal-13.zdn.vn/gr/jxl/tok456?w=480"));
+        assert!(!is_jxl_url("https://photo-stal-13.zdn.vn/gr/jpg/tok456.jpg"));
+
+        let no_cands = jxl_fallback_candidates("https://photo-stal-13.zdn.vn/no/jxl/tok123?v=2");
+        assert_eq!(
+            no_cands.first().map(String::as_str),
+            Some("https://photo-stal-13.zdn.vn/no/jpg/tok123?v=2")
+        );
+        assert!(no_cands.contains(&"https://photo-stal-13.zdn.vn/no/jpg/tok123.jpg?v=2".to_string()));
+        assert!(no_cands.contains(&"https://photo-stal-13.zdn.vn/no/tok123?v=2".to_string()));
+
+        let gr_cands = jxl_fallback_candidates("https://photo-stal-13.zdn.vn/gr/jxl/tok456");
+        assert_eq!(
+            gr_cands.first().map(String::as_str),
+            Some("https://photo-stal-13.zdn.vn/gr/jpg/tok456")
+        );
+        assert!(gr_cands.contains(&"https://photo-stal-13.zdn.vn/gr/jpg/tok456.jpg".to_string()));
+
+        // Extensionless /no/jxl/ tries /no/jpg/ first, then original, then variants.
+        let fetch_cands = image_fetch_candidates("https://photo-stal-13.zdn.vn/no/jxl/tok123");
+        assert_eq!(fetch_cands[0], "https://photo-stal-13.zdn.vn/no/jpg/tok123");
+        assert_eq!(fetch_cands[1], "https://photo-stal-13.zdn.vn/no/jxl/tok123");
+
+        // Non-/jpg/ Zalo paths (/no/...jpg, /gr/...jpg) also receive /jxl/ fallback candidates.
+        let no_jpg_fetch = image_fetch_candidates("https://photo-stal-2.zdn.vn/no/hash1/tok.jpg?w=480");
+        assert!(no_jpg_fetch.contains(&"https://photo-stal-2.zdn.vn/no/jxl/hash1/tok.jxl?w=480".to_string()));
+        let gr_jpg_fetch = image_fetch_candidates("https://photo-stal-2.zdn.vn/gr/hash1/tok.jpg");
+        assert!(gr_jpg_fetch.contains(&"https://photo-stal-2.zdn.vn/gr/jxl/hash1/tok.jxl".to_string()));
+    }
+
+    #[test]
+    fn decode_image_bytes_enforces_limits_and_applies_exif_orientation() {
+        // 1. Corrupt/oversized PNG header claiming 20000x20000 must fail bounds check without OOM.
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // RGBA8
+        let mut fake_png = Vec::from(b"\x89PNG\r\n\x1a\n".as_slice());
+        fake_png.extend_from_slice(&13u32.to_be_bytes());
+        fake_png.extend_from_slice(b"IHDR");
+        fake_png.extend_from_slice(&ihdr);
+        fake_png.extend_from_slice(&[0u8; 4]);
+        let err = decode_image_bytes(&fake_png).expect_err("oversized PNG dimensions must fail");
+        assert!(
+            err.contains("bounds") || err.contains("limit") || err.contains("Dimension") || err.contains("img"),
+            "unexpected error: {err}"
+        );
+
+        // 2. JPEG with EXIF Orientation=6 (Rotate90) swaps 4x2 -> 2x4 on decode.
+        let src = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(4, 2, image::Rgb([200, 10, 20])));
+        let mut raw_jpg = Vec::new();
+        src.write_to(&mut Cursor::new(&mut raw_jpg), ImageFormat::Jpeg)
+            .unwrap();
+        let exif_app1: &[u8] = &[
+            0xFF, 0xE1, 0x00, 0x22,
+            b'E', b'x', b'i', b'f', 0x00, 0x00,
+            b'I', b'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+            0x01, 0x00,
+            0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut rotated_jpg = Vec::with_capacity(raw_jpg.len() + exif_app1.len());
+        rotated_jpg.extend_from_slice(&raw_jpg[..2]);
+        rotated_jpg.extend_from_slice(exif_app1);
+        rotated_jpg.extend_from_slice(&raw_jpg[2..]);
+
+        let decoded = decode_image_bytes(&rotated_jpg).expect("rotated JPEG should decode");
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (2, 4),
+            "EXIF orientation 6 (Rotate90) must transform 4x2 -> 2x4"
+        );
+    }
+
+    #[test]
+    fn image_fetch_early_returns_emit_failures_and_full_waiters_notify_all() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let st = Arc::new(Mutex::new(Storage::open_in_memory().unwrap()));
+            let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+            let epoch = Arc::new(AtomicU64::new(1));
+            let deps = WorkerDeps {
+                http: build_zalo_http_client().0,
+                safe_public_http: build_safe_public_http_client(),
+                storage: st,
+                event_tx,
+                repaint: Arc::new(|| {}),
+                img_sem: Arc::new(Semaphore::new(4)),
+                img_inflight: Arc::new(Mutex::new(HashSet::new())),
+                full_img_waiters: Arc::new(Mutex::new(HashMap::new())),
+                sticker_sem: Arc::new(Semaphore::new(2)),
+                sticker_cache: Arc::new(Mutex::new(StickerCacheState::default())),
+                resolve_tracker: Arc::new(Mutex::new(ResolveTracker::default())),
+                async_files: Arc::new(AsyncFileWaiterHub::default()),
+                active_conv_id: Arc::new(Mutex::new(None)),
+                latest_global_search_req_id: Arc::new(AtomicU64::new(0)),
+                session_epoch: epoch.clone(),
+                captured_epoch: 1,
+            };
+
+            // 1. Unsafe URL emits ImageFailed & FullImageFailed immediately.
+            spawn_image_fetch(&deps, "javascript:alert(1)".to_string(), false);
+            spawn_full_image_fetch(&deps, "file:///C:/secret.png".to_string());
+            let ev1 = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let ev2 = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(ev1, AppEvent::ImageFailed { .. }));
+            assert!(matches!(ev2, AppEvent::FullImageFailed { .. }));
+
+            // 2. Concurrent / repeated FetchFullImage for same clean URL registers both raw URLs
+            //    and emits FullImageFailed for both when the inflight fetch ends via !is_current_session().
+            let stale_deps = WorkerDeps {
+                captured_epoch: 999,
+                ..deps.clone()
+            };
+            let permit = stale_deps.img_sem.clone().acquire_owned().await.unwrap();
+            spawn_full_image_fetch(&stale_deps, "https://example.org/pic.jpg".to_string());
+            spawn_full_image_fetch(&stale_deps, "  https://example.org/pic.jpg  ".to_string());
+            drop(permit);
+
+            let mut failed_urls = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while failed_urls.len() < 2 && tokio::time::Instant::now() < deadline {
+                if let Ok(Some(AppEvent::FullImageFailed { url, .. })) =
+                    tokio::time::timeout(Duration::from_millis(300), event_rx.recv()).await
+                {
+                    failed_urls.push(url);
+                }
+            }
+            assert!(failed_urls.contains(&"https://example.org/pic.jpg".to_string()));
+            assert!(failed_urls.contains(&"  https://example.org/pic.jpg  ".to_string()));
+            assert!(stale_deps.full_img_waiters.lock().unwrap().is_empty());
+
+            // 3. spawn_image_fetch on !is_current_session() also emits ImageFailed.
+            spawn_image_fetch(&stale_deps, "https://example.org/thumb.jpg".to_string(), false);
+            let ev3 = tokio::time::timeout(Duration::from_secs(1), event_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(ev3, AppEvent::ImageFailed { ref url, .. } if url == "https://example.org/thumb.jpg"));
+        });
+    }
+
+    #[test]
+    fn parse_rich_content_params_fallback_ws_quote_and_ssrf_pinning() {
+        // 1. parse_rich_content extracts URLs from nested params when top-level keys are absent.
+        let rich = json!({
+            "uidFrom": "20002",
+            "idTo": "10001",
+            "msgId": "9901",
+            "msgType": "chat.photo.hd",
+            "content": {
+                "title": "Nested",
+                "params": r#"{"thumbUrl":"https://cdn.example/p_thumb.jpg","hdUrl":"https://cdn.example/p_hd.jpg"}"#
+            }
+        });
+        let m_rich = parse_ws_msg(&rich, false, "10001").unwrap();
+        assert_eq!(m_rich.thumb_url, "https://cdn.example/p_thumb.jpg");
+        assert_eq!(m_rich.file_url, "https://cdn.example/p_hd.jpg");
+        assert!(is_photo_msg_type("chat.photo.hd"));
+        assert!(is_photo_msg_type("Photo"));
+
+        // 2. parse_ws_msg_with_meta cleans JSON/object quote payloads cleanly.
+        let q_msg = json!({
+            "uidFrom": "20002",
+            "idTo": "10001",
+            "msgId": "9902",
+            "msgType": "webchat",
+            "content": "Xem ảnh này",
+            "quote": {
+                "fromD": "Lan",
+                "msg": r#"{"title":"Ảnh du lịch","thumb":"https://cdn.example/q.jpg"}"#
+            }
+        });
+        let m_q = parse_ws_msg(&q_msg, false, "10001").unwrap();
+        assert_eq!(m_q.quote_preview, "Lan: Ảnh du lịch");
+
+        // 3. WorkerHandle::new_for_test & shutdown_and_wait finishes cleanly without blocking.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let wh = WorkerHandle::new_for_test(tx);
+        wh.shutdown_and_wait();
+        assert!(matches!(rx.try_recv(), Ok(UiCommand::Shutdown)));
+
+        // 4. SsrfSafeDnsResolver + safe_public_http block localhost & loopback without connecting.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let client = build_safe_public_http_client();
+            let err_ip = fetch_bounded_public_bytes(
+                &client,
+                &format!("http://127.0.0.1:{port}/secret"),
+                1024,
+                2,
+            )
+            .await
+            .expect_err("loopback IP must be blocked");
+            assert!(err_ip.contains("Blocked"), "got: {err_ip}");
+
+            let err_host = fetch_bounded_public_bytes(
+                &client,
+                &format!("http://localhost:{port}/secret"),
+                1024,
+                2,
+            )
+            .await
+            .expect_err("localhost must be blocked");
+            assert!(err_host.contains("Blocked"), "got: {err_host}");
+
+            use reqwest::dns::Resolve;
+            let resolver = SsrfSafeDnsResolver;
+            let name: reqwest::dns::Name = "localhost".parse().unwrap();
+            assert!(resolver.resolve(name).await.is_err());
+        });
     }
 }

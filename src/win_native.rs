@@ -60,6 +60,117 @@ extern "system" {
     fn MessageBeep(uType: u32) -> i32;
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateJobObjectW(lpJobAttributes: *const c_void, lpName: *const u16) -> HANDLE;
+    fn SetInformationJobObject(
+        hJob: HANDLE,
+        jobObjectInformationClass: i32,
+        lpJobObjectInformation: *const c_void,
+        cbJobObjectInformationLength: u32,
+    ) -> BOOL;
+    fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
+}
+
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct JobIoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: JobIoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+/// RAII Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so any
+/// assigned child process (e.g. `ZaloCall.exe`) is terminated by Windows even if the
+/// parent crashes or exits abruptly.
+pub struct CallJobObject {
+    handle: HANDLE,
+}
+
+unsafe impl Send for CallJobObject {}
+unsafe impl Sync for CallJobObject {}
+
+impl CallJobObject {
+    pub fn new_kill_on_close() -> Result<Self, String> {
+        unsafe {
+            let handle = CreateJobObjectW(null(), null());
+            if handle.is_null() {
+                let err = GetLastError();
+                return Err(format!("CreateJobObjectW thất bại (Win32 error {err})"));
+            }
+            let job = Self { handle };
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job.handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                &info as *const JobObjectExtendedLimitInformation as *const c_void,
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                let err = GetLastError();
+                return Err(format!("SetInformationJobObject thất bại (Win32 error {err})"));
+            }
+            Ok(job)
+        }
+    }
+
+    pub fn assign_process_raw(&self, process_handle: *mut c_void) -> Result<(), String> {
+        if self.handle.is_null() || process_handle.is_null() {
+            return Err("Handle Job Object hoặc tiến trình không hợp lệ.".to_string());
+        }
+        unsafe {
+            if AssignProcessToJobObject(self.handle, process_handle) == 0 {
+                let err = GetLastError();
+                return Err(format!("AssignProcessToJobObject thất bại (Win32 error {err})"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CallJobObject {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = null_mut();
+        }
+    }
+}
+
 const TRAY_ICON_ID: u32 = 1001;
 const WM_TRAYICON: u32 = WM_APP + 1;
 // Verified from Windows SDK 10.0.26100.0 `shellapi.h`: NIN_KEYSELECT = NIN_SELECT | NINF_KEY (1).
@@ -1133,7 +1244,7 @@ mod tests {
     use super::{
         build_legacy_filter_utf16, dpapi_protect, dpapi_unprotect, profile_mutex_name,
         sanitize_filter_pairs, sanitize_save_png_filename, utf16_fixed,
-        window_title_matches_profile, DialogFlightGuard, ProfileInstanceGuard,
+        window_title_matches_profile, CallJobObject, DialogFlightGuard, ProfileInstanceGuard,
     };
 
     #[test]
@@ -1275,5 +1386,50 @@ mod tests {
         drop(g1);
         let g2 = DialogFlightGuard::try_acquire().expect("flight guard must release on drop");
         drop(g2);
+    }
+
+    #[test]
+    fn call_job_object_creates_assigns_and_kills_child_on_drop() {
+        use std::os::windows::io::AsRawHandle;
+        use std::process::{Command, Stdio};
+
+        let job = CallJobObject::new_kill_on_close().expect("CallJobObject creation must succeed");
+        // Reject null process handle safely.
+        assert!(job.assign_process_raw(std::ptr::null_mut()).is_err());
+
+        // Spawn a lightweight System32 child blocking on piped stdin and attach to Job Object.
+        let mut child = Command::new("sort.exe")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sort.exe");
+        let raw_handle = child.as_raw_handle();
+        let assign_res = job.assign_process_raw(raw_handle);
+        assert!(
+            assign_res.is_ok(),
+            "assign_process_raw should succeed: {:?}",
+            assign_res
+        );
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "child should still be running while job handle is open"
+        );
+
+        // Dropping the Job Object handle must terminate the assigned child even while stdin is open.
+        drop(job);
+        let mut exited = false;
+        for _ in 0..40 {
+            if child.try_wait().unwrap().is_some() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(exited, "child process must terminate when CallJobObject drops");
     }
 }
