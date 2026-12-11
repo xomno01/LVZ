@@ -38,8 +38,13 @@ use crate::mobile_sync::{
 };
 use crate::models::{
     AiAddonAssetInfo, AiAddonSettings, AiChatMode, AiFileAction, AiMessageRecord, AppEvent,
-    AuthPhase, ChatMessage, ConvMediaKind, Conversation, GroupMemberItem, PhoneLookupUser, QrData,
-    SessionInfo, StickerItem, UiCommand, WsStatus,
+    AuthPhase, ChatMessage, ConvMediaKind, Conversation, GroupMemberItem, PhoneLookupUser,
+    PinStatusSnapshot, QrData, SessionInfo, StickerItem, UiCommand, WsStatus,
+};
+use crate::pin_lock::{
+    format_timeout_label, preset_index_for_secs, protect_pin_record_b64, remaining_cooldown_secs,
+    setup_or_change_pin, to_status_snapshot, unprotect_pin_record_b64, verify_pin_attempt,
+    AUTO_LOCK_PRESET_SECS, DEFAULT_AUTO_LOCK_SECS, PinStoredRecord,
 };
 use crate::storage::{canonical_conv_id, compare_zalo_msg_id, Storage};
 use crate::url_guard::{is_blocked_ssrf_ip, is_safe_http_url};
@@ -1625,6 +1630,29 @@ fn with_read_only_storage<T>(
     fallback.lock().ok().map(|st| f(&st))
 }
 
+fn redact_notify_user_if_locked(locked: bool, title: String, body: String) -> (String, String) {
+    if locked {
+        (
+            "LVZ (Đang khóa)".to_string(),
+            "Có tin nhắn mới — mở khóa PIN để xem chi tiết.".to_string(),
+        )
+    } else {
+        (title, body)
+    }
+}
+
+fn redact_event_if_locked(locked: bool, mut ev: AppEvent) -> AppEvent {
+    if locked {
+        if let AppEvent::NotifyUser { title, body } = &mut ev {
+            let (redacted_title, redacted_body) =
+                redact_notify_user_if_locked(true, std::mem::take(title), std::mem::take(body));
+            *title = redacted_title;
+            *body = redacted_body;
+        }
+    }
+    ev
+}
+
 #[derive(Clone)]
 struct WorkerDeps {
     http: reqwest::Client,
@@ -1643,6 +1671,7 @@ struct WorkerDeps {
     latest_global_search_req_id: Arc<AtomicU64>,
     session_epoch: Arc<AtomicU64>,
     captured_epoch: u64,
+    pin_locked: Arc<AtomicBool>,
 }
 
 impl WorkerDeps {
@@ -1651,6 +1680,7 @@ impl WorkerDeps {
     }
 
     fn emit(&self, ev: AppEvent) {
+        let ev = redact_event_if_locked(self.pin_locked.load(Ordering::Acquire), ev);
         let _ = self.event_tx.send(ev);
         (self.repaint)();
     }
@@ -1722,6 +1752,11 @@ struct WorkerCtx {
     ai_addon_dl_cancel: Option<Arc<AtomicBool>>,
     ai_active_streaming: HashMap<u64, AiMessageRecord>,
     ai_model_req_id: u64,
+    pin_record: Option<PinStoredRecord>,
+    pin_corrupt_locked: bool,
+    pin_recovery_qr_pending: bool,
+    pin_recovery_expected_uid: String,
+    pin_locked: Arc<AtomicBool>,
 }
 
 struct AtomicResetGuard(Arc<AtomicBool>);
@@ -1813,10 +1848,114 @@ impl WorkerCtx {
             latest_global_search_req_id: self.latest_global_search_req_id.clone(),
             session_epoch: self.session_epoch.clone(),
             captured_epoch: self.current_epoch(),
+            pin_locked: Arc::clone(&self.pin_locked),
         }
     }
 
+    fn is_pin_locked(&self) -> bool {
+        self.pin_corrupt_locked
+            || self
+                .pin_record
+                .as_ref()
+                .is_some_and(|rec| rec.enabled && rec.locked)
+    }
+
+    fn sync_pin_locked_flag(&self) {
+        self.pin_locked
+            .store(self.is_pin_locked(), Ordering::Release);
+    }
+
+    fn resolve_current_or_saved_uid(&self) -> String {
+        self.session
+            .as_ref()
+            .map(|s| canonical_conv_id(&s.uid, false))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.storage
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.get_kv("uid"))
+                    .map(|u| canonical_conv_id(&u, false))
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.pin_record
+                    .as_ref()
+                    .map(|r| canonical_conv_id(&r.locked_uid, false))
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default()
+    }
+
+    fn resolve_recovery_expected_uid(&self) -> String {
+        self.pin_record
+            .as_ref()
+            .map(|r| canonical_conv_id(&r.locked_uid, false))
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.session
+                    .as_ref()
+                    .map(|s| canonical_conv_id(&s.uid, false))
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.storage
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.get_kv("uid"))
+                    .map(|u| canonical_conv_id(&u, false))
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default()
+    }
+
+    fn pin_snapshot(&self, recovery_error: Option<String>) -> PinStatusSnapshot {
+        if self.pin_corrupt_locked {
+            let locked_uid = if !self.pin_recovery_expected_uid.is_empty() {
+                self.pin_recovery_expected_uid.clone()
+            } else {
+                self.resolve_recovery_expected_uid()
+            };
+            PinStatusSnapshot {
+                has_pin: true,
+                enabled: true,
+                locked: true,
+                auto_lock_secs: DEFAULT_AUTO_LOCK_SECS,
+                failed_attempts: 0,
+                cooldown_remaining_secs: 0,
+                recovery_qr_active: self.pin_recovery_qr_pending,
+                locked_uid,
+                recovery_error,
+            }
+        } else {
+            to_status_snapshot(
+                self.pin_record.as_ref(),
+                now_ms(),
+                self.pin_recovery_qr_pending,
+                recovery_error,
+            )
+        }
+    }
+
+    fn persist_pin_record(&self, rec: &PinStoredRecord) -> Result<(), String> {
+        let sealed = protect_pin_record_b64(rec)?;
+        let st = self
+            .storage
+            .lock()
+            .map_err(|_| "Không thể truy cập cơ sở dữ liệu để lưu PIN.".to_string())?;
+        st.set_pin_record_raw(&sealed)
+    }
+
+    fn clear_persisted_pin_record(&self) -> Result<(), String> {
+        let st = self
+            .storage
+            .lock()
+            .map_err(|_| "Không thể truy cập cơ sở dữ liệu để xóa PIN.".to_string())?;
+        st.clear_pin_record()
+    }
+
     fn emit(&self, ev: AppEvent) {
+        let ev = redact_event_if_locked(self.is_pin_locked(), ev);
         let _ = self.event_tx.send(ev);
         (self.repaint)();
     }
@@ -2154,14 +2293,22 @@ async fn attempt_saved_session_login(
             activate_session(ctx, session, internal_tx).await;
         }
         Err(LoginError::AuthRejected(code, msg)) => {
+            let locked_now = ctx.is_pin_locked();
             ctx.log(format!(
-                "[AUTH] Saved session rejected (code={code}: {msg}), clearing zpw_sek and requesting fresh QR"
+                "[AUTH] Saved session rejected (code={code}: {msg}), clearing zpw_sek{}",
+                if locked_now {
+                    " (holding QR until PIN unlock)"
+                } else {
+                    " and requesting fresh QR"
+                }
             ));
             if let Ok(st) = ctx.storage.lock() {
                 let _ = st.remove_kv("zpw_sek");
             }
             ctx.rebuild_zalo_http();
-            start_qr_flow(ctx, internal_tx).await;
+            if !locked_now {
+                start_qr_flow(ctx, internal_tx).await;
+            }
         }
         Err(LoginError::Transient(msg)) => {
             ctx.in_offline_retry = true;
@@ -2193,6 +2340,505 @@ async fn attempt_saved_session_login(
     }
 }
 
+fn format_pin_mismatch_error(rec: &PinStoredRecord, now_wall_ms: i64) -> String {
+    let remain = remaining_cooldown_secs(rec, now_wall_ms);
+    if remain > 0 {
+        format!(
+            "Mã PIN không đúng (sai {} lần). Vui lòng thử lại sau {remain} giây.",
+            rec.failed_attempts
+        )
+    } else {
+        format!("Mã PIN không đúng (sai {} lần).", rec.failed_attempts)
+    }
+}
+
+fn init_pin_state_on_boot(
+    storage: &Storage,
+) -> (Option<PinStoredRecord>, bool, PinStatusSnapshot) {
+    let now = now_ms();
+    let Some(raw) = storage.get_pin_record_raw() else {
+        return (None, false, to_status_snapshot(None, now, false, None));
+    };
+    match unprotect_pin_record_b64(&raw) {
+        Ok(None) => (None, false, to_status_snapshot(None, now, false, None)),
+        Ok(Some(mut rec)) => {
+            if rec.enabled {
+                rec.locked = true;
+                if rec.locked_uid.trim().is_empty() {
+                    if let Some(uid) = storage
+                        .get_kv("uid")
+                        .map(|u| canonical_conv_id(&u, false))
+                        .filter(|u| !u.is_empty())
+                    {
+                        rec.locked_uid = uid;
+                    }
+                }
+                match protect_pin_record_b64(&rec) {
+                    Ok(sealed) => {
+                        if let Err(e) = storage.set_pin_record_raw(&sealed) {
+                            let err = format!(
+                                "Không thể lưu trạng thái khóa PIN lúc khởi động: {e}"
+                            );
+                            let snap = to_status_snapshot(Some(&rec), now, false, Some(err));
+                            return (Some(rec), false, snap);
+                        }
+                    }
+                    Err(e) => {
+                        let uid = storage
+                            .get_kv("uid")
+                            .map(|u| canonical_conv_id(&u, false))
+                            .unwrap_or_default();
+                        let snap = PinStatusSnapshot {
+                            has_pin: true,
+                            enabled: true,
+                            locked: true,
+                            auto_lock_secs: DEFAULT_AUTO_LOCK_SECS,
+                            failed_attempts: 0,
+                            cooldown_remaining_secs: 0,
+                            recovery_qr_active: false,
+                            locked_uid: uid,
+                            recovery_error: Some(format!(
+                                "Không thể mã hóa DPAPI bản ghi PIN lúc khởi động ({e}) — vui lòng dùng Quên mã PIN (QR)."
+                            )),
+                        };
+                        return (None, true, snap);
+                    }
+                }
+            }
+            let snap = to_status_snapshot(Some(&rec), now, false, None);
+            (Some(rec), false, snap)
+        }
+        Err(e) => {
+            let uid = storage
+                .get_kv("uid")
+                .map(|u| canonical_conv_id(&u, false))
+                .unwrap_or_default();
+            let snap = PinStatusSnapshot {
+                has_pin: true,
+                enabled: true,
+                locked: true,
+                auto_lock_secs: DEFAULT_AUTO_LOCK_SECS,
+                failed_attempts: 0,
+                cooldown_remaining_secs: 0,
+                recovery_qr_active: false,
+                locked_uid: uid,
+                recovery_error: Some(format!(
+                    "Dữ liệu khóa PIN bị hỏng hoặc không giải mã được ({e}) — dùng Quên mã PIN (QR) để khôi phục."
+                )),
+            };
+            (None, true, snap)
+        }
+    }
+}
+
+fn handle_setup_pin(
+    ctx: &mut WorkerCtx,
+    current_pin: Option<String>,
+    new_pin: String,
+    auto_lock_secs: u32,
+) {
+    if ctx.pin_corrupt_locked {
+        let err = "Dữ liệu PIN hiện tại bị hỏng — vui lòng dùng Quên mã PIN (QR) để khôi phục.".to_string();
+        let snap = ctx.pin_snapshot(Some(err.clone()));
+        ctx.emit(AppEvent::PinVerifyFailed {
+            error: err.clone(),
+            state: snap,
+        });
+        ctx.emit(AppEvent::ToastNotice {
+            message: err,
+            is_error: true,
+        });
+        return;
+    }
+    if ctx.is_pin_locked() {
+        let err = "Không thể thiết lập hoặc đổi mã PIN khi ứng dụng đang khóa.".to_string();
+        ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+        ctx.emit(AppEvent::ToastNotice {
+            message: err,
+            is_error: true,
+        });
+        return;
+    }
+
+    let is_change = ctx.pin_record.is_some();
+    if let Some(mut existing) = ctx.pin_record.take() {
+        let Some(cur) = current_pin.as_deref().filter(|s| !s.is_empty()) else {
+            ctx.pin_record = Some(existing);
+            let err = "Vui lòng nhập mã PIN hiện tại để đổi mã PIN mới.".to_string();
+            ctx.emit(AppEvent::PinVerifyFailed {
+                error: err.clone(),
+                state: ctx.pin_snapshot(None),
+            });
+            ctx.emit(AppEvent::ToastNotice {
+                message: err,
+                is_error: true,
+            });
+            return;
+        };
+        let now = now_ms();
+        let verify_res = verify_pin_attempt(&mut existing, cur, now);
+        if let Err(e) = ctx.persist_pin_record(&existing) {
+            ctx.log(format!("[PIN] Failed to persist PIN verification attempt: {e}"));
+        }
+        ctx.pin_record = Some(existing.clone());
+        ctx.sync_pin_locked_flag();
+        match verify_res {
+            Ok(true) => {}
+            Ok(false) => {
+                let err = format_pin_mismatch_error(&existing, now);
+                ctx.emit(AppEvent::PinVerifyFailed {
+                    error: err.clone(),
+                    state: ctx.pin_snapshot(None),
+                });
+                ctx.emit(AppEvent::ToastNotice {
+                    message: err,
+                    is_error: true,
+                });
+                return;
+            }
+            Err(err) => {
+                ctx.emit(AppEvent::PinVerifyFailed {
+                    error: err.clone(),
+                    state: ctx.pin_snapshot(None),
+                });
+                ctx.emit(AppEvent::ToastNotice {
+                    message: err,
+                    is_error: true,
+                });
+                return;
+            }
+        }
+    }
+
+    let snapped_secs = AUTO_LOCK_PRESET_SECS[preset_index_for_secs(auto_lock_secs)];
+    let uid = ctx.resolve_current_or_saved_uid();
+    let new_rec = match setup_or_change_pin(&new_pin, snapped_secs, uid) {
+        Ok(r) => r,
+        Err(err) => {
+            ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+            ctx.emit(AppEvent::ToastNotice {
+                message: err,
+                is_error: true,
+            });
+            return;
+        }
+    };
+    if let Err(err) = ctx.persist_pin_record(&new_rec) {
+        ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+        ctx.emit(AppEvent::ToastNotice {
+            message: err,
+            is_error: true,
+        });
+        return;
+    }
+    ctx.pin_record = Some(new_rec);
+    ctx.pin_corrupt_locked = false;
+    ctx.sync_pin_locked_flag();
+    ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+    ctx.emit(AppEvent::ToastNotice {
+        message: if is_change {
+            "Đã đổi mã PIN thành công.".to_string()
+        } else {
+            "Đã bật khóa mã PIN 5 chữ số.".to_string()
+        },
+        is_error: false,
+    });
+}
+
+fn handle_update_pin_auto_lock(ctx: &mut WorkerCtx, auto_lock_secs: u32) {
+    if ctx.is_pin_locked() {
+        ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+        ctx.emit(AppEvent::ToastNotice {
+            message: "Không thể đổi thời gian tự khóa khi ứng dụng đang khóa.".to_string(),
+            is_error: true,
+        });
+        return;
+    }
+    let Some(mut rec) = ctx.pin_record.clone().filter(|r| r.enabled) else {
+        ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+        ctx.emit(AppEvent::ToastNotice {
+            message: "Chưa có mã PIN đang bật để cập nhật tự khóa.".to_string(),
+            is_error: true,
+        });
+        return;
+    };
+    let snapped = AUTO_LOCK_PRESET_SECS[preset_index_for_secs(auto_lock_secs)];
+    rec.auto_lock_secs = snapped;
+    if let Err(err) = ctx.persist_pin_record(&rec) {
+        ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+        ctx.emit(AppEvent::ToastNotice {
+            message: err,
+            is_error: true,
+        });
+        return;
+    }
+    ctx.pin_record = Some(rec);
+    ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+    ctx.emit(AppEvent::ToastNotice {
+        message: format!(
+            "Đã cập nhật tự khóa PIN: {}.",
+            format_timeout_label(snapped)
+        ),
+        is_error: false,
+    });
+}
+
+fn handle_set_pin_enabled(ctx: &mut WorkerCtx, current_pin: String, enabled: bool) {
+    if ctx.pin_corrupt_locked {
+        let err = "Dữ liệu PIN bị hỏng — dùng Quên mã PIN (QR) để khôi phục.".to_string();
+        let snap = ctx.pin_snapshot(Some(err.clone()));
+        ctx.emit(AppEvent::PinVerifyFailed {
+            error: err.clone(),
+            state: snap,
+        });
+        ctx.emit(AppEvent::ToastNotice {
+            message: err,
+            is_error: true,
+        });
+        return;
+    }
+    if ctx.is_pin_locked() {
+        let err = "Không thể thay đổi trạng thái PIN khi ứng dụng đang khóa — hãy mở khóa bằng PIN trước.".to_string();
+        ctx.emit(AppEvent::PinVerifyFailed {
+            error: err.clone(),
+            state: ctx.pin_snapshot(None),
+        });
+        ctx.emit(AppEvent::ToastNotice {
+            message: err,
+            is_error: true,
+        });
+        return;
+    }
+    let Some(mut rec) = ctx.pin_record.clone() else {
+        ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+        ctx.emit(AppEvent::ToastNotice {
+            message: "Chưa thiết lập mã PIN.".to_string(),
+            is_error: true,
+        });
+        return;
+    };
+
+    let now = now_ms();
+    let verify_res = verify_pin_attempt(&mut rec, &current_pin, now);
+    if let Err(e) = ctx.persist_pin_record(&rec) {
+        ctx.log(format!("[PIN] Failed to persist SetPinEnabled attempt: {e}"));
+    }
+    ctx.pin_record = Some(rec.clone());
+    ctx.sync_pin_locked_flag();
+
+    match verify_res {
+        Ok(true) => {
+            if !enabled {
+                if let Err(err) = ctx.clear_persisted_pin_record() {
+                    ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+                    ctx.emit(AppEvent::ToastNotice {
+                        message: err,
+                        is_error: true,
+                    });
+                    return;
+                }
+                ctx.pin_record = None;
+                ctx.sync_pin_locked_flag();
+                ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+                ctx.emit(AppEvent::ToastNotice {
+                    message: "Đã tắt và gỡ khóa mã PIN.".to_string(),
+                    is_error: false,
+                });
+            } else {
+                rec.enabled = true;
+                if let Err(err) = ctx.persist_pin_record(&rec) {
+                    ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+                    ctx.emit(AppEvent::ToastNotice {
+                        message: err,
+                        is_error: true,
+                    });
+                    return;
+                }
+                ctx.pin_record = Some(rec);
+                ctx.sync_pin_locked_flag();
+                ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+                ctx.emit(AppEvent::ToastNotice {
+                    message: "Khóa mã PIN đang được bật.".to_string(),
+                    is_error: false,
+                });
+            }
+        }
+        Ok(false) => {
+            let err = format_pin_mismatch_error(&rec, now);
+            ctx.emit(AppEvent::PinVerifyFailed {
+                error: err.clone(),
+                state: ctx.pin_snapshot(None),
+            });
+            ctx.emit(AppEvent::ToastNotice {
+                message: err,
+                is_error: true,
+            });
+        }
+        Err(err) => {
+            ctx.emit(AppEvent::PinVerifyFailed {
+                error: err.clone(),
+                state: ctx.pin_snapshot(None),
+            });
+            ctx.emit(AppEvent::ToastNotice {
+                message: err,
+                is_error: true,
+            });
+        }
+    }
+}
+
+fn handle_lock_now(ctx: &mut WorkerCtx) {
+    if ctx.pin_corrupt_locked {
+        ctx.sync_pin_locked_flag();
+        ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+        return;
+    }
+    if let Some(mut rec) = ctx.pin_record.clone().filter(|r| r.enabled) {
+        rec.locked = true;
+        if rec.locked_uid.trim().is_empty() {
+            let uid = ctx.resolve_current_or_saved_uid();
+            if !uid.is_empty() {
+                rec.locked_uid = uid;
+            }
+        }
+        if let Err(e) = ctx.persist_pin_record(&rec) {
+            ctx.log(format!("[PIN] LockNow persist failed: {e}"));
+        }
+        ctx.pin_record = Some(rec);
+        ctx.sync_pin_locked_flag();
+        ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+    }
+}
+
+fn handle_unlock_with_pin(ctx: &mut WorkerCtx, pin: String) -> bool {
+    if ctx.pin_corrupt_locked {
+        let err = "Dữ liệu PIN bị hỏng — dùng Quên mã PIN (QR) để khôi phục.".to_string();
+        let snap = ctx.pin_snapshot(Some(err.clone()));
+        ctx.emit(AppEvent::PinVerifyFailed {
+            error: err,
+            state: snap,
+        });
+        return false;
+    }
+    let Some(mut rec) = ctx.pin_record.clone() else {
+        ctx.sync_pin_locked_flag();
+        ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+        return false;
+    };
+    let now = now_ms();
+    let verify_res = verify_pin_attempt(&mut rec, &pin, now);
+    if let Err(e) = ctx.persist_pin_record(&rec) {
+        ctx.log(format!("[PIN] Unlock persist failed: {e}"));
+    }
+    ctx.pin_record = Some(rec.clone());
+    ctx.sync_pin_locked_flag();
+
+    match verify_res {
+        Ok(true) => {
+            ctx.pin_recovery_qr_pending = false;
+            ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+            true
+        }
+        Ok(false) => {
+            let err = format_pin_mismatch_error(&rec, now);
+            ctx.emit(AppEvent::PinVerifyFailed {
+                error: err,
+                state: ctx.pin_snapshot(None),
+            });
+            false
+        }
+        Err(err) => {
+            ctx.emit(AppEvent::PinVerifyFailed {
+                error: err,
+                state: ctx.pin_snapshot(None),
+            });
+            false
+        }
+    }
+}
+
+async fn handle_start_forgot_pin_qr_recovery(
+    ctx: &mut WorkerCtx,
+    internal_tx: &mpsc::UnboundedSender<InternalMsg>,
+) {
+    if ctx.pin_record.is_none() && !ctx.pin_corrupt_locked {
+        ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+        return;
+    }
+    handle_end_call(ctx, internal_tx, true).await;
+    ctx.active_call.clear();
+    ctx.in_offline_retry = false;
+    ctx.cancel_qr();
+    ctx.cancel_ws();
+    ctx.call_bridge.shutdown_async().await;
+    prepare_forgot_pin_qr_recovery_state(ctx);
+    start_qr_flow(ctx, internal_tx).await;
+}
+
+fn prepare_forgot_pin_qr_recovery_state(ctx: &mut WorkerCtx) {
+    let expected_uid = ctx.resolve_recovery_expected_uid();
+    ctx.session_epoch.fetch_add(1, Ordering::AcqRel);
+    ctx.session = None;
+    if let Ok(mut active) = ctx.active_conv_id.lock() {
+        *active = None;
+    }
+    if let Ok(st) = ctx.storage.lock() {
+        let _ = st.set_kv("zpw_sek", "");
+    }
+    ctx.emit(AppEvent::CallStatusChanged {
+        available: ctx.call_bridge.is_available(),
+        in_call: false,
+        summary: String::new(),
+    });
+    ctx.emit(AppEvent::WsStatusChanged(WsStatus::Disconnected));
+
+    ctx.pin_recovery_qr_pending = true;
+    ctx.pin_recovery_expected_uid = expected_uid;
+    ctx.sync_pin_locked_flag();
+    ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+}
+
+fn handle_cancel_forgot_pin_qr_recovery(ctx: &mut WorkerCtx) {
+    ctx.pin_recovery_qr_pending = false;
+    ctx.cancel_qr();
+    ctx.sync_pin_locked_flag();
+    ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+}
+
+fn verify_and_apply_qr_recovery_session(ctx: &mut WorkerCtx, session: &SessionInfo) -> bool {
+    let expected = canonical_conv_id(&ctx.pin_recovery_expected_uid, false);
+    let next_uid = canonical_conv_id(&session.uid, false);
+    if !expected.is_empty() && next_uid != expected {
+        ctx.pin_recovery_qr_pending = false;
+        ctx.cancel_qr();
+        let msg = "Tài khoản Zalo vừa quét QR không khớp với tài khoản đã khóa trước đó. Để bảo vệ toàn bộ lịch sử tin nhắn cục bộ, LVZ từ chối mở khóa. Hãy quét đúng QR của tài khoản cũ hoặc bấm Đăng xuất hẳn để đổi tài khoản mới.".to_string();
+        ctx.log(format!(
+            "[PIN] QR recovery rejected: uid mismatch (expected={expected}, got={next_uid})"
+        ));
+        ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(Some(msg.clone()))));
+        ctx.emit(AppEvent::ToastNotice {
+            message: msg,
+            is_error: true,
+        });
+        false
+    } else {
+        if let Err(e) = ctx.clear_persisted_pin_record() {
+            ctx.log(format!("[PIN] clear_pin_record during QR recovery failed: {e}"));
+        }
+        ctx.pin_record = None;
+        ctx.pin_corrupt_locked = false;
+        ctx.pin_recovery_qr_pending = false;
+        ctx.pin_recovery_expected_uid.clear();
+        ctx.sync_pin_locked_flag();
+        ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+        ctx.emit(AppEvent::ToastNotice {
+            message: "Đã xác minh QR đúng tài khoản và gỡ khóa PIN — 100% dữ liệu & tin nhắn được giữ nguyên!".to_string(),
+            is_error: false,
+        });
+        true
+    }
+}
+
 async fn worker_main(
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
@@ -2205,6 +2851,13 @@ async fn worker_main(
             return;
         }
     };
+
+    let (pin_record, pin_corrupt_locked, boot_pin_snapshot) = init_pin_state_on_boot(&storage);
+    let pin_locked_now = pin_corrupt_locked
+        || pin_record
+            .as_ref()
+            .is_some_and(|rec| rec.enabled && rec.locked);
+    let pin_locked = Arc::new(AtomicBool::new(pin_locked_now));
 
     let imei = if let Some(existing) = storage.get_kv("imei") {
         existing
@@ -2300,7 +2953,19 @@ async fn worker_main(
         ai_addon_dl_cancel: None,
         ai_active_streaming: HashMap::new(),
         ai_model_req_id: 0,
+        pin_record,
+        pin_corrupt_locked,
+        pin_recovery_qr_pending: false,
+        pin_recovery_expected_uid: String::new(),
+        pin_locked,
     };
+
+    ctx.emit(AppEvent::PinStateChanged(boot_pin_snapshot));
+    if ctx.pin_corrupt_locked {
+        ctx.log("[PIN] Fail-closed: corrupt/tampered DPAPI PIN record detected on boot");
+    } else if ctx.is_pin_locked() {
+        ctx.log("[PIN] Cold-boot lock active");
+    }
 
     ctx.emit(AppEvent::AiRuntimeBooted {
         addon_installed: ai_addon_exe.is_some(),
@@ -2351,7 +3016,7 @@ async fn worker_main(
 
     if let Some(sek) = saved_sek {
         attempt_saved_session_login(&mut ctx, &sek, &internal_tx, 0).await;
-    } else {
+    } else if !ctx.is_pin_locked() {
         start_qr_flow(&mut ctx, &internal_tx).await;
     }
 
@@ -2383,11 +3048,13 @@ async fn worker_main(
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     UiCommand::RefreshQr => {
-                        ctx.in_offline_retry = false;
-                        start_qr_flow(&mut ctx, &internal_tx).await;
+                        if !ctx.is_pin_locked() || ctx.pin_recovery_qr_pending {
+                            ctx.in_offline_retry = false;
+                            start_qr_flow(&mut ctx, &internal_tx).await;
+                        }
                     }
                     UiCommand::RetrySessionLogin => {
-                        if ctx.session.is_none() {
+                        if ctx.session.is_none() && !ctx.pin_recovery_qr_pending {
                             let sek_opt = ctx
                                 .storage
                                 .lock()
@@ -2396,7 +3063,7 @@ async fn worker_main(
                                 .filter(|s| !s.is_empty());
                             if let Some(sek) = sek_opt {
                                 attempt_saved_session_login(&mut ctx, &sek, &internal_tx, 0).await;
-                            } else {
+                            } else if !ctx.is_pin_locked() {
                                 start_qr_flow(&mut ctx, &internal_tx).await;
                             }
                         }
@@ -3034,6 +3701,50 @@ async fn worker_main(
                         }
                         ctx.emit(AppEvent::AiHistoryCleared);
                     }
+                    UiCommand::SetupPin {
+                        current_pin,
+                        new_pin,
+                        auto_lock_secs,
+                    } => {
+                        handle_setup_pin(&mut ctx, current_pin, new_pin, auto_lock_secs);
+                    }
+                    UiCommand::UpdatePinAutoLock { auto_lock_secs } => {
+                        handle_update_pin_auto_lock(&mut ctx, auto_lock_secs);
+                    }
+                    UiCommand::SetPinEnabled {
+                        current_pin,
+                        enabled,
+                    } => {
+                        handle_set_pin_enabled(&mut ctx, current_pin, enabled);
+                    }
+                    UiCommand::LockNow => {
+                        handle_lock_now(&mut ctx);
+                    }
+                    UiCommand::UnlockWithPin { pin } => {
+                        if handle_unlock_with_pin(&mut ctx, pin)
+                            && ctx.session.is_none()
+                            && ctx.qr_cancel.is_none()
+                            && !ctx.in_offline_retry
+                        {
+                            let sek_opt = ctx
+                                .storage
+                                .lock()
+                                .ok()
+                                .and_then(|st| st.get_kv("zpw_sek"))
+                                .filter(|s| !s.is_empty());
+                            if let Some(sek) = sek_opt {
+                                attempt_saved_session_login(&mut ctx, &sek, &internal_tx, 0).await;
+                            } else {
+                                start_qr_flow(&mut ctx, &internal_tx).await;
+                            }
+                        }
+                    }
+                    UiCommand::StartForgotPinQrRecovery => {
+                        handle_start_forgot_pin_qr_recovery(&mut ctx, &internal_tx).await;
+                    }
+                    UiCommand::CancelForgotPinQrRecovery => {
+                        handle_cancel_forgot_pin_qr_recovery(&mut ctx);
+                    }
                     UiCommand::Shutdown => {
                         handle_end_call(&mut ctx, &internal_tx, true).await;
                         ctx.active_call.clear();
@@ -3062,6 +3773,12 @@ async fn worker_main(
                         if let Ok(mut st) = ctx.storage.lock() {
                             let _ = st.clear_account_data();
                         }
+                        ctx.pin_record = None;
+                        ctx.pin_corrupt_locked = false;
+                        ctx.pin_recovery_qr_pending = false;
+                        ctx.pin_recovery_expected_uid.clear();
+                        ctx.sync_pin_locked_flag();
+                        ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
                         ctx.emit(AppEvent::CallStatusChanged {
                             available: ctx.call_bridge.is_available(),
                             in_call: false,
@@ -3106,6 +3823,7 @@ async fn worker_main(
                         if ctx.in_offline_retry
                             && ctx.session.is_none()
                             && ctx.qr_cancel.is_none()
+                            && !ctx.pin_recovery_qr_pending
                             && ctx.current_epoch() == epoch
                         {
                             let sek_opt = ctx
@@ -3124,18 +3842,44 @@ async fn worker_main(
                         ctx.log("[QR] Confirmed on mobile, calling getLoginInfo...");
                         match fetch_login_info(&ctx.http, &ctx.imei, &zpw_sek).await {
                             Ok(session) => {
-                                activate_session(&mut ctx, session, &internal_tx).await;
+                                if ctx.pin_recovery_qr_pending {
+                                    if verify_and_apply_qr_recovery_session(&mut ctx, &session) {
+                                        activate_session(&mut ctx, session, &internal_tx).await;
+                                    }
+                                } else if ctx.is_pin_locked() {
+                                    ctx.cancel_qr();
+                                    let msg = "Ứng dụng đang khóa PIN — vui lòng mở khóa PIN hoặc dùng Quên mã PIN (QR).".to_string();
+                                    ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(Some(msg))));
+                                } else {
+                                    activate_session(&mut ctx, session, &internal_tx).await;
+                                }
                             }
                             Err(e) => {
                                 let err_str = e.to_string();
                                 ctx.log(format!("[AUTH] getLoginInfo failed: {err_str}"));
-                                ctx.emit(AppEvent::AuthPhaseChanged(AuthPhase::Error(err_str)));
+                                if ctx.pin_recovery_qr_pending {
+                                    ctx.pin_recovery_qr_pending = false;
+                                    let err_msg = format!("Xác minh QR thất bại: {err_str}");
+                                    ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(Some(err_msg.clone()))));
+                                    ctx.emit(AppEvent::ToastNotice {
+                                        message: err_msg,
+                                        is_error: true,
+                                    });
+                                } else {
+                                    ctx.emit(AppEvent::AuthPhaseChanged(AuthPhase::Error(err_str)));
+                                }
                             }
                         }
                     }
                     InternalMsg::QrFailed(reason) => {
                         ctx.log(format!("[QR] Flow stopped: {reason}"));
-                        ctx.emit(AppEvent::AuthPhaseChanged(AuthPhase::Expired(reason)));
+                        if ctx.pin_recovery_qr_pending {
+                            ctx.pin_recovery_qr_pending = false;
+                            let err_msg = format!("Mã QR khôi phục đã dừng hoặc hết hạn: {reason}");
+                            ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(Some(err_msg))));
+                        } else {
+                            ctx.emit(AppEvent::AuthPhaseChanged(AuthPhase::Expired(reason)));
+                        }
                     }
                     InternalMsg::UnknownUidsDiscovered(uids) => {
                         if let Some(sess) = ctx.session.clone() {
@@ -5914,6 +6658,7 @@ async fn activate_session(
     let ws_async_files = ctx.async_files.clone();
     let ws_epoch = ctx.session_epoch.clone();
     let ws_captured_epoch = ctx.current_epoch();
+    let ws_pin_locked = Arc::clone(&ctx.pin_locked);
 
     tokio::spawn(async move {
         run_ws_loop(
@@ -5925,6 +6670,7 @@ async fn activate_session(
             ws_async_files,
             ws_epoch,
             ws_captured_epoch,
+            ws_pin_locked,
             ws_cancel_rx,
             ws_repull_rx,
         )
@@ -11478,6 +12224,7 @@ async fn run_ws_loop(
     async_files: Arc<AsyncFileWaiterHub>,
     session_epoch: Arc<AtomicU64>,
     captured_epoch: u64,
+    pin_locked: Arc<AtomicBool>,
     mut cancel_rx: oneshot::Receiver<()>,
     mut repull_rx: mpsc::UnboundedReceiver<WsControlCmd>,
 ) {
@@ -11906,6 +12653,7 @@ async fn run_ws_loop(
                                             &internal_tx,
                                             &session_epoch,
                                             captured_epoch,
+                                            &pin_locked,
                                             &mut notified_ids,
                                         );
 
@@ -12478,6 +13226,7 @@ fn process_incoming_push(
     internal_tx: &mpsc::UnboundedSender<InternalMsg>,
     session_epoch: &Arc<AtomicU64>,
     captured_epoch: u64,
+    pin_locked: &Arc<AtomicBool>,
     notified_ids: &mut RecentNotifiedIds,
 ) -> PushMeta {
     let is_current = || session_epoch.load(Ordering::Acquire) == captured_epoch;
@@ -12667,7 +13416,9 @@ fn process_incoming_push(
     }
 
     if is_current() {
+        let locked_now = pin_locked.load(Ordering::Acquire);
         for (title, body) in notifications {
+            let (title, body) = redact_notify_user_if_locked(locked_now, title, body);
             let _ = event_tx.send(AppEvent::NotifyUser { title, body });
         }
         if meta.persisted_ok {
@@ -16003,6 +16754,7 @@ mod tests {
                 latest_global_search_req_id: Arc::new(AtomicU64::new(0)),
                 session_epoch: epoch.clone(),
                 captured_epoch: 1,
+                pin_locked: Arc::new(AtomicBool::new(false)),
             };
 
             // 1. Unsafe URL emits ImageFailed & FullImageFailed immediately.
@@ -16127,5 +16879,339 @@ mod tests {
             let name: reqwest::dns::Name = "localhost".parse().unwrap();
             assert!(resolver.resolve(name).await.is_err());
         });
+    }
+
+    fn build_test_worker_ctx(storage: Storage) -> (WorkerCtx, mpsc::UnboundedReceiver<AppEvent>) {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (call_ev_tx, _call_ev_rx) = mpsc::unbounded_channel();
+        let (ai_ev_tx, _ai_ev_rx) = mpsc::unbounded_channel();
+        let (call_signal_tx, _call_signal_rx) = mpsc::unbounded_channel();
+        let (http, cookie_jar) = build_zalo_http_client();
+        let safe_public_http = build_safe_public_http_client();
+        let (pin_record, pin_corrupt_locked, _) = init_pin_state_on_boot(&storage);
+        let pin_locked_now = pin_corrupt_locked
+            || pin_record
+                .as_ref()
+                .is_some_and(|rec| rec.enabled && rec.locked);
+        let ctx = WorkerCtx {
+            http,
+            safe_public_http,
+            cookie_jar,
+            storage: Arc::new(Mutex::new(storage)),
+            event_tx,
+            repaint: Arc::new(|| {}),
+            imei: "test-imei".to_string(),
+            session: None,
+            qr_cancel: None,
+            ws_cancel: None,
+            ws_repull_tx: None,
+            img_sem: Arc::new(Semaphore::new(2)),
+            img_inflight: Arc::new(Mutex::new(HashSet::new())),
+            full_img_waiters: Arc::new(Mutex::new(HashMap::new())),
+            sticker_sem: Arc::new(Semaphore::new(2)),
+            sticker_cache: Arc::new(Mutex::new(StickerCacheState::default())),
+            resolve_tracker: Arc::new(Mutex::new(ResolveTracker::default())),
+            mobile_sync: None,
+            last_auto_transfer_ts: 0,
+            hist_cooldown: HashMap::new(),
+            async_files: Arc::new(AsyncFileWaiterHub::default()),
+            active_conv_id: Arc::new(Mutex::new(None)),
+            latest_global_search_req_id: Arc::new(AtomicU64::new(0)),
+            session_epoch: Arc::new(AtomicU64::new(1)),
+            sync_in_flight: Arc::new(AtomicBool::new(false)),
+            in_offline_retry: false,
+            call_bridge: CallBridge::new(call_ev_tx),
+            active_call: ActiveCallTracker::default(),
+            call_signal_tx,
+            update_http_api: crate::updater::build_update_http_client(Duration::from_secs(5)),
+            update_http_dl: crate::updater::build_update_http_client(Duration::from_secs(5)),
+            update_check_inflight: Arc::new(AtomicBool::new(false)),
+            update_download_inflight: Arc::new(AtomicBool::new(false)),
+            update_download_cancel: None,
+            ai_bridge: AiBridge::new(ai_ev_tx),
+            ai_settings: AiAddonSettings::default(),
+            ai_addon_exe: None,
+            ai_addon_asset: None,
+            ai_addon_check_inflight: Arc::new(AtomicBool::new(false)),
+            ai_addon_dl_inflight: Arc::new(AtomicBool::new(false)),
+            ai_addon_dl_cancel: None,
+            ai_active_streaming: HashMap::new(),
+            ai_model_req_id: 0,
+            pin_record,
+            pin_corrupt_locked,
+            pin_recovery_qr_pending: false,
+            pin_recovery_expected_uid: String::new(),
+            pin_locked: Arc::new(AtomicBool::new(pin_locked_now)),
+        };
+        (ctx, event_rx)
+    }
+
+    fn drain_events(rx: &mut mpsc::UnboundedReceiver<AppEvent>) -> Vec<AppEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    #[test]
+    fn pin_boot_lock_corrupt_fail_closed_and_privacy_redaction() {
+        // 1. Unlocked enabled PIN stored in SQLite must boot locked (fail-closed) and persist locked=true.
+        let st = Storage::open_in_memory().unwrap();
+        st.set_kv("uid", "10000001").unwrap();
+        let rec = setup_or_change_pin("24680", 300, "10000001".to_string()).unwrap();
+        assert!(!rec.locked);
+        st.set_pin_record_raw(&protect_pin_record_b64(&rec).unwrap())
+            .unwrap();
+
+        let (boot_rec, corrupt, boot_snap) = init_pin_state_on_boot(&st);
+        assert!(!corrupt);
+        assert!(boot_snap.has_pin);
+        assert!(boot_snap.enabled);
+        assert!(boot_snap.locked);
+        assert!(boot_rec.as_ref().unwrap().locked);
+        let persisted_after = unprotect_pin_record_b64(&st.get_pin_record_raw().unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(persisted_after.locked);
+
+        // 2. While locked, WorkerCtx::emit redacts NotifyUser and SetPinEnabled/SetupPin cannot bypass lock.
+        let (mut ctx, mut rx) = build_test_worker_ctx(st);
+        assert!(ctx.is_pin_locked());
+        ctx.emit(AppEvent::NotifyUser {
+            title: "Alice".to_string(),
+            body: "OTP của bạn là 999888".to_string(),
+        });
+        let evs = drain_events(&mut rx);
+        assert!(matches!(
+            evs.as_slice(),
+            [AppEvent::NotifyUser { title, body }]
+                if title == "LVZ (Đang khóa)"
+                    && body == "Có tin nhắn mới — mở khóa PIN để xem chi tiết."
+        ));
+
+        // 3. Cannot disable PIN or change PIN while locked, even with the right PIN.
+        handle_set_pin_enabled(&mut ctx, "24680".to_string(), false);
+        let _ = drain_events(&mut rx);
+        assert!(ctx.is_pin_locked());
+        assert!(ctx.pin_record.is_some());
+
+        handle_setup_pin(&mut ctx, Some("24680".to_string()), "11111".to_string(), 60);
+        let _ = drain_events(&mut rx);
+        assert!(ctx.is_pin_locked());
+
+        // 4. Unlocking allows unredacted notifications and valid auto-lock/disable operations.
+        assert!(handle_unlock_with_pin(&mut ctx, "24680".to_string()));
+        assert!(!ctx.is_pin_locked());
+        let _ = drain_events(&mut rx);
+        ctx.emit(AppEvent::NotifyUser {
+            title: "Alice".to_string(),
+            body: "Xin chào".to_string(),
+        });
+        let unlocked_evs = drain_events(&mut rx);
+        assert!(matches!(
+            unlocked_evs.as_slice(),
+            [AppEvent::NotifyUser { title, body }] if title == "Alice" && body == "Xin chào"
+        ));
+
+        handle_update_pin_auto_lock(&mut ctx, 120);
+        let _ = drain_events(&mut rx);
+        assert_eq!(ctx.pin_record.as_ref().unwrap().auto_lock_secs, 120);
+
+        handle_set_pin_enabled(&mut ctx, "24680".to_string(), false);
+        let _ = drain_events(&mut rx);
+        assert!(ctx.pin_record.is_none());
+        assert!(ctx.storage.lock().unwrap().get_pin_record_raw().is_none());
+
+        // 5. Corrupt/tampered DPAPI PIN record fails closed with pin_corrupt_locked=true.
+        let st_bad = Storage::open_in_memory().unwrap();
+        st_bad.set_kv("uid", "10000002").unwrap();
+        st_bad.set_pin_record_raw("tampered-not-valid-dpapi").unwrap();
+        let (bad_rec, bad_corrupt, bad_snap) = init_pin_state_on_boot(&st_bad);
+        assert!(bad_rec.is_none());
+        assert!(bad_corrupt);
+        assert!(bad_snap.has_pin);
+        assert!(bad_snap.enabled);
+        assert!(bad_snap.locked);
+        assert!(bad_snap.recovery_error.is_some());
+
+        let (mut bad_ctx, mut bad_rx) = build_test_worker_ctx(st_bad);
+        assert!(bad_ctx.is_pin_locked());
+        assert!(!handle_unlock_with_pin(&mut bad_ctx, "00000".to_string()));
+        let bad_evs = drain_events(&mut bad_rx);
+        assert!(matches!(
+            bad_evs.last(),
+            Some(AppEvent::PinVerifyFailed { error, state })
+                if error.contains("Quên mã PIN") && state.locked
+        ));
+    }
+
+    #[test]
+    fn pin_wrong_attempts_persist_cooldown_across_restarts() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("lvz_pin_persist_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db_path = tmp_dir.join("pin_test.db");
+
+        {
+            let st = Storage::open_at(&db_path).unwrap();
+            let (mut ctx, mut rx) = build_test_worker_ctx(st);
+            handle_setup_pin(&mut ctx, None, "13579".to_string(), 300);
+            handle_lock_now(&mut ctx);
+            let _ = drain_events(&mut rx);
+            assert!(ctx.is_pin_locked());
+
+            // 4 wrong PIN attempts trigger 15s cooldown and persist to SQLite.
+            for _ in 0..4 {
+                assert!(!handle_unlock_with_pin(&mut ctx, "00000".to_string()));
+            }
+            let evs = drain_events(&mut rx);
+            assert!(matches!(
+                evs.last(),
+                Some(AppEvent::PinVerifyFailed { state, .. })
+                    if state.failed_attempts == 4 && state.cooldown_remaining_secs > 0
+            ));
+        }
+
+        // Re-open SQLite in a fresh WorkerCtx (simulating app restart): cooldown must persist & block right PIN!
+        {
+            let st2 = Storage::open_at(&db_path).unwrap();
+            let (mut ctx2, mut rx2) = build_test_worker_ctx(st2);
+            assert!(ctx2.is_pin_locked());
+            let snap = ctx2.pin_snapshot(None);
+            assert_eq!(snap.failed_attempts, 4);
+            assert!(snap.cooldown_remaining_secs > 0);
+
+            assert!(!handle_unlock_with_pin(&mut ctx2, "13579".to_string()));
+            assert!(ctx2.is_pin_locked());
+            let evs2 = drain_events(&mut rx2);
+            assert!(matches!(
+                evs2.last(),
+                Some(AppEvent::PinVerifyFailed { error, state })
+                    if error.contains("thử lại sau") && state.locked && state.failed_attempts == 4
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn forgot_pin_qr_recovery_rejects_uid_mismatch_and_preserves_db_on_match() {
+        let mut st = Storage::open_in_memory().unwrap();
+        st.set_kv("uid", "10000001").unwrap();
+        st.set_kv("zpw_sek", "live-sek-token").unwrap();
+        st.ensure_direct_conversation("20000002", "Alice", "").unwrap();
+        st.insert_message(&ChatMessage {
+            msg_id: "7001".to_string(),
+            cli_msg_id: "7001".to_string(),
+            conv_id: "20000002".to_string(),
+            sender_id: "20000002".to_string(),
+            sender_name: "Alice".to_string(),
+            content: "Lịch sử quan trọng".to_string(),
+            thumb_url: String::new(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1_700_000_000_000,
+            is_self: false,
+            msg_type: "webchat".to_string(),
+        })
+        .unwrap();
+        st.upsert_user_profiles(&[(
+            "20000002".to_string(),
+            "Alice".to_string(),
+            "https://cdn.example/a.jpg".to_string(),
+        )])
+        .unwrap();
+        st.upsert_ai_message(&AiMessageRecord {
+            id: "ai-1".to_string(),
+            role: "assistant".to_string(),
+            mode: "chat".to_string(),
+            content: "AI note".to_string(),
+            attachment_name: String::new(),
+            attachment_path: String::new(),
+            image_path: String::new(),
+            file_path: String::new(),
+            file_name: String::new(),
+            file_size: 0,
+            citations: Vec::new(),
+            timestamp_ms: 1_700_000_000_001,
+            is_error: false,
+            streaming: false,
+        })
+        .unwrap();
+
+        let rec = setup_or_change_pin("98765", 300, "10000001".to_string()).unwrap();
+        st.set_pin_record_raw(&protect_pin_record_b64(&rec).unwrap())
+            .unwrap();
+
+        let (mut ctx, mut rx) = build_test_worker_ctx(st);
+        assert!(ctx.is_pin_locked());
+
+        // 1. Prepare QR recovery: clears ONLY zpw_sek, preserves all user/chat/AI data.
+        prepare_forgot_pin_qr_recovery_state(&mut ctx);
+        assert!(ctx.pin_recovery_qr_pending);
+        assert_eq!(ctx.pin_recovery_expected_uid, "10000001");
+        {
+            let guard = ctx.storage.lock().unwrap();
+            assert_eq!(guard.get_kv("zpw_sek").as_deref(), Some(""));
+            assert_eq!(guard.total_message_count(), 1);
+            assert_eq!(guard.load_conversations().unwrap().len(), 1);
+            assert_eq!(guard.get_user_name("20000002").as_deref(), Some("Alice"));
+            assert_eq!(guard.load_ai_messages(10).unwrap().len(), 1);
+        }
+        let _ = drain_events(&mut rx);
+
+        // 2. Wrong account scans recovery QR -> FAIL CLOSED without wiping DB or unlocking PIN!
+        let wrong_sess = SessionInfo {
+            uid: "99999999".to_string(),
+            dkey: String::new(),
+            display_name: "Other User".to_string(),
+            phone_number: String::new(),
+            self_avatar_url: String::new(),
+            send2me_id: String::new(),
+            imei: "test-imei".to_string(),
+            zpw_sek: "other-sek".to_string(),
+            zpw_enk: String::new(),
+            zpw_ws: Vec::new(),
+            service_map: HashMap::new(),
+        };
+        assert!(!verify_and_apply_qr_recovery_session(&mut ctx, &wrong_sess));
+        assert!(ctx.is_pin_locked());
+        assert!(!ctx.pin_recovery_qr_pending);
+        let mismatch_evs = drain_events(&mut rx);
+        assert!(mismatch_evs.iter().any(|ev| matches!(
+            ev,
+            AppEvent::PinStateChanged(s) if s.locked && s.recovery_error.is_some()
+        )));
+        {
+            let guard = ctx.storage.lock().unwrap();
+            assert_eq!(guard.total_message_count(), 1);
+            assert!(guard.get_pin_record_raw().is_some());
+        }
+
+        // 3. Correct account scans recovery QR (canonicalizing "u10000001" == "10000001") -> unlocks & preserves 100% DB!
+        prepare_forgot_pin_qr_recovery_state(&mut ctx);
+        let _ = drain_events(&mut rx);
+        let right_sess = SessionInfo {
+            uid: "u10000001".to_string(),
+            ..wrong_sess
+        };
+        assert!(verify_and_apply_qr_recovery_session(&mut ctx, &right_sess));
+        assert!(!ctx.is_pin_locked());
+        assert!(ctx.pin_record.is_none());
+        let ok_evs = drain_events(&mut rx);
+        assert!(ok_evs.iter().any(|ev| matches!(
+            ev,
+            AppEvent::PinStateChanged(s) if !s.has_pin && !s.locked && s.recovery_error.is_none()
+        )));
+        {
+            let guard = ctx.storage.lock().unwrap();
+            assert!(guard.get_pin_record_raw().is_none());
+            assert_eq!(guard.total_message_count(), 1);
+            assert_eq!(guard.load_conversations().unwrap().len(), 1);
+            assert_eq!(guard.get_user_name("20000002").as_deref(), Some("Alice"));
+            assert_eq!(guard.load_ai_messages(10).unwrap().len(), 1);
+        }
     }
 }

@@ -9,8 +9,12 @@ use crate::map_view::{
 use crate::models::{
     AiAddonAssetInfo, AiAddonSettings, AiChatMode, AiFileAction, AiMessageRecord, AiModelItem,
     AppEvent, AuthPhase, ChatMessage, ConvMediaKind, Conversation, GlobalSearchScope,
-    GroupMemberItem, PhoneLookupUser, PlaceHit, SearchHit, StickerItem, UiCommand, WsStatus,
-    AI_CONV_ID,
+    GroupMemberItem, PhoneLookupUser, PinStatusSnapshot, PlaceHit, SearchHit, StickerItem,
+    UiCommand, WsStatus, AI_CONV_ID,
+};
+use crate::pin_lock::{
+    format_timeout_label, preset_index_for_secs, validate_5_digit_pin, AUTO_LOCK_PRESET_SECS,
+    DEFAULT_AUTO_LOCK_SECS,
 };
 use crate::protocol::{
     format_file_size, format_link_sidebar_preview, parse_sprite_meta, resize_media_rgba,
@@ -901,6 +905,21 @@ pub struct ZaloNativeApp {
     ai_header_val_draft: String,
     ai_send_modal: Option<AiSendToZaloModal>,
 
+    pin_state: PinStatusSnapshot,
+    pin_unlock_input: String,
+    pin_unlock_error: Option<String>,
+    pin_forgot_confirm: bool,
+    show_pin_modal: bool,
+    pin_setup_current: String,
+    pin_setup_new: String,
+    pin_setup_confirm: String,
+    pin_setup_show_digits: bool,
+    pin_setup_error: Option<String>,
+    pin_slider_idx: usize,
+    last_user_activity: Instant,
+    pin_auto_lock_sent: bool,
+    pin_cooldown_synced_at: Instant,
+
     ram: RamStats,
     last_ram_sample: Instant,
 }
@@ -1088,6 +1107,20 @@ impl ZaloNativeApp {
             ai_header_key_draft: String::new(),
             ai_header_val_draft: String::new(),
             ai_send_modal: None,
+            pin_state: default_pin_status_snapshot(),
+            pin_unlock_input: String::new(),
+            pin_unlock_error: None,
+            pin_forgot_confirm: false,
+            show_pin_modal: false,
+            pin_setup_current: String::new(),
+            pin_setup_new: String::new(),
+            pin_setup_confirm: String::new(),
+            pin_setup_show_digits: false,
+            pin_setup_error: None,
+            pin_slider_idx: preset_index_for_secs(DEFAULT_AUTO_LOCK_SECS),
+            last_user_activity: Instant::now(),
+            pin_auto_lock_sent: false,
+            pin_cooldown_synced_at: Instant::now(),
             ram: sample_current_process_ram(),
             last_ram_sample: Instant::now(),
         };
@@ -1264,6 +1297,20 @@ impl ZaloNativeApp {
             ai_header_key_draft: String::new(),
             ai_header_val_draft: String::new(),
             ai_send_modal: None,
+            pin_state: default_pin_status_snapshot(),
+            pin_unlock_input: String::new(),
+            pin_unlock_error: None,
+            pin_forgot_confirm: false,
+            show_pin_modal: false,
+            pin_setup_current: String::new(),
+            pin_setup_new: String::new(),
+            pin_setup_confirm: String::new(),
+            pin_setup_show_digits: false,
+            pin_setup_error: None,
+            pin_slider_idx: preset_index_for_secs(DEFAULT_AUTO_LOCK_SECS),
+            last_user_activity: Instant::now(),
+            pin_auto_lock_sent: false,
+            pin_cooldown_synced_at: Instant::now(),
             ram: RamStats {
                 private_mb: 48.0,
                 working_set_mb: 64.0,
@@ -1300,6 +1347,48 @@ impl ZaloNativeApp {
             || self.show_theme_modal
             || self.show_update_modal
             || self.show_ai_modal
+            || self.show_pin_modal
+    }
+
+    fn is_pin_locked(&self) -> bool {
+        self.pin_state.enabled && self.pin_state.locked
+    }
+
+    fn effective_pin_cooldown_secs(&self) -> u32 {
+        if self.pin_state.cooldown_remaining_secs == 0 {
+            return 0;
+        }
+        let elapsed = self.pin_cooldown_synced_at.elapsed().as_secs();
+        self.pin_state
+            .cooldown_remaining_secs
+            .saturating_sub(elapsed.min(u64::from(u32::MAX)) as u32)
+    }
+
+    fn clear_pin_setup_inputs(&mut self) {
+        self.pin_setup_current.clear();
+        self.pin_setup_new.clear();
+        self.pin_setup_confirm.clear();
+        self.pin_setup_show_digits = false;
+        self.pin_setup_error = None;
+    }
+
+    fn open_pin_settings_modal(&mut self) {
+        self.clear_pin_setup_inputs();
+        self.pin_slider_idx = preset_index_for_secs(self.pin_state.auto_lock_secs);
+        self.show_pin_modal = true;
+    }
+
+    fn clear_transient_state_for_lock(&mut self, ctx: &egui::Context) {
+        self.show_emoji_picker = false;
+        self.show_sticker_picker = false;
+        self.open_reaction_menu_id = None;
+        self.open_more_menu_id = None;
+        self.show_pin_modal = false;
+        self.clear_pin_setup_inputs();
+        self.pin_unlock_input.clear();
+        self.pin_unlock_error = None;
+        self.pin_forgot_confirm = false;
+        ctx.memory_mut(|m| m.close_popup());
     }
 
     fn trigger_update_check_if_needed(&mut self) {
@@ -1744,7 +1833,11 @@ impl ZaloNativeApp {
 
     fn drain_events(&mut self, ctx: &egui::Context) {
         let is_window_focused = ctx.input(|i| i.focused && i.viewport().minimized != Some(true));
-        if !self.was_window_focused && is_window_focused && self.auth_phase == AuthPhase::Authenticated {
+        if !self.was_window_focused
+            && is_window_focused
+            && self.auth_phase == AuthPhase::Authenticated
+            && !self.is_pin_locked()
+        {
             if let Some(conv_id) = self.selected_conv_id.clone() {
                 let mut had_unread = false;
                 let mut conv_meta = None;
@@ -1915,7 +2008,9 @@ impl ZaloNativeApp {
                     let sender_id = msg.sender_id.clone();
                     let msg_type = msg.msg_type.clone();
                     let media_kinds = message_media_kinds(&msg);
-                    let mark_unread = (!is_selected || !is_window_focused) && !is_self;
+                    let is_pin_locked = self.is_pin_locked();
+                    let mark_unread =
+                        (!is_selected || !is_window_focused || is_pin_locked) && !is_self;
                     self.bump_conversation_with_msg(&msg, mark_unread);
                     if self.viewing_history_window_conv.as_deref() != Some(conv_id.as_str()) {
                         self.upsert_conv_message(msg);
@@ -1923,7 +2018,7 @@ impl ZaloNativeApp {
                     if !media_kinds.is_empty() {
                         self.invalidate_conv_media_for_msg(&conv_id, &media_kinds);
                     }
-                    if is_selected && is_window_focused {
+                    if !is_pin_locked && is_selected && is_window_focused {
                         let _ = self.worker.tx.send(UiCommand::MarkRead {
                             conv_id: conv_id.clone(),
                         });
@@ -2003,9 +2098,18 @@ impl ZaloNativeApp {
                     }
                 }
                 AppEvent::NotifyUser { title, body } => {
+                    let is_locked = self.is_pin_locked();
                     if self.notifications_enabled {
                         if let Some(notifier) = &mut self.notifier {
-                            notifier.notify(&title, &body, true);
+                            if is_locked {
+                                notifier.notify(
+                                    "LVZ (Đang khóa)",
+                                    "Có tin nhắn mới — mở khóa PIN để xem chi tiết.",
+                                    true,
+                                );
+                            } else {
+                                notifier.notify(&title, &body, true);
+                            }
                         }
                     }
                 }
@@ -2712,6 +2816,38 @@ impl ZaloNativeApp {
                     self.ai_status_line.clear();
                     self.toast = Some(("Đã xóa lịch sử trò chuyện AI.".to_string(), false, Instant::now()));
                 }
+                AppEvent::PinStateChanged(snap) => {
+                    let was_recovery = self.pin_state.recovery_qr_active;
+                    let now_locked = snap.enabled && snap.locked;
+                    self.pin_state = snap;
+                    self.pin_cooldown_synced_at = Instant::now();
+                    self.pin_slider_idx = preset_index_for_secs(self.pin_state.auto_lock_secs);
+                    if !self.pin_state.locked {
+                        self.pin_auto_lock_sent = false;
+                        self.last_user_activity = Instant::now();
+                        self.pin_unlock_error = None;
+                    }
+                    if !self.pin_state.locked || !self.pin_state.enabled {
+                        self.pin_unlock_input.clear();
+                        self.pin_forgot_confirm = false;
+                    }
+                    if self.pin_state.recovery_qr_active && !was_recovery {
+                        self.pin_unlock_error = None;
+                        self.pin_unlock_input.clear();
+                        self.pin_forgot_confirm = false;
+                    }
+                    if now_locked {
+                        self.show_pin_modal = false;
+                        self.clear_pin_setup_inputs();
+                    }
+                }
+                AppEvent::PinVerifyFailed { error, state } => {
+                    self.pin_state = state;
+                    self.pin_cooldown_synced_at = Instant::now();
+                    self.pin_slider_idx = preset_index_for_secs(self.pin_state.auto_lock_secs);
+                    self.pin_unlock_error = Some(error);
+                    self.pin_unlock_input.clear();
+                }
                 AppEvent::WsStatusChanged(st) => {
                     self.ws_status = st;
                 }
@@ -2796,25 +2932,35 @@ impl ZaloNativeApp {
                     self.expanded_links_order.clear();
                     self.logs.clear();
                     self.fonts_dirty = false;
+                    self.show_pin_modal = false;
+                    self.clear_pin_setup_inputs();
+                    self.pin_unlock_input.clear();
+                    self.pin_unlock_error = None;
+                    self.pin_forgot_confirm = false;
+                    self.pin_auto_lock_sent = false;
                 }
             }
         }
 
-        let total_unread: i32 = self.conversations.iter().map(|c| c.unread_count.max(0)).sum();
         let base_title = match &self.active_profile {
             Some(p) => format!("LVZ [{p}]"),
             None => "LVZ".to_string(),
         };
-        let with_name =
-            if !self.logged_name.is_empty() && self.auth_phase == AuthPhase::Authenticated {
-                format!("{base_title} — {}", self.logged_name)
-            } else {
-                base_title
-            };
-        let title = if total_unread > 0 {
-            format!("({total_unread}) {with_name}")
+        let title = if self.is_pin_locked() {
+            format!("{base_title} — Đã khóa PIN")
         } else {
-            with_name
+            let total_unread: i32 = self.conversations.iter().map(|c| c.unread_count.max(0)).sum();
+            let with_name =
+                if !self.logged_name.is_empty() && self.auth_phase == AuthPhase::Authenticated {
+                    format!("{base_title} — {}", self.logged_name)
+                } else {
+                    base_title
+                };
+            if total_unread > 0 {
+                format!("({total_unread}) {with_name}")
+            } else {
+                with_name
+            }
         };
         if title != self.last_window_title {
             self.last_window_title = title.clone();
@@ -3400,6 +3546,18 @@ impl ZaloNativeApp {
                         let mut paint_top_actions = |ui: &mut egui::Ui, rtl: bool| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                             let mut add_btns = |ui: &mut egui::Ui| {
+                                if paint_pill_button(
+                                    ui,
+                                    "🔑 PIN",
+                                    self.show_pin_modal || self.pin_state.enabled,
+                                    CornerRadius::same(12),
+                                    &t,
+                                )
+                                .on_hover_text("Cài đặt khóa mã PIN 5 số & tự động khóa")
+                                .clicked()
+                                {
+                                    self.open_pin_settings_modal();
+                                }
                                 if paint_pill_button(
                                     ui,
                                     "✨ AI",
@@ -4189,8 +4347,17 @@ impl ZaloNativeApp {
                     self.show_info_panel,
                     call_header_state,
                     Some(ai_header_state),
+                    self.pin_state.enabled,
                     t,
                 );
+                if header_actions.open_pin_settings {
+                    self.open_pin_settings_modal();
+                }
+                if header_actions.lock_now && self.pin_state.enabled {
+                    self.clear_transient_state_for_lock(ctx);
+                    self.pin_auto_lock_sent = true;
+                    let _ = self.worker.tx.send(UiCommand::LockNow);
+                }
                 if header_actions.open_ai_workspace {
                     self.select_conversation(AI_CONV_ID.to_string());
                 }
@@ -11831,6 +11998,71 @@ impl ZaloNativeApp {
                                         .hint_text("https://api.openai.com/v1")
                                         .desired_width(ui.available_width()),
                                 );
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                                    let presets = [
+                                        (
+                                            "OpenAI chính chủ",
+                                            "https://api.openai.com/v1",
+                                            "responses",
+                                            "gpt-4.1",
+                                        ),
+                                        (
+                                            "OpenRouter",
+                                            "https://openrouter.ai/api/v1",
+                                            "chat_completions",
+                                            "openai/gpt-4.1-mini",
+                                        ),
+                                        (
+                                            "Gemini OpenAI",
+                                            "https://generativelanguage.googleapis.com/v1beta/openai",
+                                            "chat_completions",
+                                            "gemini-2.5-flash",
+                                        ),
+                                        (
+                                            "Ollama cục bộ",
+                                            "http://localhost:11434/v1",
+                                            "chat_completions",
+                                            "llama3.2",
+                                        ),
+                                    ];
+                                    let cur_base = self
+                                        .ai_draft_settings
+                                        .base_url
+                                        .trim()
+                                        .trim_end_matches('/')
+                                        .to_string();
+                                    for (label, url, wire, default_model) in presets {
+                                        let active = cur_base.eq_ignore_ascii_case(url);
+                                        if paint_pill_button(
+                                            ui,
+                                            label,
+                                            active,
+                                            CornerRadius::same(8),
+                                            &t,
+                                        )
+                                        .on_hover_text(format!("{url} ({wire}, model {default_model})"))
+                                        .clicked()
+                                        {
+                                            self.ai_draft_settings.base_url = url.to_string();
+                                            self.ai_draft_settings.wire_api = wire.to_string();
+                                            self.ai_draft_settings.model =
+                                                default_model.to_string();
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Lưu ý: Các gateway chỉ dành cho coding-CLI (trả về lỗi 403 client_not_allowed) chặn ứng dụng chat desktop theo chính sách máy chủ — LVZ không giả mạo header nhận dạng để vượt qua giới hạn này. Vui lòng chọn endpoint hỗ trợ desktop ở trên.",
+                                        )
+                                        .size(11.0)
+                                        .color(t.text_muted),
+                                    )
+                                    .wrap(),
+                                );
                                 ui.add_space(6.0);
 
                                 ui.label(
@@ -12087,33 +12319,966 @@ impl ZaloNativeApp {
             self.trigger_ai_addon_exe_picker(ctx);
         }
     }
-}
 
-impl eframe::App for ZaloNativeApp {
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        visuals.panel_fill.to_normalized_gamma_f32()
+    fn render_pin_lock_screen(&mut self, ctx: &egui::Context) {
+        let t = self.theme.spec();
+        let cooldown = self.effective_pin_cooldown_secs();
+        if cooldown > 0 {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+
+        let mut unlock_pin: Option<String> = None;
+        let mut start_qr_recovery = false;
+        let mut logout_clicked = false;
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(t.chat_bg).inner_margin(Margin::ZERO))
+            .show(ctx, |ui| {
+                let screen_r = ui.max_rect();
+                if t.has_gradients {
+                    paint_linear_gradient(
+                        ui.painter(),
+                        screen_r,
+                        &t.chat_bg_stops(),
+                        GradientAxis::Diagonal,
+                    );
+                }
+                if t.has_prism_accents {
+                    let top_bar =
+                        Rect::from_min_size(screen_r.min, Vec2::new(screen_r.width(), 2.5));
+                    paint_prism_hairline(ui.painter(), top_bar);
+                }
+
+                ScrollArea::vertical()
+                    .id_salt("lvz-pin-lock-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let card_w = (screen_r.width() - 48.0).clamp(240.0, 356.0);
+                        ui.add_space(((screen_r.height() - 410.0) * 0.38).max(16.0));
+                        ui.vertical_centered(|ui| {
+                            let card_cr = CornerRadius::same(18);
+                            let card_slot = ui.painter().add(Shape::Noop);
+                            let card_resp = Frame::new()
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(card_cr)
+                                .inner_margin(Margin::symmetric(24, 22))
+                                .show(ui, |ui| {
+                                    ui.set_width(card_w);
+                                    ui.vertical_centered(|ui| {
+                                        self.render_lvz_pixel_logo(ctx, ui, 60.0);
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new("LVZ đang được khóa")
+                                                .size(21.0)
+                                                .strong()
+                                                .color(t.accent),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "Nhập mã PIN 5 số để mở khóa và tiếp tục sử dụng",
+                                                )
+                                                .size(12.0)
+                                                .color(t.text_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(14.0);
+
+                                        sanitize_5_digit_input(&mut self.pin_unlock_input);
+                                        let filled = self.pin_unlock_input.len().min(5);
+                                        let mut dots = String::with_capacity(16);
+                                        for idx in 0..5 {
+                                            if idx > 0 {
+                                                dots.push(' ');
+                                            }
+                                            dots.push(if idx < filled { '●' } else { '○' });
+                                        }
+                                        Frame::new()
+                                            .fill(t.input_bg)
+                                            .stroke(Stroke::new(1.0_f32, t.border))
+                                            .corner_radius(CornerRadius::same(12))
+                                            .inner_margin(Margin::symmetric(18, 8))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(dots)
+                                                        .size(20.0)
+                                                        .strong()
+                                                        .color(if filled > 0 {
+                                                            t.accent
+                                                        } else {
+                                                            t.text_muted
+                                                        }),
+                                                );
+                                            });
+                                        ui.add_space(10.0);
+
+                                        let pin_input_id =
+                                            ui.make_persistent_id("lvz-pin-unlock-input");
+                                        let in_cooldown = cooldown > 0;
+                                        let edit_resp = ui.add_enabled(
+                                            !in_cooldown,
+                                            egui::TextEdit::singleline(&mut self.pin_unlock_input)
+                                                .id(pin_input_id)
+                                                .password(true)
+                                                .hint_text("••••• (5 chữ số)")
+                                                .desired_width(196.0)
+                                                .horizontal_align(Align::Center),
+                                        );
+                                        sanitize_5_digit_input(&mut self.pin_unlock_input);
+                                        if !in_cooldown
+                                            && !self.pin_forgot_confirm
+                                            && ctx.memory(|m| m.focused().is_none())
+                                        {
+                                            edit_resp.request_focus();
+                                        }
+
+                                        let enter_pressed = !in_cooldown
+                                            && !self.pin_forgot_confirm
+                                            && (edit_resp.lost_focus() || edit_resp.has_focus())
+                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                                        ui.add_space(10.0);
+                                        let btn_resp = ui
+                                            .add_enabled_ui(!in_cooldown, |ui| {
+                                                paint_gradient_cta_button(
+                                                    ui,
+                                                    "Mở khóa",
+                                                    Vec2::new(196.0, 36.0),
+                                                    CornerRadius::same(12),
+                                                    &t,
+                                                )
+                                            })
+                                            .inner;
+                                        if (btn_resp.clicked() || enter_pressed) && !in_cooldown {
+                                            match validate_5_digit_pin(&self.pin_unlock_input) {
+                                                Ok(()) => {
+                                                    unlock_pin =
+                                                        Some(self.pin_unlock_input.clone());
+                                                }
+                                                Err(err) => {
+                                                    self.pin_unlock_error = Some(err);
+                                                }
+                                            }
+                                        }
+
+                                        if cooldown > 0 {
+                                            ui.add_space(8.0);
+                                            Frame::new()
+                                                .fill(t.input_bg)
+                                                .stroke(Stroke::new(1.0_f32, t.warn_fg))
+                                                .corner_radius(CornerRadius::same(10))
+                                                .inner_margin(Margin::symmetric(10, 6))
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "Đã nhập sai quá nhiều lần — thử lại sau {cooldown} giây"
+                                                            ))
+                                                            .size(11.5)
+                                                            .strong()
+                                                            .color(t.warn_fg),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                        }
+
+                                        if let Some(err) = &self.pin_unlock_error {
+                                            ui.add_space(8.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(err)
+                                                        .size(11.5)
+                                                        .color(t.error_fg),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                        if let Some(rec_err) = &self.pin_state.recovery_error {
+                                            ui.add_space(8.0);
+                                            Frame::new()
+                                                .fill(t.input_bg)
+                                                .stroke(Stroke::new(1.0_f32, t.error_fg))
+                                                .corner_radius(CornerRadius::same(10))
+                                                .inner_margin(Margin::symmetric(10, 6))
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(rec_err)
+                                                                .size(11.5)
+                                                                .color(t.error_fg),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                        }
+
+                                        ui.add_space(12.0);
+                                        if self.pin_forgot_confirm {
+                                            Frame::new()
+                                                .fill(t.input_bg)
+                                                .stroke(Stroke::new(1.0_f32, t.accent))
+                                                .corner_radius(CornerRadius::same(12))
+                                                .inner_margin(Margin::same(10))
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                "Xác minh QR bằng đúng tài khoản Zalo đã khóa để gỡ PIN cũ và giữ nguyên 100% tin nhắn cùng dữ liệu cục bộ.",
+                                                            )
+                                                            .size(11.5)
+                                                            .color(t.text_primary),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    ui.add_space(8.0);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.spacing_mut().item_spacing =
+                                                            Vec2::new(6.0, 6.0);
+                                                        if paint_gradient_cta_button(
+                                                            ui,
+                                                            "Xác nhận mở QR",
+                                                            Vec2::new(148.0, 30.0),
+                                                            CornerRadius::same(10),
+                                                            &t,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            start_qr_recovery = true;
+                                                        }
+                                                        if paint_pill_button(
+                                                            ui,
+                                                            "Hủy",
+                                                            false,
+                                                            CornerRadius::same(10),
+                                                            &t,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            self.pin_forgot_confirm = false;
+                                                        }
+                                                    });
+                                                });
+                                        } else if paint_pill_button(
+                                            ui,
+                                            "Quên mã PIN? Đăng nhập lại QR (giữ nguyên dữ liệu)",
+                                            false,
+                                            CornerRadius::same(10),
+                                            &t,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.pin_forgot_confirm = true;
+                                        }
+
+                                        if self.pin_state.recovery_error.is_some() {
+                                            ui.add_space(8.0);
+                                            if paint_pill_button(
+                                                ui,
+                                                "Đăng xuất hẳn",
+                                                false,
+                                                CornerRadius::same(10),
+                                                &t,
+                                            )
+                                            .on_hover_text(
+                                                "Xóa phiên và dữ liệu cục bộ để đăng nhập tài khoản Zalo khác",
+                                            )
+                                            .clicked()
+                                            {
+                                                logout_clicked = true;
+                                            }
+                                        }
+                                    });
+                                });
+
+                            let card_r = card_resp.response.rect;
+                            paint_elevated_card_bg(
+                                ui.painter(),
+                                card_slot,
+                                card_r,
+                                card_cr,
+                                t.card_bg,
+                                Stroke::new(1.0_f32, t.border),
+                                Some((t.shadow_color, 24, [0, 8])),
+                            );
+                            if t.has_gradients {
+                                let accent_bar = Rect::from_min_size(
+                                    card_r.min,
+                                    Vec2::new(card_r.width(), 4.0),
+                                );
+                                paint_rounded_gradient(
+                                    ui.painter(),
+                                    accent_bar,
+                                    CornerRadius {
+                                        nw: 18,
+                                        ne: 18,
+                                        sw: 0,
+                                        se: 0,
+                                    },
+                                    &t.accent_stops(),
+                                    GradientAxis::Horizontal,
+                                    None,
+                                );
+                            }
+                        });
+                        ui.add_space(16.0);
+                    });
+            });
+
+        if let Some(pin) = unlock_pin {
+            self.pin_unlock_error = None;
+            let _ = self.worker.tx.send(UiCommand::UnlockWithPin { pin });
+        }
+        if start_qr_recovery {
+            self.pin_forgot_confirm = false;
+            self.pin_unlock_error = None;
+            self.qr_texture = None;
+            let _ = self.worker.tx.send(UiCommand::StartForgotPinQrRecovery);
+        }
+        if logout_clicked {
+            let _ = self.worker.tx.send(UiCommand::Logout);
+        }
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn render_pin_qr_recovery_screen(&mut self, ctx: &egui::Context) {
+        let t = self.theme.spec();
+        let mut refresh_qr_clicked = false;
+        let mut cancel_qr_clicked = false;
+        let mut logout_clicked = false;
+
+        if matches!(
+            self.auth_phase,
+            AuthPhase::Initializing
+                | AuthPhase::RequestingQr
+                | AuthPhase::ScannedWaitingConfirm { .. }
+        ) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(t.chat_bg).inner_margin(Margin::ZERO))
+            .show(ctx, |ui| {
+                let screen_r = ui.max_rect();
+                if t.has_gradients {
+                    paint_linear_gradient(
+                        ui.painter(),
+                        screen_r,
+                        &t.chat_bg_stops(),
+                        GradientAxis::Diagonal,
+                    );
+                }
+                if t.has_prism_accents {
+                    let top_bar =
+                        Rect::from_min_size(screen_r.min, Vec2::new(screen_r.width(), 2.5));
+                    paint_prism_hairline(ui.painter(), top_bar);
+                }
+
+                ScrollArea::vertical()
+                    .id_salt("lvz-pin-qr-recovery-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let card_w = (screen_r.width() - 48.0).clamp(240.0, 392.0);
+                        ui.add_space(14.0);
+                        ui.vertical_centered(|ui| {
+                            let card_cr = CornerRadius::same(18);
+                            let card_slot = ui.painter().add(Shape::Noop);
+                            let card_resp = Frame::new()
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(card_cr)
+                                .inner_margin(Margin::symmetric(22, 18))
+                                .show(ui, |ui| {
+                                    ui.set_width(card_w);
+                                    ui.vertical_centered(|ui| {
+                                        self.render_lvz_pixel_logo(ctx, ui, 52.0);
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("Khôi phục mã PIN bằng QR")
+                                                .size(19.0)
+                                                .strong()
+                                                .color(t.accent),
+                                        );
+                                        ui.add_space(6.0);
+                                        Frame::new()
+                                            .fill(t.input_bg)
+                                            .stroke(Stroke::new(1.0_f32, t.accent))
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::symmetric(12, 8))
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(
+                                                            "Quét QR bằng đúng tài khoản Zalo đã khóa để gỡ PIN & khôi phục phiên — 100% tin nhắn và dữ liệu cũ được giữ nguyên",
+                                                        )
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(t.text_primary),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                        ui.add_space(12.0);
+
+                                        match &self.auth_phase {
+                                            AuthPhase::Initializing | AuthPhase::RequestingQr => {
+                                                ui.add_space(28.0);
+                                                ui.spinner();
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Đang lấy mã QR khôi phục từ Zalo...",
+                                                    )
+                                                    .size(13.0)
+                                                    .color(t.text_primary),
+                                                );
+                                                ui.add_space(28.0);
+                                            }
+                                            AuthPhase::WaitingScan => {
+                                                if let Some(tex) = &self.qr_texture {
+                                                    Frame::new()
+                                                        .fill(Color32::WHITE)
+                                                        .stroke(Stroke::new(1.0_f32, t.border))
+                                                        .corner_radius(CornerRadius::same(12))
+                                                        .inner_margin(Margin::same(10))
+                                                        .show(ui, |ui| {
+                                                            ui.image((tex.id(), Vec2::splat(184.0)));
+                                                        });
+                                                    ui.add_space(8.0);
+                                                } else {
+                                                    ui.spinner();
+                                                    ui.add_space(8.0);
+                                                }
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Mở Zalo trên điện thoại và quét mã",
+                                                    )
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(t.text_primary),
+                                                );
+                                            }
+                                            AuthPhase::ScannedWaitingConfirm { user_name } => {
+                                                ui.add_space(24.0);
+                                                ui.spinner();
+                                                ui.add_space(10.0);
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Đã quét bởi: {user_name}"
+                                                    ))
+                                                    .size(14.5)
+                                                    .strong()
+                                                    .color(t.accent),
+                                                );
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Hãy bấm Xác nhận đăng nhập trên điện thoại",
+                                                    )
+                                                    .size(12.0)
+                                                    .color(t.text_primary),
+                                                );
+                                                ui.add_space(24.0);
+                                            }
+                                            AuthPhase::OfflineRetry(reason) => {
+                                                ui.label(
+                                                    RichText::new(reason)
+                                                        .size(12.0)
+                                                        .color(t.warn_fg),
+                                                );
+                                            }
+                                            AuthPhase::Expired(reason)
+                                            | AuthPhase::Error(reason) => {
+                                                ui.label(
+                                                    RichText::new(reason)
+                                                        .size(12.0)
+                                                        .color(t.error_fg),
+                                                );
+                                            }
+                                            AuthPhase::Authenticated => {
+                                                ui.spinner();
+                                                ui.label(
+                                                    RichText::new("Đang xác minh tài khoản...")
+                                                        .size(12.5)
+                                                        .color(t.text_primary),
+                                                );
+                                            }
+                                        }
+
+                                        if let Some(err) = &self.pin_state.recovery_error {
+                                            ui.add_space(8.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(err)
+                                                        .size(11.5)
+                                                        .color(t.error_fg),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+
+                                        ui.add_space(14.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                            if paint_pill_button(
+                                                ui,
+                                                "Làm mới QR",
+                                                false,
+                                                CornerRadius::same(10),
+                                                &t,
+                                            )
+                                            .clicked()
+                                            {
+                                                refresh_qr_clicked = true;
+                                            }
+                                            if paint_pill_button(
+                                                ui,
+                                                "Quay lại nhập PIN",
+                                                false,
+                                                CornerRadius::same(10),
+                                                &t,
+                                            )
+                                            .clicked()
+                                            {
+                                                cancel_qr_clicked = true;
+                                            }
+                                            if paint_pill_button(
+                                                ui,
+                                                "Đăng xuất hẳn",
+                                                false,
+                                                CornerRadius::same(10),
+                                                &t,
+                                            )
+                                            .on_hover_text(
+                                                "Xóa phiên và toàn bộ dữ liệu cũ để đăng nhập tài khoản khác",
+                                            )
+                                            .clicked()
+                                            {
+                                                logout_clicked = true;
+                                            }
+                                        });
+                                    });
+                                });
+
+                            let card_r = card_resp.response.rect;
+                            paint_elevated_card_bg(
+                                ui.painter(),
+                                card_slot,
+                                card_r,
+                                card_cr,
+                                t.card_bg,
+                                Stroke::new(1.0_f32, t.border),
+                                Some((t.shadow_color, 24, [0, 8])),
+                            );
+                        });
+                        ui.add_space(16.0);
+                    });
+            });
+
+        if refresh_qr_clicked {
+            self.qr_texture = None;
+            let _ = self.worker.tx.send(UiCommand::StartForgotPinQrRecovery);
+        }
+        if cancel_qr_clicked {
+            let _ = self.worker.tx.send(UiCommand::CancelForgotPinQrRecovery);
+        }
+        if logout_clicked {
+            let _ = self.worker.tx.send(UiCommand::Logout);
+        }
+    }
+
+    fn render_pin_settings_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_pin_modal;
+        let t = self.theme.spec();
+        let max_sz = modal_inner_max_size(ctx, Vec2::new(280.0, 220.0));
+        let modal_w = 460.0_f32.min((max_sz.x - 12.0).max(260.0));
+        let modal_h = 410.0_f32.min((max_sz.y - 24.0).max(190.0));
+
+        let max_idx = AUTO_LOCK_PRESET_SECS.len().saturating_sub(1);
+        self.pin_slider_idx = self.pin_slider_idx.min(max_idx);
+
+        let mut close_clicked = false;
+        let mut save_timeout_secs: Option<u32> = None;
+        let mut lock_now_clicked = false;
+        let mut submit_setup: Option<(Option<String>, String, u32)> = None;
+        let mut submit_disable: Option<String> = None;
+
+        egui::Window::new("Khóa mã PIN 5 số & Tự động khóa")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_size(Vec2::new(modal_w, modal_h))
+            .max_size(max_sz)
+            .constrain_to(ctx.screen_rect())
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width((modal_w - 20.0).max(220.0));
+                ScrollArea::vertical()
+                    .id_salt("lvz-pin-settings-scroll")
+                    .max_height((modal_h - 8.0).max(160.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        // Status card
+                        Frame::new()
+                            .fill(t.input_bg)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if self.pin_state.enabled {
+                                    t.online_dot
+                                } else {
+                                    t.border
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Trạng thái bảo mật:")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(t.text_primary),
+                                    );
+                                    if self.pin_state.enabled {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "• Đang BẬT (Tự khóa: {})",
+                                                format_timeout_label(self.pin_state.auto_lock_secs)
+                                            ))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(t.online_dot),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("• Đang TẮT")
+                                                .size(12.0)
+                                                .strong()
+                                                .color(t.warn_fg),
+                                        );
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "PBKDF2-HMAC-SHA256 + Windows DPAPI. Khi bật, LVZ tự động khóa ngay khi khởi động (locked-on-startup) và sau thời gian không thao tác.",
+                                        )
+                                        .size(11.5)
+                                        .color(t.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                                if self.pin_state.enabled {
+                                    ui.add_space(8.0);
+                                    if paint_pill_button(
+                                        ui,
+                                        "🔒 Khóa ngay (Ctrl+L)",
+                                        true,
+                                        CornerRadius::same(10),
+                                        &t,
+                                    )
+                                    .clicked()
+                                    {
+                                        lock_now_clicked = true;
+                                    }
+                                }
+                            });
+
+                        ui.add_space(10.0);
+
+                        // Auto-lock timeout slider
+                        Frame::new()
+                            .fill(t.card_bg)
+                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("1. Thời gian tự động khóa khi không thao tác:")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(t.text_primary),
+                                );
+                                ui.add_space(6.0);
+                                let selected_secs = AUTO_LOCK_PRESET_SECS[self.pin_slider_idx];
+                                let slider = egui::Slider::new(&mut self.pin_slider_idx, 0..=max_idx)
+                                    .custom_formatter(|v, _| {
+                                        let idx = (v.round() as usize)
+                                            .min(AUTO_LOCK_PRESET_SECS.len() - 1);
+                                        format_timeout_label(AUTO_LOCK_PRESET_SECS[idx]).to_string()
+                                    })
+                                    .show_value(true);
+                                ui.add(slider);
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Mức đang chọn: {}",
+                                            format_timeout_label(selected_secs)
+                                        ))
+                                        .size(11.5)
+                                        .color(t.text_muted),
+                                    );
+                                    if self.pin_state.enabled
+                                        && paint_pill_button(
+                                            ui,
+                                            "Lưu thời gian tự khóa",
+                                            false,
+                                            CornerRadius::same(8),
+                                            &t,
+                                        )
+                                        .clicked()
+                                    {
+                                        save_timeout_secs = Some(selected_secs);
+                                    }
+                                });
+                            });
+
+                        ui.add_space(10.0);
+
+                        // Setup / Change / Disable PIN
+                        let selected_secs = AUTO_LOCK_PRESET_SECS[self.pin_slider_idx];
+                        Frame::new()
+                            .fill(t.card_bg)
+                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                let title = if self.pin_state.enabled {
+                                    "2. Đổi mã PIN hoặc Tắt khóa PIN:"
+                                } else {
+                                    "2. Thiết lập mã PIN 5 số mới:"
+                                };
+                                ui.label(
+                                    RichText::new(title)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(t.text_primary),
+                                );
+                                ui.add_space(4.0);
+                                ui.checkbox(
+                                    &mut self.pin_setup_show_digits,
+                                    "Hiện chữ số PIN khi nhập",
+                                );
+                                ui.add_space(6.0);
+
+                                let mask = !self.pin_setup_show_digits;
+                                let input_w = (ui.available_width() - 8.0).clamp(160.0, 260.0);
+
+                                if self.pin_state.enabled {
+                                    ui.label(
+                                        RichText::new("Mã PIN hiện tại (5 chữ số):")
+                                            .size(11.5)
+                                            .color(t.text_muted),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.pin_setup_current)
+                                            .password(mask)
+                                            .hint_text("•••••")
+                                            .desired_width(input_w),
+                                    );
+                                    sanitize_5_digit_input(&mut self.pin_setup_current);
+                                    ui.add_space(6.0);
+                                }
+
+                                ui.label(
+                                    RichText::new("Mã PIN mới (5 chữ số):")
+                                        .size(11.5)
+                                        .color(t.text_muted),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.pin_setup_new)
+                                        .password(mask)
+                                        .hint_text("•••••")
+                                        .desired_width(input_w),
+                                );
+                                sanitize_5_digit_input(&mut self.pin_setup_new);
+                                ui.add_space(6.0);
+
+                                ui.label(
+                                    RichText::new("Xác nhận mã PIN mới:")
+                                        .size(11.5)
+                                        .color(t.text_muted),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.pin_setup_confirm)
+                                        .password(mask)
+                                        .hint_text("•••••")
+                                        .desired_width(input_w),
+                                );
+                                sanitize_5_digit_input(&mut self.pin_setup_confirm);
+
+                                if let Some(err) = &self.pin_setup_error {
+                                    ui.add_space(6.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(err).size(11.5).color(t.error_fg),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+
+                                ui.add_space(10.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                    let cta_label = if self.pin_state.enabled {
+                                        "Đổi mã PIN"
+                                    } else {
+                                        "Bật khóa PIN 5 số"
+                                    };
+                                    if paint_gradient_cta_button(
+                                        ui,
+                                        cta_label,
+                                        Vec2::new(150.0, 32.0),
+                                        CornerRadius::same(10),
+                                        &t,
+                                    )
+                                    .clicked()
+                                    {
+                                        if self.pin_state.enabled {
+                                            if let Err(e) =
+                                                validate_5_digit_pin(&self.pin_setup_current)
+                                            {
+                                                self.pin_setup_error = Some(format!(
+                                                    "PIN hiện tại: {e}"
+                                                ));
+                                            } else if let Err(e) =
+                                                validate_5_digit_pin(&self.pin_setup_new)
+                                            {
+                                                self.pin_setup_error =
+                                                    Some(format!("PIN mới: {e}"));
+                                            } else if self.pin_setup_new != self.pin_setup_confirm {
+                                                self.pin_setup_error = Some(
+                                                    "Mã PIN mới và xác nhận không khớp."
+                                                        .to_string(),
+                                                );
+                                            } else {
+                                                submit_setup = Some((
+                                                    Some(self.pin_setup_current.clone()),
+                                                    self.pin_setup_new.clone(),
+                                                    selected_secs,
+                                                ));
+                                            }
+                                        } else if let Err(e) =
+                                            validate_5_digit_pin(&self.pin_setup_new)
+                                        {
+                                            self.pin_setup_error = Some(e);
+                                        } else if self.pin_setup_new != self.pin_setup_confirm {
+                                            self.pin_setup_error = Some(
+                                                "Mã PIN và xác nhận không khớp.".to_string(),
+                                            );
+                                        } else {
+                                            submit_setup = Some((
+                                                None,
+                                                self.pin_setup_new.clone(),
+                                                selected_secs,
+                                            ));
+                                        }
+                                    }
+
+                                    if self.pin_state.enabled
+                                        && paint_pill_button(
+                                            ui,
+                                            "Tắt khóa PIN",
+                                            false,
+                                            CornerRadius::same(10),
+                                            &t,
+                                        )
+                                        .clicked()
+                                    {
+                                        match validate_5_digit_pin(&self.pin_setup_current) {
+                                            Ok(()) => {
+                                                submit_disable =
+                                                    Some(self.pin_setup_current.clone());
+                                            }
+                                            Err(_) => {
+                                                self.pin_setup_error = Some(
+                                                    "Nhập mã PIN hiện tại (5 chữ số) để xác minh trước khi tắt khóa PIN."
+                                                        .to_string(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+
+                        ui.add_space(10.0);
+                        if paint_pill_button(ui, "Đóng", false, CornerRadius::same(10), &t).clicked()
+                        {
+                            close_clicked = true;
+                        }
+                    });
+            });
+
+        self.show_pin_modal = open && !close_clicked;
+        if !self.show_pin_modal {
+            self.clear_pin_setup_inputs();
+        }
+
+        if let Some(secs) = save_timeout_secs {
+            let _ = self
+                .worker
+                .tx
+                .send(UiCommand::UpdatePinAutoLock { auto_lock_secs: secs });
+        }
+        if let Some((current_pin, new_pin, auto_lock_secs)) = submit_setup {
+            self.clear_pin_setup_inputs();
+            let _ = self.worker.tx.send(UiCommand::SetupPin {
+                current_pin,
+                new_pin,
+                auto_lock_secs,
+            });
+        }
+        if let Some(current_pin) = submit_disable {
+            self.clear_pin_setup_inputs();
+            let _ = self.worker.tx.send(UiCommand::SetPinEnabled {
+                current_pin,
+                enabled: false,
+            });
+        }
+        if lock_now_clicked && self.pin_state.enabled {
+            self.clear_transient_state_for_lock(ctx);
+            self.pin_auto_lock_sent = true;
+            let _ = self.worker.tx.send(UiCommand::LockNow);
+        }
+    }
+
+    fn render_app_frame(&mut self, ctx: &egui::Context) {
         self.drain_picker_results();
         self.drain_events(ctx);
 
-        // Track active IME composition state (e.g. Vietnamese Telex/VNI) so Enter never sends mid-composition.
+        // Track active IME composition state (e.g. Vietnamese Telex/VNI) and real user activity for idle auto-lock.
+        let mut had_user_activity = false;
         ctx.input(|i| {
             for ev in &i.events {
-                if let egui::Event::Ime(ime) = ev {
-                    match ime {
-                        egui::ImeEvent::Preedit(s) => {
-                            self.ime_composing = !s.is_empty();
+                match ev {
+                    egui::Event::Ime(ime) => {
+                        had_user_activity = true;
+                        match ime {
+                            egui::ImeEvent::Preedit(s) => {
+                                self.ime_composing = !s.is_empty();
+                            }
+                            egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => {
+                                self.ime_composing = false;
+                            }
+                            egui::ImeEvent::Enabled => {}
                         }
-                        egui::ImeEvent::Commit(_) | egui::ImeEvent::Disabled => {
-                            self.ime_composing = false;
-                        }
-                        egui::ImeEvent::Enabled => {}
                     }
+                    egui::Event::PointerMoved(_)
+                    | egui::Event::PointerButton { pressed: true, .. }
+                    | egui::Event::MouseWheel { .. }
+                    | egui::Event::Key { pressed: true, .. }
+                    | egui::Event::Text(_) => {
+                        had_user_activity = true;
+                    }
+                    _ => {}
                 }
             }
         });
+        if had_user_activity {
+            self.last_user_activity = Instant::now();
+        }
 
         if let Some((_, _, started)) = &self.toast {
             if started.elapsed().as_secs_f32() >= 4.0 {
@@ -12130,6 +13295,42 @@ impl eframe::App for ZaloNativeApp {
             }
         }
 
+        if self.last_ram_sample.elapsed().as_secs_f32() >= 2.0 {
+            self.ram = sample_current_process_ram();
+            self.last_ram_sample = Instant::now();
+        }
+
+        if !self.is_pin_locked() && self.pin_state.enabled && self.pin_state.auto_lock_secs > 0 {
+            let timeout = Duration::from_secs(u64::from(self.pin_state.auto_lock_secs));
+            if !self.pin_auto_lock_sent && self.last_user_activity.elapsed() >= timeout {
+                self.clear_transient_state_for_lock(ctx);
+                self.pin_auto_lock_sent = true;
+                let _ = self.worker.tx.send(UiCommand::LockNow);
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(2));
+            }
+        }
+
+        // CRITICAL SECURITY GATE: fail-closed lock screen BEFORE any main chat, shortcuts, or modals.
+        if self.is_pin_locked() {
+            if self.pin_state.recovery_qr_active {
+                self.render_pin_qr_recovery_screen(ctx);
+            } else {
+                self.render_pin_lock_screen(ctx);
+            }
+            self.render_toast_overlay(ctx);
+            return;
+        }
+
+        if self.pin_state.enabled
+            && !self.any_modal_open()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L))
+        {
+            self.clear_transient_state_for_lock(ctx);
+            self.pin_auto_lock_sent = true;
+            let _ = self.worker.tx.send(UiCommand::LockNow);
+        }
+
         let blocking_modal = self.lightbox.is_some()
             || self.map_modal.is_some()
             || self.forward_modal.is_some()
@@ -12138,7 +13339,8 @@ impl eframe::App for ZaloNativeApp {
             || self.show_accounts_modal
             || self.show_theme_modal
             || self.show_update_modal
-            || self.show_ai_modal;
+            || self.show_ai_modal
+            || self.show_pin_modal;
 
         if (!self.any_modal_open() || self.show_theme_modal)
             && ctx.input_mut(|i| {
@@ -12192,6 +13394,7 @@ impl eframe::App for ZaloNativeApp {
 
         let any_esc_target = self.show_update_modal
             || self.show_ai_modal
+            || self.show_pin_modal
             || self.show_theme_modal
             || self.show_accounts_modal
             || self.ai_send_modal.is_some()
@@ -12206,6 +13409,9 @@ impl eframe::App for ZaloNativeApp {
         {
             if self.show_ai_modal {
                 self.show_ai_modal = false;
+            } else if self.show_pin_modal {
+                self.show_pin_modal = false;
+                self.clear_pin_setup_inputs();
             } else if self.ai_send_modal.is_some() {
                 self.ai_send_modal = None;
             } else if self.show_update_modal {
@@ -12226,11 +13432,6 @@ impl eframe::App for ZaloNativeApp {
             } else {
                 self.close_chat_search();
             }
-        }
-
-        if self.last_ram_sample.elapsed().as_secs_f32() >= 2.0 {
-            self.ram = sample_current_process_ram();
-            self.last_ram_sample = Instant::now();
         }
 
         if let Some(lb) = &mut self.lightbox {
@@ -12278,7 +13479,20 @@ impl eframe::App for ZaloNativeApp {
         if self.show_ai_modal {
             self.render_ai_setup_modal(ctx);
         }
+        if self.show_pin_modal {
+            self.render_pin_settings_modal(ctx);
+        }
         self.render_toast_overlay(ctx);
+    }
+}
+
+impl eframe::App for ZaloNativeApp {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render_app_frame(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -12288,6 +13502,25 @@ impl eframe::App for ZaloNativeApp {
 
 fn modal_inner_max_size(ctx: &egui::Context, min_sz: Vec2) -> Vec2 {
     (ctx.screen_rect().size() - Vec2::new(36.0, 64.0)).max(min_sz)
+}
+
+fn default_pin_status_snapshot() -> PinStatusSnapshot {
+    PinStatusSnapshot {
+        has_pin: false,
+        enabled: false,
+        locked: false,
+        auto_lock_secs: DEFAULT_AUTO_LOCK_SECS,
+        failed_attempts: 0,
+        cooldown_remaining_secs: 0,
+        recovery_qr_active: false,
+        locked_uid: String::new(),
+        recovery_error: None,
+    }
+}
+
+fn sanitize_5_digit_input(s: &mut String) {
+    s.retain(|c| c.is_ascii_digit());
+    s.truncate(5);
 }
 
 fn build_theme_visuals(t: ThemeSpec) -> egui::Visuals {
@@ -13810,6 +15043,8 @@ struct ChatHeaderActions {
     ai_summarize_conv: bool,
     ai_translate_conv_vi: bool,
     ai_translate_conv_en: bool,
+    open_pin_settings: bool,
+    lock_now: bool,
     left_rect: Rect,
     right_rect: Rect,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -14625,6 +15860,7 @@ fn render_chat_header_bar(
         info_open,
         call_state,
         None,
+        false,
         t,
     )
 }
@@ -14641,6 +15877,7 @@ fn render_chat_header_bar_ex(
     info_open: bool,
     call_state: CallHeaderState,
     ai_state: Option<AiHeaderState>,
+    pin_enabled: bool,
     t: ThemeSpec,
 ) -> ChatHeaderActions {
     let mut actions = ChatHeaderActions {
@@ -14657,6 +15894,8 @@ fn render_chat_header_bar_ex(
         ai_summarize_conv: false,
         ai_translate_conv_vi: false,
         ai_translate_conv_en: false,
+        open_pin_settings: false,
+        lock_now: false,
         left_rect: Rect::NOTHING,
         right_rect: Rect::NOTHING,
         sync_btn_rect: Rect::NOTHING,
@@ -14815,8 +16054,74 @@ fn render_chat_header_bar_ex(
                                 actions.test_notify = true;
                                 ui.memory_mut(|m| m.close_popup());
                             }
+                            ui.separator();
+                            if pin_enabled
+                                && paint_popup_menu_item(ui, "🔒 Khóa ngay (Ctrl+L)", &t)
+                                    .on_hover_text("Khóa ứng dụng ngay bằng mã PIN 5 số")
+                                    .clicked()
+                            {
+                                actions.lock_now = true;
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                            if paint_popup_menu_item(ui, "Cài đặt / Khóa PIN 5 số...", &t)
+                                .on_hover_text("Bật, đổi, tắt mã PIN 5 số & cấu hình tự động khóa")
+                                .clicked()
+                            {
+                                actions.open_pin_settings = true;
+                                ui.memory_mut(|m| m.close_popup());
+                            }
                         },
                     );
+
+                    // 2.25 Compact PIN Lock / Settings Pill (only when header_w >= 360.0; narrow widths use Đồng bộ ▾)
+                    if header_w >= 360.0 {
+                        if pin_enabled {
+                            if header_w >= 540.0 {
+                                let pin_btn = paint_pill_button(
+                                    ui,
+                                    "🔑 PIN",
+                                    false,
+                                    CornerRadius::same(12),
+                                    &t,
+                                )
+                                .on_hover_text("Cài đặt / đổi / tắt mã PIN 5 số");
+                                track_right(pin_btn.rect);
+                                if pin_btn.clicked() {
+                                    actions.open_pin_settings = true;
+                                }
+                            }
+                            let lock_btn = paint_pill_button(
+                                ui,
+                                "🔒",
+                                true,
+                                CornerRadius::same(12),
+                                &t,
+                            )
+                            .on_hover_text(if header_w >= 540.0 {
+                                "Khóa ứng dụng ngay (Ctrl+L)"
+                            } else {
+                                "Khóa ứng dụng ngay (Ctrl+L) — cài đặt PIN trong Đồng bộ ▾"
+                            });
+                            track_right(lock_btn.rect);
+                            if lock_btn.clicked() {
+                                actions.lock_now = true;
+                            }
+                        } else {
+                            let pin_lbl = if header_w >= 520.0 { "🔑 PIN" } else { "🔑" };
+                            let pin_btn = paint_pill_button(
+                                ui,
+                                pin_lbl,
+                                false,
+                                CornerRadius::same(12),
+                                &t,
+                            )
+                            .on_hover_text("Bật & cài đặt khóa mã PIN 5 số");
+                            track_right(pin_btn.rect);
+                            if pin_btn.clicked() {
+                                actions.open_pin_settings = true;
+                            }
+                        }
+                    }
 
                     // 2.5 Optional AI Dropdown / Settings Pill
                     if let Some(ai_st) = ai_state.filter(|s| s.show_header_ai_btn) {
@@ -18120,6 +19425,7 @@ mod tests {
                                 addon_installed: true,
                                 enabled: true,
                             }),
+                            false,
                             t,
                         );
                         header_left = ha.left_rect;
@@ -18138,5 +19444,289 @@ mod tests {
             header_right.max.x <= central_rect.max.x + 1.0,
             "AI header right {header_right:?} overflowed {central_rect:?}"
         );
+    }
+
+    fn collect_painted_texts(out: &egui::FullOutput) -> String {
+        fn walk(shape: &Shape, buf: &mut Vec<String>) {
+            match shape {
+                Shape::Text(ts) => buf.push(ts.galley.text().to_string()),
+                Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, buf);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut buf = Vec::new();
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut buf);
+        }
+        buf.join(" | ")
+    }
+
+    #[test]
+    fn pin_lock_screen_fails_closed_hides_chat_and_fits_viewports() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        let (mut app, ev_tx, _cmd_rx) = ZaloNativeApp::new_for_test();
+        app.conversations = sample_conversations();
+        app.selected_conv_id = Some(app.conversations[0].id.clone());
+
+        let _ = ev_tx.send(AppEvent::PinStateChanged(PinStatusSnapshot {
+            has_pin: true,
+            enabled: true,
+            locked: true,
+            auto_lock_secs: 300,
+            failed_attempts: 0,
+            cooldown_remaining_secs: 0,
+            recovery_qr_active: false,
+            locked_uid: "100001".to_string(),
+            recovery_error: None,
+        }));
+        app.drain_events(&ctx);
+
+        // Sanitize 5-digit PIN input strictly to ASCII digits max 5 chars
+        app.pin_unlock_input = "12a3b4567".to_string();
+        sanitize_5_digit_input(&mut app.pin_unlock_input);
+        assert_eq!(app.pin_unlock_input, "12345");
+        app.pin_unlock_input = "123".to_string();
+
+        for (preset, w, h) in [
+            (ThemePreset::ObsidianPrism, 640.0, 480.0),
+            (ThemePreset::PastelAura, 780.0, 540.0),
+        ] {
+            app.set_theme(&ctx, preset);
+            let mut last_out = None;
+            for frame in 0..2 {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                        time: Some(frame as f64 * 0.05),
+                        events: vec![egui::Event::Key {
+                            key: egui::Key::Escape,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.render_app_frame(ctx);
+                    },
+                );
+                last_out = Some(out);
+            }
+            assert!(app.is_pin_locked(), "Escape must never dismiss lock screen");
+            assert!(
+                ctx.memory(|m| m.area_rect(egui::Id::new("zalo-conv-list"))).is_none(),
+                "zalo-conv-list must never render while PIN locked at {w}x{h}"
+            );
+            let texts = collect_painted_texts(last_out.as_ref().expect("frame output"));
+            assert!(texts.contains("LVZ đang được khóa"), "missing lock title: {texts}");
+            assert!(texts.contains("● ● ● ○ ○"), "missing 5-dot PIN indicator: {texts}");
+            assert!(texts.contains("Mở khóa"), "missing unlock button: {texts}");
+            assert!(
+                !texts.contains("Nhóm dự án Alpha"),
+                "locked conversation leaked in painted text: {texts}"
+            );
+        }
+
+        // Cooldown error state renders countdown clearly
+        let _ = ev_tx.send(AppEvent::PinVerifyFailed {
+            error: "Sai mã PIN.".to_string(),
+            state: PinStatusSnapshot {
+                has_pin: true,
+                enabled: true,
+                locked: true,
+                auto_lock_secs: 300,
+                failed_attempts: 4,
+                cooldown_remaining_secs: 15,
+                recovery_qr_active: false,
+                locked_uid: "100001".to_string(),
+                recovery_error: None,
+            },
+        });
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                time: Some(0.2),
+                ..Default::default()
+            },
+            |ctx| app.render_app_frame(ctx),
+        );
+        assert!(app.pin_unlock_input.is_empty());
+        let texts = collect_painted_texts(&out);
+        assert!(texts.contains("thử lại sau 15 giây"), "missing cooldown banner: {texts}");
+    }
+
+    #[test]
+    fn pin_qr_recovery_view_hides_chat_and_fits_viewports() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        let (mut app, ev_tx, _cmd_rx) = ZaloNativeApp::new_for_test();
+        app.conversations = sample_conversations();
+        app.auth_phase = AuthPhase::WaitingScan;
+        let qr_img = ColorImage::from_rgba_unmultiplied([4, 4], &[255u8; 4 * 4 * 4]);
+        app.qr_texture = Some(ctx.load_texture("test-recovery-qr", qr_img, TextureOptions::NEAREST));
+
+        let _ = ev_tx.send(AppEvent::PinStateChanged(PinStatusSnapshot {
+            has_pin: true,
+            enabled: true,
+            locked: true,
+            auto_lock_secs: 300,
+            failed_attempts: 0,
+            cooldown_remaining_secs: 0,
+            recovery_qr_active: true,
+            locked_uid: "100001".to_string(),
+            recovery_error: None,
+        }));
+        app.drain_events(&ctx);
+
+        for (preset, w, h) in [
+            (ThemePreset::ObsidianPrism, 640.0, 480.0),
+            (ThemePreset::PastelAura, 780.0, 540.0),
+        ] {
+            app.set_theme(&ctx, preset);
+            let out = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                    time: Some(0.1),
+                    ..Default::default()
+                },
+                |ctx| app.render_app_frame(ctx),
+            );
+            assert!(
+                ctx.memory(|m| m.area_rect(egui::Id::new("zalo-conv-list"))).is_none(),
+                "zalo-conv-list must stay hidden during QR recovery at {w}x{h}"
+            );
+            let texts = collect_painted_texts(&out);
+            assert!(
+                texts.contains("100% tin nhắn và dữ liệu cũ được giữ nguyên"),
+                "missing data preservation notice: {texts}"
+            );
+            assert!(texts.contains("Làm mới QR"), "missing refresh QR button: {texts}");
+            assert!(texts.contains("Quay lại nhập PIN"), "missing back button: {texts}");
+            assert!(texts.contains("Đăng xuất hẳn"), "missing logout button: {texts}");
+            assert!(!texts.contains("Nhóm dự án Alpha"), "leaked conv in QR recovery: {texts}");
+        }
+    }
+
+    #[test]
+    fn pin_settings_modal_and_slider_fit_640x480_and_780x540() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        let (mut app, _ev_tx, _cmd_rx) = ZaloNativeApp::new_for_test();
+        app.open_pin_settings_modal();
+
+        for (preset, w, h) in [
+            (ThemePreset::ObsidianPrism, 640.0, 480.0),
+            (ThemePreset::PastelAura, 780.0, 540.0),
+        ] {
+            app.set_theme(&ctx, preset);
+            let mut last_out = None;
+            for frame in 0..3 {
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                        time: Some(frame as f64 * 0.05),
+                        ..Default::default()
+                    },
+                    |ctx| app.render_pin_settings_modal(ctx),
+                );
+                last_out = Some(out);
+            }
+            let modal_rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("Khóa mã PIN 5 số & Tự động khóa")))
+                .expect("PIN settings modal rect");
+            assert!(
+                modal_rect.left() >= -1.0
+                    && modal_rect.right() <= w + 1.0
+                    && modal_rect.top() >= -1.0
+                    && modal_rect.bottom() <= h + 1.0,
+                "PIN settings modal overflowed {w}x{h}: {modal_rect:?}"
+            );
+            let texts = collect_painted_texts(last_out.as_ref().expect("modal out"));
+            assert!(texts.contains("5 phút"), "expected Vietnamese timeout label: {texts}");
+            assert!(!texts.contains("3.000"), "slider must not print raw floats: {texts}");
+        }
+    }
+
+    #[test]
+    fn pin_idle_auto_lock_and_ai_presets_behave_correctly() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        let (mut app, ev_tx, mut cmd_rx) = ZaloNativeApp::new_for_test();
+
+        let _ = ev_tx.send(AppEvent::PinStateChanged(PinStatusSnapshot {
+            has_pin: true,
+            enabled: true,
+            locked: false,
+            auto_lock_secs: 30,
+            failed_attempts: 0,
+            cooldown_remaining_secs: 0,
+            recovery_qr_active: false,
+            locked_uid: "100001".to_string(),
+            recovery_error: None,
+        }));
+        app.drain_events(&ctx);
+
+        // User activity resets idle timer even if elapsed previously exceeded timeout
+        app.last_user_activity = Instant::now() - Duration::from_secs(35);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(780.0, 540.0))),
+                time: Some(0.05),
+                events: vec![egui::Event::PointerMoved(Pos2::new(100.0, 100.0))],
+                ..Default::default()
+            },
+            |ctx| app.render_app_frame(ctx),
+        );
+        assert!(!app.pin_auto_lock_sent, "real pointer move must reset idle timer");
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Idle timeout without input dispatches UiCommand::LockNow and clears transient buffers
+        app.show_emoji_picker = true;
+        app.show_pin_modal = true;
+        app.pin_setup_new = "12345".to_string();
+        app.last_user_activity = Instant::now() - Duration::from_secs(31);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(780.0, 540.0))),
+                time: Some(0.10),
+                ..Default::default()
+            },
+            |ctx| app.render_app_frame(ctx),
+        );
+        assert!(app.pin_auto_lock_sent);
+        assert!(!app.show_emoji_picker);
+        assert!(!app.show_pin_modal);
+        assert!(app.pin_setup_new.is_empty());
+        assert!(matches!(cmd_rx.try_recv(), Ok(UiCommand::LockNow)));
+
+        // AI settings modal renders quick presets + non-spoofing note inside 640x480
+        let ai_ctx = egui::Context::default();
+        install_system_fonts(&ai_ctx, false, false);
+        app.pin_state.enabled = false;
+        app.show_ai_modal = true;
+        let mut last_out = None;
+        for frame in 0..3 {
+            let out = ai_ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0))),
+                    time: Some(frame as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ctx| app.render_ai_setup_modal(ctx),
+            );
+            last_out = Some(out);
+        }
+        let texts = collect_painted_texts(last_out.as_ref().expect("ai modal out"));
+        assert!(texts.contains("OpenAI chính chủ"), "missing OpenAI preset: {texts}");
+        assert!(texts.contains("OpenRouter"), "missing OpenRouter preset: {texts}");
+        assert!(texts.contains("Gemini OpenAI"), "missing Gemini preset: {texts}");
+        assert!(texts.contains("Ollama cục bộ"), "missing Ollama preset: {texts}");
+        assert!(texts.contains("403 client_not_allowed"), "missing non-spoofing note: {texts}");
     }
 }

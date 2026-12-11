@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+pub use crate::pin_lock::PinStatusSnapshot;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub uid: String,
@@ -513,6 +515,24 @@ pub enum UiCommand {
         req_id: u64,
     },
     ClearAiHistory,
+    SetupPin {
+        current_pin: Option<String>,
+        new_pin: String,
+        auto_lock_secs: u32,
+    },
+    UpdatePinAutoLock {
+        auto_lock_secs: u32,
+    },
+    SetPinEnabled {
+        current_pin: String,
+        enabled: bool,
+    },
+    LockNow,
+    UnlockWithPin {
+        pin: String,
+    },
+    StartForgotPinQrRecovery,
+    CancelForgotPinQrRecovery,
     Shutdown,
     Logout,
 }
@@ -738,6 +758,11 @@ pub enum AppEvent {
         error: String,
     },
     AiHistoryCleared,
+    PinStateChanged(PinStatusSnapshot),
+    PinVerifyFailed {
+        error: String,
+        state: PinStatusSnapshot,
+    },
     WsStatusChanged(WsStatus),
     LoggedOut,
 }

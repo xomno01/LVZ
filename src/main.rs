@@ -8,6 +8,7 @@ mod crypto;
 mod map_view;
 mod mobile_sync;
 mod models;
+mod pin_lock;
 mod protocol;
 mod ram_monitor;
 mod storage;

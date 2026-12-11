@@ -127,6 +127,15 @@ struct ParsedResponseAccum {
 }
 
 impl ParsedResponseAccum {
+    fn has_content(&self) -> bool {
+        !self.text.trim().is_empty()
+            || self
+                .image_b64
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || !self.citations.is_empty()
+    }
+
     fn push_citation(&mut self, title: String, url: String) {
         let u = url.trim().to_string();
         if !url_guard::is_safe_http_url(&u) || !self.seen_urls.insert(u.clone()) {
@@ -210,44 +219,173 @@ fn apply_auth_headers(
     Ok(req)
 }
 
-pub fn format_api_error(status: reqwest::StatusCode, body: &str) -> String {
-    let parsed = serde_json::from_str::<Value>(body).ok();
-    let err_obj = parsed
-        .as_ref()
-        .and_then(|v| v.get("error").or(Some(v)));
+fn extract_json_error_fields(val: &Value) -> (&str, &str, &str) {
+    let err_obj = val
+        .get("error")
+        .filter(|e| !e.is_null())
+        .or_else(|| {
+            val.get("response")
+                .and_then(|r| r.get("error"))
+                .filter(|e| !e.is_null())
+        })
+        .unwrap_or(val);
     let code = err_obj
-        .and_then(|e| e.get("code"))
+        .get("code")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim();
+    let err_type = err_obj
+        .get("type")
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .trim();
     let msg = err_obj
-        .and_then(|e| e.get("message"))
-        .and_then(|x| x.as_str())
+        .as_str()
+        .or_else(|| err_obj.get("message").and_then(|x| x.as_str()))
+        .or_else(|| err_obj.get("msg").and_then(|x| x.as_str()))
+        .or_else(|| err_obj.get("detail").and_then(|x| x.as_str()))
+        .or_else(|| {
+            val.get("message")
+                .or_else(|| val.get("msg"))
+                .or_else(|| val.get("detail"))
+                .and_then(|x| x.as_str())
+        })
         .unwrap_or("")
         .trim();
-    let detail = if !msg.is_empty() {
+    (code, err_type, msg)
+}
+
+fn has_client_not_allowed_marker(code: &str, err_type: &str, msg: &str, raw_body: &str) -> bool {
+    code.eq_ignore_ascii_case("client_not_allowed")
+        || err_type.eq_ignore_ascii_case("client_not_allowed")
+        || msg.to_ascii_lowercase().contains("client_not_allowed")
+        || raw_body.to_ascii_lowercase().contains("client_not_allowed")
+}
+
+fn is_coding_client_restriction(code: &str, err_type: &str, msg: &str, raw_body: &str) -> bool {
+    if has_client_not_allowed_marker(code, err_type, msg, raw_body) {
+        return true;
+    }
+    const CODING_CLIENT_MARKERS_CN: &[&str] = &[
+        "仅支持编程客户端",
+        "只支持编程客户端",
+        "仅限编程客户端",
+        "仅允许编程客户端",
+        "只允许编程客户端",
+        "僅支援編程客戶端",
+        "僅限編程客戶端",
+    ];
+    const CODING_CLIENT_MARKERS_EN: &[&str] = &[
+        "only coding clients",
+        "coding clients only",
+        "only supports coding clients",
+        "only support coding clients",
+        "coding cli only",
+        "only coding cli",
+        "only permits coding",
+    ];
+    for candidate in [msg, raw_body] {
+        if candidate.is_empty() {
+            continue;
+        }
+        if CODING_CLIENT_MARKERS_CN.iter().any(|m| candidate.contains(m)) {
+            return true;
+        }
+        let lower = candidate.to_ascii_lowercase();
+        if CODING_CLIENT_MARKERS_EN.iter().any(|m| lower.contains(m)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn format_coding_client_restriction(
+    status: Option<reqwest::StatusCode>,
+    has_code_tag: bool,
+) -> String {
+    let reason_tag = match (status, has_code_tag) {
+        (Some(s), true) => format!("HTTP {} client_not_allowed", s.as_u16()),
+        (Some(s), false) => format!("HTTP {}", s.as_u16()),
+        (None, true) => "client_not_allowed".to_string(),
+        (None, false) => "coding CLI only".to_string(),
+    };
+    format!(
+        "Máy chủ / API gateway bạn đang dùng chỉ cho phép các công cụ coding CLI (như Codex, Claude Code, Cursor...) và từ chối ứng dụng desktop ({reason_tag}). LVZ không giả mạo danh tính hay header client để vượt chính sách máy chủ. Vui lòng mở Cài đặt AI và đổi Base URL cùng API key sang nhà cung cấp cho phép ứng dụng desktop gọi trực tiếp như: OpenAI chính chủ (https://api.openai.com/v1), OpenRouter (https://openrouter.ai/api/v1), Gemini tương thích OpenAI (https://generativelanguage.googleapis.com/v1beta/openai), hoặc Ollama cục bộ (http://localhost:11434/v1)."
+    )
+}
+
+fn extract_embedded_json_error(val: &Value) -> Option<String> {
+    let has_err = val.get("error").is_some_and(|e| !e.is_null())
+        || val
+            .get("response")
+            .and_then(|r| r.get("error"))
+            .is_some_and(|e| !e.is_null());
+    if !has_err {
+        return None;
+    }
+    let (code, err_type, msg) = extract_json_error_fields(val);
+    let raw = val.to_string();
+    if is_coding_client_restriction(code, err_type, msg, &raw) {
+        let has_code_tag = has_client_not_allowed_marker(code, err_type, msg, &raw);
+        return Some(format_coding_client_restriction(None, has_code_tag));
+    }
+    if !msg.is_empty() {
+        Some(msg.to_string())
+    } else {
+        Some(raw.chars().take(260).collect())
+    }
+}
+
+pub fn format_api_error(status: reqwest::StatusCode, body: &str) -> String {
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let (code, err_type, msg) = parsed
+        .as_ref()
+        .map(extract_json_error_fields)
+        .unwrap_or(("", "", ""));
+    let detail_owned = if !msg.is_empty() {
         msg.to_string()
     } else {
         body.trim().chars().take(260).collect()
     };
+    let detail = detail_owned.trim();
 
-    if code == "client_not_allowed" {
-        return format!(
-            "Máy chủ API từ chối ứng dụng chat bên thứ ba (HTTP 403 client_not_allowed). Hãy dùng API key/Base URL cho phép app desktop gọi trực tiếp (như OpenAI chính chủ, OpenRouter hoặc gateway đã bật quyền). Chi tiết: {detail}"
-        );
+    if is_coding_client_restriction(code, err_type, msg, body) {
+        let has_code_tag = has_client_not_allowed_marker(code, err_type, msg, body);
+        return format_coding_client_restriction(Some(status), has_code_tag);
+    }
+    if detail.is_empty() {
+        return match status.as_u16() {
+            401 => "API key không hợp lệ hoặc đã hết hạn (HTTP 401). Máy chủ không trả về chi tiết lỗi; hãy kiểm tra lại API key hoặc Base URL trong Cài đặt AI.".to_string(),
+            403 => "Không có quyền truy cập model/API (HTTP 403). Máy chủ từ chối yêu cầu mà không kèm nội dung chi tiết; hãy kiểm tra quyền API key hoặc cấu hình Base URL.".to_string(),
+            404 => "Không tìm thấy endpoint hoặc model này trên máy chủ (HTTP 404). Máy chủ không trả về nội dung chi tiết; hãy kiểm tra lại Base URL và tên model.".to_string(),
+            429 => "Vượt giới hạn tần suất hoặc hết quota API (HTTP 429). Máy chủ không trả về nội dung chi tiết; hãy thử lại sau hoặc kiểm tra hạn mức tài khoản.".to_string(),
+            502..=504 => format!(
+                "Gateway hoặc máy chủ upstream tạm thời không khả dụng (HTTP {status}, phản hồi rỗng). Vui lòng thử lại sau hoặc kiểm tra trạng thái dịch vụ/Base URL."
+            ),
+            _ => format!("Lỗi API HTTP {status} (máy chủ trả về phản hồi rỗng)."),
+        };
     }
     match status.as_u16() {
         401 => format!("API key không hợp lệ hoặc đã hết hạn (HTTP 401): {detail}"),
         403 => format!("Không có quyền truy cập model/API (HTTP 403): {detail}"),
         404 => format!("Không tìm thấy endpoint hoặc model này trên máy chủ (HTTP 404): {detail}"),
         429 => format!("Vượt giới hạn tần suất hoặc hết quota API (HTTP 429): {detail}"),
+        502..=504 => format!("Gateway hoặc máy chủ upstream tạm thời lỗi (HTTP {status}): {detail}"),
         _ => format!("Lỗi API HTTP {status}: {detail}"),
     }
 }
 
 pub fn parse_models_catalog(json_text: &str) -> Result<Vec<Value>, String> {
+    if json_text.trim().is_empty() {
+        return Err("Máy chủ trả về danh sách model rỗng (HTTP 200).".to_string());
+    }
     let v: Value = serde_json::from_str(json_text)
         .map_err(|e| format!("Danh sách model trả về không phải JSON hợp lệ: {e}"))?;
+    if v.get("data").is_none() && !v.is_array() {
+        if let Some(err_msg) = extract_embedded_json_error(&v) {
+            return Err(err_msg);
+        }
+    }
     let mut items = Vec::new();
     let mut seen = HashSet::new();
     let arr = v
@@ -325,15 +463,17 @@ fn process_responses_json_event(
             return Ok(true);
         }
         "response.failed" | "error" => {
-            let msg = val
-                .get("error")
-                .or_else(|| val.get("response").and_then(|r| r.get("error")))
-                .and_then(|e| e.get("message"))
-                .and_then(|m| m.as_str())
-                .unwrap_or("Yêu cầu OpenAI Responses thất bại.");
-            return Err(msg.to_string());
+            if let Some(err_msg) = extract_embedded_json_error(val) {
+                return Err(err_msg);
+            }
+            return Err("Yêu cầu OpenAI Responses thất bại.".to_string());
         }
         _ => {
+            if ev_type.is_empty() {
+                if let Some(err_msg) = extract_embedded_json_error(val) {
+                    return Err(err_msg);
+                }
+            }
             // Non-streaming full Response object without SSE `type` discriminator
             if val.get("output").is_some() || val.get("output_text").is_some() {
                 extract_completed_response(val, accum, on_delta);
@@ -423,12 +563,15 @@ fn process_chat_completions_json_event(
     val: &Value,
     accum: &mut ParsedResponseAccum,
     on_delta: &mut dyn FnMut(&str),
-) {
+) -> Result<(), String> {
+    if let Some(err_msg) = extract_embedded_json_error(val) {
+        return Err(err_msg);
+    }
     let Some(choices) = val.get("choices").and_then(|x| x.as_array()) else {
-        return;
+        return Ok(());
     };
     let Some(first) = choices.first() else {
-        return;
+        return Ok(());
     };
     if let Some(delta_txt) = first
         .get("delta")
@@ -451,6 +594,7 @@ fn process_chat_completions_json_event(
             }
         }
     }
+    Ok(())
 }
 
 struct SseParser {
@@ -495,6 +639,50 @@ impl SseParser {
             None
         }
     }
+}
+
+fn append_preview_snippet(preview: &mut String, chunk: &[u8], max_chars: usize) {
+    let current_chars = preview.chars().count();
+    if current_chars >= max_chars {
+        return;
+    }
+    let text = String::from_utf8_lossy(chunk);
+    for ch in text.chars().take(max_chars - current_chars) {
+        preview.push(ch);
+    }
+}
+
+fn finalize_http_200_accum(
+    accum: ParsedResponseAccum,
+    total_bytes: usize,
+    parsed_events: usize,
+    raw_preview: &str,
+    api_label: &str,
+) -> Result<ParsedResponseAccum, String> {
+    if accum.has_content() {
+        return Ok(accum);
+    }
+    let trimmed_preview = raw_preview.trim();
+    if total_bytes == 0 || trimmed_preview.is_empty() {
+        return Err(format!(
+            "Máy chủ {api_label} trả về HTTP 200 nhưng nội dung phản hồi rỗng."
+        ));
+    }
+    let snippet: String = trimmed_preview.chars().take(180).collect();
+    if parsed_events == 0 {
+        let lower = trimmed_preview.to_ascii_lowercase();
+        if lower.contains("<!doctype") || lower.contains("<html") {
+            return Err(format!(
+                "Máy chủ {api_label} trả về trang HTML thay vì dữ liệu AI (HTTP 200): {snippet}"
+            ));
+        }
+        return Err(format!(
+            "Phản hồi HTTP 200 từ {api_label} không phải luồng SSE hay JSON hợp lệ: {snippet}"
+        ));
+    }
+    Err(format!(
+        "Máy chủ {api_label} trả về HTTP 200 nhưng không có nội dung văn bản hay hình ảnh nào."
+    ))
 }
 
 async fn call_responses_api(
@@ -546,15 +734,22 @@ async fn call_responses_api(
             .text()
             .await
             .map_err(|e| format!("Lỗi đọc phản hồi JSON từ OpenAI: {e}"))?;
+        if body.trim().is_empty() {
+            return Err("Máy chủ OpenAI Responses trả về HTTP 200 nhưng nội dung JSON rỗng.".to_string());
+        }
         let val: Value = serde_json::from_str(&body)
             .map_err(|e| format!("Phản hồi JSON từ OpenAI không hợp lệ: {e}"))?;
         let mut accum = ParsedResponseAccum::default();
         process_responses_json_event(&val, &mut accum, &mut on_delta)?;
-        return Ok(accum);
+        return finalize_http_200_accum(accum, body.len(), 1, &body, "OpenAI Responses");
     }
 
     let mut sse = SseParser::new();
     let mut accum = ParsedResponseAccum::default();
+    let mut total_bytes: usize = 0;
+    let mut parsed_events: usize = 0;
+    let mut raw_preview = String::new();
+    let mut saw_done = false;
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -563,24 +758,35 @@ async fn call_responses_api(
         if cancel.load(Ordering::Acquire) {
             return Err("Đã hủy yêu cầu AI.".to_string());
         }
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        append_preview_snippet(&mut raw_preview, &chunk, 260);
         let done = sse.push_and_drain(&chunk, |data_str| {
             if let Ok(val) = serde_json::from_str::<Value>(data_str) {
+                parsed_events += 1;
                 return process_responses_json_event(&val, &mut accum, &mut on_delta);
             }
             Ok(false)
         })?;
         if done {
-            return Ok(accum);
+            saw_done = true;
+            break;
         }
     }
-    if accum.text.is_empty() {
+    if !saw_done && !accum.has_content() {
         if let Some(raw_json) = sse.is_plain_json() {
             if let Ok(val) = serde_json::from_str::<Value>(&raw_json) {
+                parsed_events += 1;
                 process_responses_json_event(&val, &mut accum, &mut on_delta)?;
             }
         }
     }
-    Ok(accum)
+    finalize_http_200_accum(
+        accum,
+        total_bytes,
+        parsed_events,
+        &raw_preview,
+        "OpenAI Responses",
+    )
 }
 
 async fn call_chat_completions_api(
@@ -631,15 +837,22 @@ async fn call_chat_completions_api(
             .text()
             .await
             .map_err(|e| format!("Lỗi đọc phản hồi JSON: {e}"))?;
+        if body.trim().is_empty() {
+            return Err("Máy chủ Chat Completions trả về HTTP 200 nhưng nội dung JSON rỗng.".to_string());
+        }
         let val: Value = serde_json::from_str(&body)
             .map_err(|e| format!("Phản hồi JSON không hợp lệ: {e}"))?;
         let mut accum = ParsedResponseAccum::default();
-        process_chat_completions_json_event(&val, &mut accum, &mut on_delta);
-        return Ok(accum);
+        process_chat_completions_json_event(&val, &mut accum, &mut on_delta)?;
+        return finalize_http_200_accum(accum, body.len(), 1, &body, "Chat Completions");
     }
 
     let mut sse = SseParser::new();
     let mut accum = ParsedResponseAccum::default();
+    let mut total_bytes: usize = 0;
+    let mut parsed_events: usize = 0;
+    let mut raw_preview = String::new();
+    let mut saw_done = false;
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -648,24 +861,35 @@ async fn call_chat_completions_api(
         if cancel.load(Ordering::Acquire) {
             return Err("Đã hủy yêu cầu AI.".to_string());
         }
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        append_preview_snippet(&mut raw_preview, &chunk, 260);
         let done = sse.push_and_drain(&chunk, |data_str| {
             if let Ok(val) = serde_json::from_str::<Value>(data_str) {
-                process_chat_completions_json_event(&val, &mut accum, &mut on_delta);
+                parsed_events += 1;
+                process_chat_completions_json_event(&val, &mut accum, &mut on_delta)?;
             }
             Ok(false)
         })?;
         if done {
-            return Ok(accum);
+            saw_done = true;
+            break;
         }
     }
-    if accum.text.is_empty() {
+    if !saw_done && !accum.has_content() {
         if let Some(raw_json) = sse.is_plain_json() {
             if let Ok(val) = serde_json::from_str::<Value>(&raw_json) {
-                process_chat_completions_json_event(&val, &mut accum, &mut on_delta);
+                parsed_events += 1;
+                process_chat_completions_json_event(&val, &mut accum, &mut on_delta)?;
             }
         }
     }
-    Ok(accum)
+    finalize_http_200_accum(
+        accum,
+        total_bytes,
+        parsed_events,
+        &raw_preview,
+        "Chat Completions",
+    )
 }
 
 async fn call_images_generations_api(
@@ -703,6 +927,9 @@ async fn call_images_generations_api(
         .text()
         .await
         .map_err(|e| format!("Lỗi đọc kết quả tạo ảnh: {e}"))?;
+    if body.trim().is_empty() {
+        return Err("Images API trả về HTTP 200 nhưng nội dung phản hồi rỗng.".to_string());
+    }
     let val: Value =
         serde_json::from_str(&body).map_err(|e| format!("Phản hồi Images API lỗi: {e}"))?;
     let first = val
@@ -1008,7 +1235,7 @@ async fn execute_run_task(
                 }
                 Err(e) => {
                     // If server rejects Responses `image_generation` tool due to model/tool support, try /images/generations fallback unless forbidden.
-                    if e.contains("client_not_allowed") || e.contains("401") {
+                    if e.contains("client_not_allowed") || e.contains("coding CLI") || e.contains("401") {
                         emit_event(
                             &tx,
                             json!({ "type": "task_error", "req_id": req_id, "error": e }),
@@ -1586,12 +1813,101 @@ mod tests {
         assert_eq!(accum.image_b64.as_deref(), Some("QUFB"));
     }
 
+    fn assert_clean_coding_client_guidance(msg: &str) {
+        assert!(msg.contains("coding CLI"));
+        assert!(msg.contains("Codex"));
+        assert!(msg.contains("Claude Code"));
+        assert!(msg.contains("Cursor"));
+        assert!(msg.contains("không giả mạo"));
+        assert!(msg.contains("Cài đặt AI"));
+        assert!(msg.contains("https://api.openai.com/v1"));
+        assert!(msg.contains("https://openrouter.ai/api/v1"));
+        assert!(msg.contains("Gemini"));
+        assert!(msg.contains("Ollama"));
+        assert!(
+            !msg.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "Expected no raw Chinese characters in formatted error, got: {msg}"
+        );
+    }
+
     #[test]
     fn format_api_error_surfaces_client_not_allowed_clearly() {
         let body = r#"{"error":{"code":"client_not_allowed","message":"Only coding clients supported","type":"permission_error"}}"#;
         let msg = format_api_error(reqwest::StatusCode::FORBIDDEN, body);
         assert!(msg.contains("403 client_not_allowed"));
-        assert!(msg.contains("Only coding clients supported"));
+        assert_clean_coding_client_guidance(&msg);
+    }
+
+    #[test]
+    fn format_api_error_handles_chinese_coding_client_json_variants_without_noise() {
+        let with_code = r#"{"error":{"code":"client_not_allowed","message":"仅支持编程客户端（Codex / Claude Code）"}}"#;
+        let msg_with_code = format_api_error(reqwest::StatusCode::FORBIDDEN, with_code);
+        assert!(msg_with_code.contains("403 client_not_allowed"));
+        assert!(!msg_with_code.contains("仅支持编程客户端"));
+        assert_clean_coding_client_guidance(&msg_with_code);
+
+        let without_code = r#"{"error":{"message":"仅支持编程客户端","type":"permission_error"}}"#;
+        let msg_without_code = format_api_error(reqwest::StatusCode::FORBIDDEN, without_code);
+        assert!(msg_without_code.contains("HTTP 403"));
+        assert!(!msg_without_code.contains("仅支持编程客户端"));
+        assert_clean_coding_client_guidance(&msg_without_code);
+
+        let escaped_json = r#"{"error":{"message":"\u4ec5\u652f\u6301\u7f16\u7a0b\u5ba2\u6237\u7aef"}}"#;
+        let msg_escaped = format_api_error(reqwest::StatusCode::FORBIDDEN, escaped_json);
+        assert!(msg_escaped.contains("HTTP 403"));
+        assert_clean_coding_client_guidance(&msg_escaped);
+    }
+
+    #[test]
+    fn format_api_error_handles_raw_non_json_coding_client_messages() {
+        let raw_cn = "仅支持编程客户端，请使用 Codex 或 Claude Code";
+        let msg_cn = format_api_error(reqwest::StatusCode::FORBIDDEN, raw_cn);
+        assert!(msg_cn.contains("HTTP 403"));
+        assert_clean_coding_client_guidance(&msg_cn);
+
+        let raw_en = "403 Forbidden: Only coding clients supported";
+        let msg_en = format_api_error(reqwest::StatusCode::FORBIDDEN, raw_en);
+        assert!(msg_en.contains("HTTP 403"));
+        assert_clean_coding_client_guidance(&msg_en);
+
+        let raw_code = "Gateway rejected request: client_not_allowed";
+        let msg_code = format_api_error(reqwest::StatusCode::FORBIDDEN, raw_code);
+        assert!(msg_code.contains("403 client_not_allowed"));
+        assert_clean_coding_client_guidance(&msg_code);
+    }
+
+    #[test]
+    fn format_api_error_keeps_standard_http_errors_intact() {
+        let auth_body = r#"{"error":{"code":"invalid_api_key","message":"Incorrect API key provided"}}"#;
+        let auth_msg = format_api_error(reqwest::StatusCode::UNAUTHORIZED, auth_body);
+        assert!(auth_msg.contains("HTTP 401"));
+        assert!(auth_msg.contains("Incorrect API key provided"));
+        assert!(!auth_msg.contains("coding CLI"));
+
+        let rate_body = r#"{"error":{"code":"rate_limit_exceeded","message":"Too many requests"}}"#;
+        let rate_msg = format_api_error(reqwest::StatusCode::TOO_MANY_REQUESTS, rate_body);
+        assert!(rate_msg.contains("HTTP 429"));
+        assert!(rate_msg.contains("Too many requests"));
+    }
+
+    #[test]
+    fn embedded_sse_and_chat_errors_translate_coding_client_restriction() {
+        let sse_err: Value = serde_json::from_str(
+            r#"{"type":"error","error":{"code":"client_not_allowed","message":"仅支持编程客户端"}}"#,
+        )
+        .unwrap();
+        let mut accum = ParsedResponseAccum::default();
+        let err = process_responses_json_event(&sse_err, &mut accum, &mut |_| {}).unwrap_err();
+        assert!(err.contains("client_not_allowed"));
+        assert_clean_coding_client_guidance(&err);
+
+        let chat_err: Value = serde_json::from_str(
+            r#"{"error":{"message":"仅支持编程客户端"}}"#,
+        )
+        .unwrap();
+        let err_chat =
+            process_chat_completions_json_event(&chat_err, &mut accum, &mut |_| {}).unwrap_err();
+        assert_clean_coding_client_guidance(&err_chat);
     }
 
     #[test]
@@ -1608,5 +1924,179 @@ mod tests {
         assert_eq!(models.len(), 2);
         assert_eq!(models[0]["id"], "gpt-4.1");
         assert_eq!(models[1]["id"], "gpt-6.1-sol");
+    }
+
+    #[test]
+    fn format_api_error_handles_empty_bodies_without_dangling_colon() {
+        let cases = [
+            (reqwest::StatusCode::BAD_GATEWAY, "", "502"),
+            (reqwest::StatusCode::SERVICE_UNAVAILABLE, "   \r\n\t ", "503"),
+            (reqwest::StatusCode::GATEWAY_TIMEOUT, "", "504"),
+            (reqwest::StatusCode::NOT_FOUND, "", "404"),
+            (reqwest::StatusCode::FORBIDDEN, "   ", "403"),
+            (reqwest::StatusCode::UNAUTHORIZED, "", "401"),
+            (reqwest::StatusCode::TOO_MANY_REQUESTS, "\n", "429"),
+        ];
+        for (status, body, expected_code) in cases {
+            let msg = format_api_error(status, body);
+            assert!(
+                msg.contains(expected_code),
+                "Expected status {expected_code} in message, got: {msg}"
+            );
+            assert!(
+                !msg.trim_end().ends_with(':') && !msg.contains(": "),
+                "Expected no dangling colon in empty-body error for {expected_code}, got: {msg}"
+            );
+        }
+    }
+
+    fn build_test_http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("test reqwest client")
+    }
+
+    async fn spawn_mock_http_server(raw_response: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("mock addr");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(raw_response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("http://127.0.0.1:{}/v1", addr.port())
+    }
+
+    fn test_runtime_config(base_url: String) -> AiRuntimeConfig {
+        AiRuntimeConfig {
+            base_url,
+            api_key: "test-key".to_string(),
+            model: "gpt-4.1".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn http_200_empty_and_non_sse_bodies_return_errors() {
+        let http = build_test_http_client();
+        let cancel = AtomicBool::new(false);
+
+        let responses_cases = [
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "rỗng",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body>502 Bad Gateway</body></html>",
+                "HTML",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nupstream gateway error without sse",
+                "không phải luồng SSE hay JSON hợp lệ",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: [DONE]\n\n",
+                "không phải luồng SSE hay JSON hợp lệ",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                "không có nội dung",
+            ),
+        ];
+
+        for (raw, expected_substr) in responses_cases {
+            let base = spawn_mock_http_server(raw).await;
+            let cfg = test_runtime_config(base);
+            let err = call_responses_api(
+                &http,
+                &cfg,
+                "sys",
+                vec![json!({"role": "user", "content": [{"type": "input_text", "text": "hi"}]})],
+                Vec::new(),
+                &cancel,
+                |_| {},
+            )
+            .await
+            .err()
+            .expect("responses API should reject empty/non-SSE HTTP 200");
+            assert!(
+                err.contains("HTTP 200") && err.contains(expected_substr),
+                "Unexpected responses HTTP 200 error (expected '{expected_substr}'): {err}"
+            );
+        }
+
+        let chat_cases = [
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "rỗng",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<!DOCTYPE html><html><body>Gateway</body></html>",
+                "HTML",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: [DONE]\n\n",
+                "không phải luồng SSE hay JSON hợp lệ",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                "không có nội dung",
+            ),
+        ];
+
+        for (raw, expected_substr) in chat_cases {
+            let base = spawn_mock_http_server(raw).await;
+            let cfg = test_runtime_config(base);
+            let err = call_chat_completions_api(
+                &http,
+                &cfg,
+                "sys",
+                vec![json!({"role": "user", "content": "hi"})],
+                &cancel,
+                |_| {},
+            )
+            .await
+            .err()
+            .expect("chat completions API should reject empty/non-SSE HTTP 200");
+            assert!(
+                err.contains("HTTP 200") && err.contains(expected_substr),
+                "Unexpected chat HTTP 200 error (expected '{expected_substr}'): {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_200_valid_image_only_responses_are_preserved() {
+        let http = build_test_http_client();
+        let cancel = AtomicBool::new(false);
+        let raw_sse = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"image_generation_call\",\"result\":\"QUFB\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let base = spawn_mock_http_server(raw_sse).await;
+        let cfg = test_runtime_config(base);
+        let acc = call_responses_api(
+            &http,
+            &cfg,
+            "sys",
+            vec![json!({"role": "user", "content": [{"type": "input_text", "text": "draw"}]})],
+            Vec::new(),
+            &cancel,
+            |_| {},
+        )
+        .await
+        .expect("image-only response should succeed");
+        assert_eq!(acc.image_b64.as_deref(), Some("QUFB"));
+        assert!(acc.text.is_empty());
     }
 }

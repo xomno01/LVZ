@@ -273,6 +273,7 @@ pub struct DbRepairStats {
 }
 
 const DPAPI_KV_PREFIX: &str = "dpapi:";
+pub const KV_PIN_LOCK: &str = "pin_lock_dpapi_v1";
 const REPAIR_SCHEMA_VERSION_KEY: &str = "repair_schema_version";
 const CURRENT_REPAIR_SCHEMA_VERSION: &str = "2";
 
@@ -454,6 +455,17 @@ impl Storage {
     }
 
     #[cfg(test)]
+    pub fn open_at(db_path: &Path) -> Result<Self, String> {
+        let conn = Connection::open(db_path).map_err(|e| format!("open sqlite: {e}"))?;
+        let s = Self {
+            conn,
+            read_only: false,
+        };
+        s.init_schema()?;
+        Ok(s)
+    }
+
+    #[cfg(test)]
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| format!("open memory sqlite: {e}"))?;
         let s = Self {
@@ -618,6 +630,18 @@ impl Storage {
         Ok(())
     }
 
+    pub fn get_pin_record_raw(&self) -> Option<String> {
+        self.get_kv(KV_PIN_LOCK)
+    }
+
+    pub fn set_pin_record_raw(&self, val: &str) -> Result<(), String> {
+        self.set_kv(KV_PIN_LOCK, val)
+    }
+
+    pub fn clear_pin_record(&self) -> Result<(), String> {
+        self.remove_kv(KV_PIN_LOCK)
+    }
+
     pub fn get_queue_last_id(&self, queue_key: &str) -> Option<String> {
         self.get_kv(&format!("ws_last_{queue_key}"))
             .filter(|s| !s.is_empty())
@@ -664,7 +688,7 @@ impl Storage {
             "DELETE FROM messages;
              DELETE FROM conversations;
              DELETE FROM user_profiles;
-             DELETE FROM kv WHERE k IN ('zpw_sek', 'uid', 'display_name', 'self_avatar_url', 'send2me_id') OR k LIKE 'ws_last_%' OR k LIKE 'ws_pre_%';",
+             DELETE FROM kv WHERE k IN ('zpw_sek', 'uid', 'display_name', 'self_avatar_url', 'send2me_id', 'pin_lock_dpapi_v1') OR k LIKE 'ws_last_%' OR k LIKE 'ws_pre_%';",
         )
         .map_err(|e| format!("clear_account_data: {e}"))?;
         tx.commit().map_err(|e| format!("commit clear_acct: {e}"))?;
@@ -3964,6 +3988,8 @@ mod tests {
         st.set_kv("imei", "device-imei-uuid").unwrap();
         st.set_kv("zpw_sek", "secret-cookie").unwrap();
         st.set_kv("uid", "1001").unwrap();
+        st.set_pin_record_raw("sealed-pin-blob").unwrap();
+        assert_eq!(st.get_pin_record_raw().as_deref(), Some("sealed-pin-blob"));
         st.record_queue_cursor("510_1", "999").unwrap();
         st.upsert_user_profiles(&[("1001".to_string(), "Alice".to_string(), "".to_string())])
             .unwrap();
@@ -3989,6 +4015,7 @@ mod tests {
         assert_eq!(st.get_kv("imei").as_deref(), Some("device-imei-uuid"));
         assert_eq!(st.get_kv("zpw_sek"), None);
         assert_eq!(st.get_kv("uid"), None);
+        assert_eq!(st.get_pin_record_raw(), None);
         assert_eq!(st.get_queue_last_id("510_1"), None);
         assert!(st.load_conversations().unwrap().is_empty());
         assert_eq!(st.total_message_count(), 0);
