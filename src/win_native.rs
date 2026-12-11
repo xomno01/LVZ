@@ -12,7 +12,7 @@ use image::{ImageFormat, RgbaImage};
 use std::ffi::{c_void, OsString};
 use std::io::Cursor;
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1145,6 +1145,65 @@ pub fn save_image_png_dialog(
         .save_with_format(&path, ImageFormat::Png)
         .map_err(|e| format!("Lưu tệp PNG thất bại: {e}"))?;
     Ok(Some(path))
+}
+
+pub fn save_file_copy_dialog(default_name: &str, src_path: &Path) -> Result<Option<PathBuf>, String> {
+    if !src_path.is_file() {
+        return Err(format!("Không tìm thấy tệp nguồn: {}", src_path.display()));
+    }
+    let Some(_flight) = DialogFlightGuard::try_acquire() else {
+        return Ok(None);
+    };
+    let ext = Path::new(default_name)
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("txt")
+        .to_ascii_lowercase();
+    let base_name = Path::new(default_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("lvz_output.txt")
+        .to_string();
+    let filters = vec![
+        (format!("Tệp *.{ext}"), format!("*.{ext}")),
+        ("Tất cả tệp (*.*)".to_string(), "*.*".to_string()),
+    ];
+    let chosen = match run_com_file_dialog_sta(
+        true,
+        "Lưu tệp từ Trợ lý AI LVZ".to_string(),
+        filters,
+        Some(base_name),
+        Some(ext),
+    ) {
+        ComDialogOutcome::Selected(path) => Some(path),
+        ComDialogOutcome::Cancelled | ComDialogOutcome::ComUnavailable => None,
+    };
+    let Some(dst) = chosen else {
+        return Ok(None);
+    };
+    std::fs::copy(src_path, &dst).map_err(|e| format!("Lưu tệp thất bại: {e}"))?;
+    Ok(Some(dst))
+}
+
+pub fn pick_ai_document_or_image_file() -> Option<PathBuf> {
+    pick_file_dialog(
+        "Chọn tài liệu, PDF hoặc hình ảnh cho AI",
+        &[
+            (
+                "Tài liệu & Ảnh (*.pdf;*.docx;*.xlsx;*.pptx;*.txt;*.md;*.csv;*.json;*.png;*.jpg)",
+                "*.pdf;*.docx;*.xlsx;*.pptx;*.txt;*.md;*.csv;*.json;*.png;*.jpg;*.jpeg;*.webp",
+            ),
+            ("Tất cả tệp (*.*)", "*.*"),
+        ],
+    )
+}
+
+pub fn pick_ai_addon_exe_file() -> Option<PathBuf> {
+    pick_file_dialog(
+        "Chọn tệp gói mở rộng LVZ-AI.exe",
+        &[("LVZ AI Addon (LVZ-AI*.exe)", "LVZ-AI*.exe;*.exe")],
+    )
 }
 
 /// Encrypts `plain` bytes scoped to the current Windows user via Win32 DPAPI (`CryptProtectData`).

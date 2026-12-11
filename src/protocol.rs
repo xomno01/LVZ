@@ -9,6 +9,11 @@
 //!   quote/reply, reaction, undo/recall, typing, and seen status
 //! - WebSocket realtime + `qCmds` & `ctrl_qCmds` offline queue pull + OS notification events
 
+use crate::ai_bridge::{
+    build_configure_rpc, discover_latest_ai_addon, download_and_install_ai_addon,
+    find_adjacent_ai_addon_exe, format_zalo_messages_for_ai, load_ai_settings, locate_ai_addon_exe,
+    save_ai_settings, AiBridge, AiBridgeEvent,
+};
 use crate::call_bridge::{
     build_init_payload, build_make_call_payload, build_voicecall_signal_request,
     prepare_voip_control_payload, ActiveCallTracker, CallBridge, CallBridgeEvent, CallPartner,
@@ -32,8 +37,9 @@ use crate::mobile_sync::{
     ZNoiseMap,
 };
 use crate::models::{
-    AppEvent, AuthPhase, ChatMessage, ConvMediaKind, Conversation,
-    GroupMemberItem, PhoneLookupUser, QrData, SessionInfo, StickerItem, UiCommand, WsStatus,
+    AiAddonAssetInfo, AiAddonSettings, AiChatMode, AiFileAction, AiMessageRecord, AppEvent,
+    AuthPhase, ChatMessage, ConvMediaKind, Conversation, GroupMemberItem, PhoneLookupUser, QrData,
+    SessionInfo, StickerItem, UiCommand, WsStatus,
 };
 use crate::storage::{canonical_conv_id, compare_zalo_msg_id, Storage};
 use crate::url_guard::{is_blocked_ssrf_ip, is_safe_http_url};
@@ -1707,6 +1713,15 @@ struct WorkerCtx {
     update_check_inflight: Arc<AtomicBool>,
     update_download_inflight: Arc<AtomicBool>,
     update_download_cancel: Option<Arc<AtomicBool>>,
+    ai_bridge: AiBridge,
+    ai_settings: AiAddonSettings,
+    ai_addon_exe: Option<PathBuf>,
+    ai_addon_asset: Option<AiAddonAssetInfo>,
+    ai_addon_check_inflight: Arc<AtomicBool>,
+    ai_addon_dl_inflight: Arc<AtomicBool>,
+    ai_addon_dl_cancel: Option<Arc<AtomicBool>>,
+    ai_active_streaming: HashMap<u64, AiMessageRecord>,
+    ai_model_req_id: u64,
 }
 
 struct AtomicResetGuard(Arc<AtomicBool>);
@@ -1839,6 +1854,118 @@ impl WorkerCtx {
         if let Some(flag) = &self.update_download_cancel {
             flag.store(true, Ordering::Release);
         }
+    }
+
+    fn cancel_ai_addon_download(&self) {
+        if let Some(flag) = &self.ai_addon_dl_cancel {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn sync_ai_settings_persisted(&self) {
+        let _ = save_ai_settings(&self.ai_settings);
+        if let Ok(st) = self.storage.lock() {
+            let _ = st.set_kv("ai_api_key", &self.ai_settings.api_key);
+        }
+    }
+
+    fn spawn_ai_addon_check(
+        &self,
+        internal_tx: &mpsc::UnboundedSender<InternalMsg>,
+        manual: bool,
+    ) {
+        if self
+            .ai_addon_check_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard_flag = Arc::clone(&self.ai_addon_check_inflight);
+        let http = self.update_http_api.clone();
+        let itx = internal_tx.clone();
+        tokio::spawn(async move {
+            let _guard = AtomicResetGuard(guard_flag);
+            let result = discover_latest_ai_addon(&http).await;
+            let _ = itx.send(InternalMsg::AiAddonDiscovered { result, manual });
+        });
+    }
+
+    fn spawn_ai_addon_download(
+        &mut self,
+        asset_opt: Option<AiAddonAssetInfo>,
+        internal_tx: &mpsc::UnboundedSender<InternalMsg>,
+    ) {
+        if self
+            .ai_addon_dl_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard_flag = Arc::clone(&self.ai_addon_dl_inflight);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.ai_addon_dl_cancel = Some(Arc::clone(&cancel_flag));
+        let http_api = self.update_http_api.clone();
+        let http_dl = self.update_http_dl.clone();
+        let itx = internal_tx.clone();
+        let event_tx = self.event_tx.clone();
+        let repaint = Arc::clone(&self.repaint);
+        let fallback_asset = self.ai_addon_asset.clone();
+
+        tokio::spawn(async move {
+            let _guard = AtomicResetGuard(guard_flag);
+            let resolved = match asset_opt.or(fallback_asset) {
+                Some(a) => Ok(a),
+                None => match discover_latest_ai_addon(&http_api).await {
+                    Ok(Some(a)) => Ok(a),
+                    Ok(None) => Err(
+                        "Bản phát hành GitHub hiện tại chưa đính kèm gói LVZ-AI-*-x64.exe."
+                            .to_string(),
+                    ),
+                    Err(e) => Err(e),
+                },
+            };
+            let asset = match resolved {
+                Ok(a) => a,
+                Err(error) => {
+                    let _ = event_tx.send(AppEvent::AiAddonDownloadFailed { error });
+                    (repaint)();
+                    return;
+                }
+            };
+
+            let _ = event_tx.send(AppEvent::AiAddonDownloadProgress {
+                downloaded: 0,
+                total: asset.asset_size,
+            });
+            (repaint)();
+
+            let ptx = event_tx.clone();
+            let prepaint = Arc::clone(&repaint);
+            let res = download_and_install_ai_addon(&http_dl, &asset, &cancel_flag, move |d, t| {
+                let _ = ptx.send(AppEvent::AiAddonDownloadProgress {
+                    downloaded: d,
+                    total: t,
+                });
+                (prepaint)();
+            })
+            .await;
+
+            match res {
+                Ok((addon_path, sha256_verified)) => {
+                    let _ = itx.send(InternalMsg::AiAddonInstalledReady {
+                        addon_path,
+                        version: asset.version,
+                        sha256_verified,
+                    });
+                }
+                Err(error) => {
+                    let _ = event_tx.send(AppEvent::AiAddonDownloadFailed { error });
+                    (repaint)();
+                }
+            }
+        });
     }
 
     fn spawn_update_check(&self, manual: bool) {
@@ -2096,6 +2223,19 @@ async fn worker_main(
 
     let (call_ev_tx, mut call_ev_rx) = mpsc::unbounded_channel::<CallBridgeEvent>();
     let call_bridge = CallBridge::new(call_ev_tx);
+    let (ai_ev_tx, mut ai_ev_rx) = mpsc::unbounded_channel::<AiBridgeEvent>();
+    let ai_bridge = AiBridge::new(ai_ev_tx);
+    let mut ai_settings = load_ai_settings();
+    if ai_settings.api_key.trim().is_empty() {
+        if let Some(saved_ai_key) = storage.get_kv("ai_api_key") {
+            if !saved_ai_key.trim().is_empty() {
+                ai_settings.api_key = saved_ai_key;
+            }
+        }
+    }
+    let ai_addon_exe = locate_ai_addon_exe(&ai_settings);
+    let ai_adjacent_path = find_adjacent_ai_addon_exe();
+    let ai_boot_history = storage.load_ai_messages(100).unwrap_or_default();
     let (call_signal_tx, mut call_signal_rx) = mpsc::unbounded_channel::<VoiceCallSignalJob>();
     tokio::spawn(async move {
         while let Some(job) = call_signal_rx.recv().await {
@@ -2151,7 +2291,24 @@ async fn worker_main(
         update_check_inflight: Arc::new(AtomicBool::new(false)),
         update_download_inflight: Arc::new(AtomicBool::new(false)),
         update_download_cancel: None,
+        ai_bridge,
+        ai_settings: ai_settings.clone(),
+        ai_addon_exe: ai_addon_exe.clone(),
+        ai_addon_asset: None,
+        ai_addon_check_inflight: Arc::new(AtomicBool::new(false)),
+        ai_addon_dl_inflight: Arc::new(AtomicBool::new(false)),
+        ai_addon_dl_cancel: None,
+        ai_active_streaming: HashMap::new(),
+        ai_model_req_id: 0,
     };
+
+    ctx.emit(AppEvent::AiRuntimeBooted {
+        addon_installed: ai_addon_exe.is_some(),
+        addon_path: ai_addon_exe,
+        adjacent_path: ai_adjacent_path,
+        settings: Box::new(ai_settings),
+        history: ai_boot_history,
+    });
 
     ctx.log(format!(
         "[BOOT] LVZ initialized (imei={}, call_available={})",
@@ -2190,6 +2347,7 @@ async fn worker_main(
     }
 
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<InternalMsg>();
+    ctx.spawn_ai_addon_check(&internal_tx, false);
 
     if let Some(sek) = saved_sek {
         attempt_saved_session_login(&mut ctx, &sek, &internal_tx, 0).await;
@@ -2779,6 +2937,103 @@ async fn worker_main(
                     UiCommand::CancelUpdateDownload => {
                         ctx.cancel_update_download();
                     }
+                    UiCommand::CheckAiAddonRelease { manual } => {
+                        ctx.spawn_ai_addon_check(&internal_tx, manual);
+                    }
+                    UiCommand::InstallAiAddonFromGitHub { asset } => {
+                        ctx.spawn_ai_addon_download(asset.map(|b| *b), &internal_tx);
+                    }
+                    UiCommand::CancelAiAddonDownload => {
+                        ctx.cancel_ai_addon_download();
+                    }
+                    UiCommand::UseLocalAiAddonPath { path } => {
+                        handle_use_local_ai_addon(&mut ctx, path);
+                    }
+                    UiCommand::DismissAiOptionalPrompt => {
+                        ctx.ai_settings.prompt_dismissed = true;
+                        ctx.sync_ai_settings_persisted();
+                    }
+                    UiCommand::SetAiAddonEnabled { enabled } => {
+                        ctx.ai_settings.enabled = enabled;
+                        ctx.sync_ai_settings_persisted();
+                        if !enabled {
+                            ctx.ai_bridge.shutdown_async().await;
+                        } else if let Some(exe) = ctx.ai_addon_exe.clone() {
+                            if !ctx.ai_settings.api_key.trim().is_empty() {
+                                let _ = ctx.ai_bridge.ensure_started(&exe, &ctx.ai_settings);
+                            }
+                        }
+                    }
+                    UiCommand::SaveAiSettings { settings } => {
+                        handle_save_ai_settings(&mut ctx, *settings).await;
+                    }
+                    UiCommand::FetchAiModels => {
+                        handle_fetch_ai_models(&mut ctx);
+                    }
+                    UiCommand::SendAiTask {
+                        req_id,
+                        mode,
+                        prompt,
+                        attachment_path,
+                        attachment_name,
+                        target_lang,
+                        export_format,
+                        export_filename,
+                        zalo_conv_id,
+                        zalo_conv_title,
+                    } => {
+                        handle_send_ai_task(
+                            &mut ctx,
+                            AiTaskLaunch {
+                                req_id,
+                                mode,
+                                prompt,
+                                attachment_path,
+                                attachment_name,
+                                target_lang,
+                                export_format,
+                                export_filename,
+                                zalo_conv_id,
+                                zalo_conv_title,
+                            },
+                        );
+                    }
+                    UiCommand::AiAnalyzeRemoteZaloFile {
+                        req_id,
+                        url,
+                        filename,
+                        action,
+                        target_lang,
+                    } => {
+                        handle_ai_remote_zalo_file(
+                            &mut ctx,
+                            &internal_tx,
+                            req_id,
+                            url,
+                            filename,
+                            action,
+                            target_lang,
+                        );
+                    }
+                    UiCommand::CancelAiTask { req_id } => {
+                        let _ = ctx.ai_bridge.send_rpc(&json!({
+                            "cmd": "cancel_task",
+                            "req_id": req_id,
+                        }));
+                        if ctx.ai_active_streaming.remove(&req_id).is_some() {
+                            ctx.emit(AppEvent::AiTaskFailed {
+                                req_id,
+                                error: "Đã dừng tác vụ AI theo yêu cầu.".to_string(),
+                            });
+                        }
+                    }
+                    UiCommand::ClearAiHistory => {
+                        ctx.ai_active_streaming.clear();
+                        if let Ok(st) = ctx.storage.lock() {
+                            let _ = st.clear_ai_messages();
+                        }
+                        ctx.emit(AppEvent::AiHistoryCleared);
+                    }
                     UiCommand::Shutdown => {
                         handle_end_call(&mut ctx, &internal_tx, true).await;
                         ctx.active_call.clear();
@@ -2787,6 +3042,8 @@ async fn worker_main(
                         ctx.cancel_ws();
                         ctx.cancel_active_mobile_sync_flag();
                         ctx.cancel_update_download();
+                        ctx.cancel_ai_addon_download();
+                        ctx.ai_bridge.shutdown_async().await;
                         ctx.call_bridge.shutdown_async().await;
                         break;
                     }
@@ -2822,6 +3079,9 @@ async fn worker_main(
             }
             Some(call_ev) = call_ev_rx.recv() => {
                 handle_call_bridge_event(&mut ctx, &internal_tx, call_ev);
+            }
+            Some(ai_ev) = ai_ev_rx.recv() => {
+                handle_ai_bridge_event(&mut ctx, ai_ev);
             }
             Some(imsg) = internal_rx.recv() => {
                 match imsg {
@@ -3043,13 +3303,540 @@ async fn worker_main(
                                 .clear_if_matching(command, call_id.as_ref());
                         }
                     }
+                    InternalMsg::AiAddonDiscovered { result, manual } => {
+                        match result {
+                            Ok(asset) => {
+                                ctx.ai_addon_asset = asset.clone();
+                                ctx.emit(AppEvent::AiAddonAssetDiscovered {
+                                    asset: asset.map(Box::new),
+                                    manual,
+                                });
+                            }
+                            Err(err) => {
+                                if manual {
+                                    ctx.emit(AppEvent::ToastNotice {
+                                        message: format!("Không kiểm tra được gói LVZ-AI trên GitHub: {err}"),
+                                        is_error: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    InternalMsg::AiAddonInstalledReady {
+                        addon_path,
+                        version,
+                        sha256_verified,
+                    } => {
+                        ctx.ai_settings.enabled = true;
+                        ctx.ai_settings.installed_version = version.clone();
+                        ctx.sync_ai_settings_persisted();
+                        ctx.ai_addon_exe = Some(addon_path.clone());
+                        ctx.emit(AppEvent::AiAddonInstalled {
+                            addon_path,
+                            version,
+                            sha256_verified,
+                        });
+                    }
+                    InternalMsg::AiRemoteFileReady {
+                        req_id,
+                        path,
+                        filename,
+                        action,
+                        target_lang,
+                    } => {
+                        let (mode, default_prompt) = match action {
+                            AiFileAction::Summarize => (
+                                AiChatMode::ReadFile,
+                                format!("Đọc và tóm tắt nội dung chính của tệp \"{filename}\" bằng Tiếng Việt."),
+                            ),
+                            AiFileAction::Translate => (
+                                AiChatMode::TranslateFile,
+                                format!("Dịch chi tiết tệp \"{filename}\" sang {target_lang}, giữ nguyên bố cục."),
+                            ),
+                        };
+                        handle_send_ai_task(
+                            &mut ctx,
+                            AiTaskLaunch {
+                                req_id,
+                                mode,
+                                prompt: default_prompt,
+                                attachment_path: Some(path),
+                                attachment_name: filename,
+                                target_lang,
+                                export_format: None,
+                                export_filename: None,
+                                zalo_conv_id: None,
+                                zalo_conv_title: String::new(),
+                            },
+                        );
+                    }
                 }
             }
             else => break,
         }
     }
     ctx.active_call.clear();
+    ctx.ai_bridge.shutdown_async().await;
     ctx.call_bridge.shutdown_async().await;
+}
+
+struct AiTaskLaunch {
+    req_id: u64,
+    mode: AiChatMode,
+    prompt: String,
+    attachment_path: Option<PathBuf>,
+    attachment_name: String,
+    target_lang: String,
+    export_format: Option<String>,
+    export_filename: Option<String>,
+    zalo_conv_id: Option<String>,
+    zalo_conv_title: String,
+}
+
+fn ensure_ai_ready_for_request(ctx: &mut WorkerCtx) -> Result<(), String> {
+    if !ctx.ai_settings.enabled {
+        return Err("Trợ lý AI đang tắt. Hãy bật lại trong Cài đặt AI để sử dụng.".to_string());
+    }
+    let Some(addon_exe) = ctx.ai_addon_exe.clone() else {
+        return Err(
+            "Gói mở rộng LVZ-AI.exe chưa được cài đặt. Bấm 'Cài gói AI' để tải thêm từ GitHub Releases."
+                .to_string(),
+        );
+    };
+    if ctx.ai_settings.api_key.trim().is_empty() {
+        return Err(
+            "Chưa nhập OpenAI API key. Hãy mở Cài đặt AI để cấu hình trước khi dùng.".to_string(),
+        );
+    }
+    ctx.ai_bridge.ensure_started(&addon_exe, &ctx.ai_settings)
+}
+
+fn handle_use_local_ai_addon(ctx: &mut WorkerCtx, path: PathBuf) {
+    if !path.is_file() || !crate::updater::has_pe_mz_header(&path) {
+        ctx.emit(AppEvent::AiAddonDownloadFailed {
+            error: format!("Tệp không phải LVZ-AI.exe hợp lệ: {}", path.display()),
+        });
+        return;
+    }
+    ctx.ai_settings.custom_addon_path = path.to_string_lossy().to_string();
+    ctx.ai_settings.enabled = true;
+    ctx.sync_ai_settings_persisted();
+    ctx.ai_addon_exe = locate_ai_addon_exe(&ctx.ai_settings);
+    let version = if ctx.ai_settings.installed_version.trim().is_empty() {
+        "local".to_string()
+    } else {
+        ctx.ai_settings.installed_version.clone()
+    };
+    ctx.emit(AppEvent::AiAddonInstalled {
+        addon_path: path,
+        version,
+        sha256_verified: false,
+    });
+    ctx.emit(AppEvent::ToastNotice {
+        message: "Đã gắn gói mở rộng LVZ-AI cục bộ thành công.".to_string(),
+        is_error: false,
+    });
+}
+
+async fn handle_save_ai_settings(ctx: &mut WorkerCtx, mut new_settings: AiAddonSettings) {
+    if new_settings.base_url.trim().is_empty() {
+        new_settings.base_url = "https://api.openai.com/v1".to_string();
+    }
+    if new_settings.wire_api.trim().is_empty() {
+        new_settings.wire_api = "responses".to_string();
+    }
+    if new_settings.installed_version.is_empty() {
+        new_settings.installed_version = ctx.ai_settings.installed_version.clone();
+    }
+    ctx.ai_settings = new_settings;
+    ctx.sync_ai_settings_persisted();
+    ctx.ai_addon_exe = locate_ai_addon_exe(&ctx.ai_settings);
+
+    if !ctx.ai_settings.enabled {
+        ctx.ai_bridge.shutdown_async().await;
+    } else if ctx.ai_bridge.is_running() {
+        let _ = ctx
+            .ai_bridge
+            .send_rpc(&build_configure_rpc(&ctx.ai_settings));
+    }
+
+    ctx.emit(AppEvent::ToastNotice {
+        message: "Đã lưu cấu hình OpenAI AI (API key được mã hóa DPAPI trên máy).".to_string(),
+        is_error: false,
+    });
+}
+
+fn handle_fetch_ai_models(ctx: &mut WorkerCtx) {
+    if let Err(error) = ensure_ai_ready_for_request(ctx) {
+        ctx.emit(AppEvent::AiModelsFailed { error });
+        return;
+    }
+    ctx.ai_model_req_id = ctx.ai_model_req_id.wrapping_add(1).max(1);
+    let req_id = ctx.ai_model_req_id;
+    if let Err(error) = ctx.ai_bridge.send_rpc(&json!({
+        "cmd": "list_models",
+        "req_id": req_id,
+    })) {
+        ctx.emit(AppEvent::AiModelsFailed { error });
+    }
+}
+
+fn sanitize_ai_temp_filename(raw: &str, req_id: u64) -> String {
+    let base_name = std::path::Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file.bin");
+    let cleaned: String = base_name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        format!("zalo_file_{req_id}.bin")
+    } else {
+        format!("req_{req_id}_{trimmed}")
+    }
+}
+
+fn handle_ai_remote_zalo_file(
+    ctx: &mut WorkerCtx,
+    internal_tx: &mpsc::UnboundedSender<InternalMsg>,
+    req_id: u64,
+    url: String,
+    filename: String,
+    action: AiFileAction,
+    target_lang: String,
+) {
+    if let Err(error) = ensure_ai_ready_for_request(ctx) {
+        ctx.emit(AppEvent::AiTaskFailed { req_id, error });
+        return;
+    }
+    if !is_safe_http_url(&url) {
+        ctx.emit(AppEvent::AiTaskFailed {
+            req_id,
+            error: "Liên kết tệp Zalo không hợp lệ hoặc không an toàn.".to_string(),
+        });
+        return;
+    }
+
+    ctx.emit(AppEvent::AiTaskStatus {
+        req_id,
+        message: format!("Đang tải tệp \"{filename}\" từ Zalo để AI xử lý..."),
+    });
+    let zalo_http = ctx.http.clone();
+    let safe_http = ctx.safe_public_http.clone();
+    let itx = internal_tx.clone();
+    let etx = ctx.event_tx.clone();
+    let repaint = Arc::clone(&ctx.repaint);
+
+    tokio::spawn(async move {
+        const MAX_REMOTE_AI_FILE_BYTES: usize = 24 * 1024 * 1024;
+        let bytes = match download_forward_media_bytes(
+            &zalo_http,
+            &safe_http,
+            &url,
+            MAX_REMOTE_AI_FILE_BYTES,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(error) => {
+                let _ = etx.send(AppEvent::AiTaskFailed { req_id, error });
+                (repaint)();
+                return;
+            }
+        };
+
+        let dir = std::env::temp_dir().join("LVZ-AI-Files");
+        let dest = dir.join(sanitize_ai_temp_filename(&filename, req_id));
+        let write_dest = dest.clone();
+        let write_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("Không tạo được thư mục tạm AI: {e}"))?;
+            std::fs::write(&write_dest, &bytes)
+                .map_err(|e| format!("Không lưu được tệp tạm để phân tích AI: {e}"))?;
+            Ok(())
+        })
+        .await;
+
+        match write_res {
+            Ok(Ok(())) => {
+                let _ = itx.send(InternalMsg::AiRemoteFileReady {
+                    req_id,
+                    path: dest,
+                    filename,
+                    action,
+                    target_lang,
+                });
+            }
+            Ok(Err(error)) => {
+                let _ = etx.send(AppEvent::AiTaskFailed { req_id, error });
+                (repaint)();
+            }
+            Err(e) => {
+                let _ = etx.send(AppEvent::AiTaskFailed {
+                    req_id,
+                    error: format!("Lỗi lưu tệp tạm AI: {e}"),
+                });
+                (repaint)();
+            }
+        }
+    });
+}
+
+fn handle_send_ai_task(ctx: &mut WorkerCtx, launch: AiTaskLaunch) {
+    if let Err(error) = ensure_ai_ready_for_request(ctx) {
+        ctx.emit(AppEvent::AiTaskFailed {
+            req_id: launch.req_id,
+            error,
+        });
+        return;
+    }
+
+    let conv_messages: Vec<Value> = if let Some(ref cid) = launch.zalo_conv_id {
+        let msgs = ctx
+            .storage
+            .lock()
+            .ok()
+            .and_then(|st| st.load_messages(cid, 120).ok())
+            .unwrap_or_default();
+        let useful: Vec<ChatMessage> = msgs
+            .into_iter()
+            .filter(|m| !m.content.trim().is_empty())
+            .collect();
+        format_zalo_messages_for_ai(&useful)
+    } else {
+        Vec::new()
+    };
+
+    if matches!(
+        launch.mode,
+        AiChatMode::SummarizeChat | AiChatMode::TranslateChat
+    ) && conv_messages.is_empty()
+    {
+        ctx.emit(AppEvent::AiTaskFailed {
+            req_id: launch.req_id,
+            error: "Cuộc trò chuyện này chưa có tin nhắn cục bộ — hãy mở chat hoặc đồng bộ trước khi nhờ AI phân tích."
+                .to_string(),
+        });
+        return;
+    }
+
+    let use_chat_history = matches!(
+        launch.mode,
+        AiChatMode::Chat | AiChatMode::WebSearch | AiChatMode::CreateFile
+    );
+    let history: Vec<Value> = if use_chat_history {
+        ctx.storage
+            .lock()
+            .ok()
+            .and_then(|st| st.load_ai_messages(16).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| !m.is_error && !m.streaming && !m.content.trim().is_empty())
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|m| {
+                let content: String = m.content.chars().take(2400).collect();
+                json!({
+                    "role": if m.role == "assistant" { "assistant" } else { "user" },
+                    "content": content,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let display_prompt = if !launch.prompt.trim().is_empty() {
+        launch.prompt.clone()
+    } else {
+        match launch.mode {
+            AiChatMode::ReadFile => format!("Đọc và tóm tắt tệp: {}", launch.attachment_name),
+            AiChatMode::TranslateFile => {
+                format!("Dịch tệp {} sang {}", launch.attachment_name, launch.target_lang)
+            }
+            AiChatMode::SummarizeChat => {
+                format!("Tóm tắt đoạn chat: {}", launch.zalo_conv_title)
+            }
+            AiChatMode::TranslateChat => format!(
+                "Dịch đoạn chat \"{}\" sang {}",
+                launch.zalo_conv_title, launch.target_lang
+            ),
+            _ => launch.mode.display_label().to_string(),
+        }
+    };
+
+    let now = now_ms();
+    let user_record = AiMessageRecord {
+        id: format!("ai_u_{}_{}", launch.req_id, now),
+        role: "user".to_string(),
+        mode: launch.mode.as_rpc_str().to_string(),
+        content: display_prompt,
+        attachment_name: launch.attachment_name.clone(),
+        attachment_path: launch
+            .attachment_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        image_path: String::new(),
+        file_path: String::new(),
+        file_name: String::new(),
+        file_size: 0,
+        citations: Vec::new(),
+        timestamp_ms: now,
+        is_error: false,
+        streaming: false,
+    };
+
+    let assistant_placeholder = AiMessageRecord {
+        id: format!("ai_a_{}_{}", launch.req_id, now + 1),
+        role: "assistant".to_string(),
+        mode: launch.mode.as_rpc_str().to_string(),
+        content: String::new(),
+        attachment_name: String::new(),
+        attachment_path: String::new(),
+        image_path: String::new(),
+        file_path: String::new(),
+        file_name: String::new(),
+        file_size: 0,
+        citations: Vec::new(),
+        timestamp_ms: now + 1,
+        is_error: false,
+        streaming: true,
+    };
+
+    if let Ok(st) = ctx.storage.lock() {
+        let _ = st.upsert_ai_message(&user_record);
+    }
+    ctx.ai_active_streaming
+        .insert(launch.req_id, assistant_placeholder);
+    ctx.emit(AppEvent::AiTaskStarted {
+        record: Box::new(user_record),
+    });
+
+    let rpc = json!({
+        "cmd": "run_task",
+        "req_id": launch.req_id,
+        "mode": launch.mode.as_rpc_str(),
+        "prompt": launch.prompt,
+        "history": history,
+        "attachment_path": launch.attachment_path.map(|p| p.to_string_lossy().to_string()),
+        "target_lang": launch.target_lang,
+        "export_format": launch.export_format,
+        "export_filename": launch.export_filename,
+        "conv_title": launch.zalo_conv_title,
+        "conv_messages": conv_messages,
+    });
+    if let Err(error) = ctx.ai_bridge.send_rpc(&rpc) {
+        ctx.ai_active_streaming.remove(&launch.req_id);
+        ctx.emit(AppEvent::AiTaskFailed {
+            req_id: launch.req_id,
+            error,
+        });
+    }
+}
+
+fn handle_ai_bridge_event(ctx: &mut WorkerCtx, ev: AiBridgeEvent) {
+    match ev {
+        AiBridgeEvent::Ready(ver) => {
+            ctx.log(format!("[AI] LVZ-AI runtime ready (version={ver})"));
+        }
+        AiBridgeEvent::Configured => {
+            ctx.log("[AI] LVZ-AI runtime configured");
+        }
+        AiBridgeEvent::ModelsLoaded { req_id, models } => {
+            if req_id == 0 || req_id == ctx.ai_model_req_id {
+                ctx.emit(AppEvent::AiModelsLoaded { models });
+            }
+        }
+        AiBridgeEvent::ModelsError { req_id, error } => {
+            if req_id == 0 || req_id == ctx.ai_model_req_id {
+                ctx.emit(AppEvent::AiModelsFailed { error });
+            }
+        }
+        AiBridgeEvent::TaskStatus { req_id, message } => {
+            ctx.emit(AppEvent::AiTaskStatus { req_id, message });
+        }
+        AiBridgeEvent::TaskDelta { req_id, delta } => {
+            if let Some(rec) = ctx.ai_active_streaming.get_mut(&req_id) {
+                rec.content.push_str(&delta);
+            }
+            ctx.emit(AppEvent::AiTaskDelta { req_id, delta });
+        }
+        AiBridgeEvent::TaskDone {
+            req_id,
+            text,
+            citations,
+            image_path,
+            file_path,
+            file_name,
+            file_size,
+        } => {
+            let mut rec = ctx.ai_active_streaming.remove(&req_id).unwrap_or_else(|| {
+                let ts = now_ms();
+                AiMessageRecord {
+                    id: format!("ai_a_{req_id}_{ts}"),
+                    role: "assistant".to_string(),
+                    mode: "chat".to_string(),
+                    content: String::new(),
+                    attachment_name: String::new(),
+                    attachment_path: String::new(),
+                    image_path: String::new(),
+                    file_path: String::new(),
+                    file_name: String::new(),
+                    file_size: 0,
+                    citations: Vec::new(),
+                    timestamp_ms: ts,
+                    is_error: false,
+                    streaming: false,
+                }
+            });
+            rec.content = text;
+            rec.citations = citations;
+            rec.image_path = image_path;
+            rec.file_path = file_path;
+            rec.file_name = file_name;
+            rec.file_size = file_size;
+            rec.streaming = false;
+            rec.is_error = false;
+            rec.timestamp_ms = now_ms();
+            if let Ok(st) = ctx.storage.lock() {
+                let _ = st.upsert_ai_message(&rec);
+            }
+            ctx.emit(AppEvent::AiTaskCompleted {
+                req_id,
+                record: Box::new(rec),
+            });
+        }
+        AiBridgeEvent::TaskError { req_id, error } => {
+            ctx.ai_active_streaming.remove(&req_id);
+            ctx.emit(AppEvent::AiTaskFailed { req_id, error });
+        }
+        AiBridgeEvent::Log(msg) => {
+            ctx.log(format!("[AI] {msg}"));
+        }
+        AiBridgeEvent::Exited(reason) => {
+            ctx.log(format!("[AI] {reason}"));
+            let pending: Vec<u64> = ctx.ai_active_streaming.keys().copied().collect();
+            for req_id in pending {
+                ctx.ai_active_streaming.remove(&req_id);
+                ctx.emit(AppEvent::AiTaskFailed {
+                    req_id,
+                    error: format!("Tiến trình LVZ-AI đã dừng: {reason}"),
+                });
+            }
+        }
+    }
 }
 
 enum InternalMsg {
@@ -3105,6 +3892,22 @@ enum InternalMsg {
         command: i64,
         call_id: Option<Value>,
         epoch: u64,
+    },
+    AiAddonDiscovered {
+        result: Result<Option<AiAddonAssetInfo>, String>,
+        manual: bool,
+    },
+    AiAddonInstalledReady {
+        addon_path: PathBuf,
+        version: String,
+        sha256_verified: bool,
+    },
+    AiRemoteFileReady {
+        req_id: u64,
+        path: PathBuf,
+        filename: String,
+        action: AiFileAction,
+        target_lang: String,
     },
 }
 

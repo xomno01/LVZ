@@ -1,6 +1,9 @@
 //! Minimal SQLite local cache (`data/zalo_native.db`) with safe non-destructive schema migrations.
 
-use crate::models::{ChatMessage, ConvMediaKind, Conversation, GlobalSearchScope, SearchHit};
+use crate::models::{
+    AiCitation, AiMessageRecord, ChatMessage, ConvMediaKind, Conversation, GlobalSearchScope,
+    SearchHit,
+};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rusqlite::{params, types::ValueRef, Connection};
 use serde_json::Value;
@@ -523,6 +526,22 @@ impl Storage {
                 CREATE INDEX IF NOT EXISTS idx_msg_conv_ts ON messages(conv_id, timestamp_ms);
                 CREATE INDEX IF NOT EXISTS idx_msg_conv_sender ON messages(conv_id, sender_id);
                 CREATE INDEX IF NOT EXISTS idx_msg_conv_type_ts ON messages(conv_id, msg_type, timestamp_ms);
+                CREATE TABLE IF NOT EXISTS ai_messages (
+                    id TEXT PRIMARY KEY,
+                    role TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    attachment_name TEXT NOT NULL DEFAULT '',
+                    attachment_path TEXT NOT NULL DEFAULT '',
+                    image_path TEXT NOT NULL DEFAULT '',
+                    file_path TEXT NOT NULL DEFAULT '',
+                    file_name TEXT NOT NULL DEFAULT '',
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    citations_json TEXT NOT NULL DEFAULT '[]',
+                    timestamp_ms INTEGER NOT NULL,
+                    is_error INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_ai_messages_ts ON ai_messages(timestamp_ms ASC);
                 ",
             )
             .map_err(|e| format!("init schema: {e}"))?;
@@ -558,7 +577,8 @@ impl Storage {
             .conn
             .query_row("SELECT v FROM kv WHERE k = ?1", params![key], |row| row.get(0))
             .ok()?;
-        if key == "zpw_sek" && !raw.is_empty() {
+        let is_secret = matches!(key, "zpw_sek" | "ai_api_key");
+        if is_secret && !raw.is_empty() {
             if let Some(b64_blob) = raw.strip_prefix(DPAPI_KV_PREFIX) {
                 let blob = B64.decode(b64_blob.trim()).ok()?;
                 let plain = crate::win_native::dpapi_unprotect(&blob).ok()?;
@@ -567,14 +587,15 @@ impl Storage {
             // Legacy plaintext token: transparently migrate to DPAPI on read so existing accounts
             // stay logged in seamlessly.
             if !self.read_only {
-                let _ = self.set_kv("zpw_sek", &raw);
+                let _ = self.set_kv(key, &raw);
             }
         }
         Some(raw)
     }
 
     pub fn set_kv(&self, key: &str, val: &str) -> Result<(), String> {
-        let stored = if key == "zpw_sek" && !val.is_empty() {
+        let is_secret = matches!(key, "zpw_sek" | "ai_api_key");
+        let stored = if is_secret && !val.is_empty() {
             let protected = crate::win_native::dpapi_protect(val.as_bytes())
                 .map_err(|e| format!("set_kv dpapi_protect: {e}"))?;
             format!("{DPAPI_KV_PREFIX}{}", B64.encode(protected))
@@ -1811,6 +1832,93 @@ impl Storage {
         }
         out.reverse();
         Ok(out)
+    }
+
+    pub fn upsert_ai_message(&self, msg: &AiMessageRecord) -> Result<(), String> {
+        let citations_json = serde_json::to_string(&msg.citations).unwrap_or_else(|_| "[]".into());
+        self.conn
+            .execute(
+                "INSERT INTO ai_messages(
+                     id, role, mode, content, attachment_name, attachment_path,
+                     image_path, file_path, file_name, file_size, citations_json, timestamp_ms, is_error
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(id) DO UPDATE SET
+                     content = excluded.content,
+                     image_path = excluded.image_path,
+                     file_path = excluded.file_path,
+                     file_name = excluded.file_name,
+                     file_size = excluded.file_size,
+                     citations_json = excluded.citations_json,
+                     is_error = excluded.is_error",
+                params![
+                    msg.id,
+                    msg.role,
+                    msg.mode,
+                    msg.content,
+                    msg.attachment_name,
+                    msg.attachment_path,
+                    msg.image_path,
+                    msg.file_path,
+                    msg.file_name,
+                    msg.file_size as i64,
+                    citations_json,
+                    msg.timestamp_ms,
+                    if msg.is_error { 1 } else { 0 },
+                ],
+            )
+            .map_err(|e| format!("upsert_ai_message: {e}"))?;
+        Ok(())
+    }
+
+    pub fn load_ai_messages(&self, limit: usize) -> Result<Vec<AiMessageRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, role, mode, content, attachment_name, attachment_path,
+                        image_path, file_path, file_name, file_size, citations_json, timestamp_ms, is_error
+                 FROM ai_messages
+                 ORDER BY timestamp_ms DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| format!("prep load_ai_messages: {e}"))?;
+        let mut out = Vec::new();
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                let cit_raw: String = r.get(10)?;
+                let citations: Vec<AiCitation> = serde_json::from_str(&cit_raw).unwrap_or_default();
+                let sz: i64 = r.get(9)?;
+                let err_flag: i64 = r.get(12)?;
+                Ok(AiMessageRecord {
+                    id: r.get(0)?,
+                    role: r.get(1)?,
+                    mode: r.get(2)?,
+                    content: r.get(3)?,
+                    attachment_name: r.get(4)?,
+                    attachment_path: r.get(5)?,
+                    image_path: r.get(6)?,
+                    file_path: r.get(7)?,
+                    file_name: r.get(8)?,
+                    file_size: sz.max(0) as u64,
+                    citations,
+                    timestamp_ms: r.get(11)?,
+                    is_error: err_flag != 0,
+                    streaming: false,
+                })
+            })
+            .map_err(|e| format!("query ai_messages: {e}"))?;
+        for row in rows.flatten() {
+            out.push(row);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn clear_ai_messages(&self) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM ai_messages", [])
+            .map_err(|e| format!("clear_ai_messages: {e}"))?;
+        Ok(())
     }
 
     pub fn set_conversation_pinned(&self, conv_id: &str, pinned: bool) -> Result<(), String> {

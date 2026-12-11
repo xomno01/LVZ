@@ -457,10 +457,7 @@ pub fn build_update_http_client(timeout: Duration) -> reqwest::Client {
     builder.build().expect("update reqwest client build")
 }
 
-pub async fn check_latest_release(
-    http: &reqwest::Client,
-    current_version: &str,
-) -> Result<UpdateCheckOutcome, String> {
+pub async fn fetch_latest_release_json(http: &reqwest::Client) -> Result<String, String> {
     let resp = http
         .get(GITHUB_LATEST_RELEASE_API)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
@@ -490,9 +487,17 @@ pub async fn check_latest_release(
     }
 
     let bytes = read_limited_bytes(resp, MAX_RELEASE_JSON_BYTES).await?;
-    let json_text = std::str::from_utf8(&bytes)
-        .map_err(|_| "Phản hồi GitHub Releases không phải UTF-8 hợp lệ.".to_string())?;
-    parse_github_release_json(json_text, current_version)
+    std::str::from_utf8(&bytes)
+        .map(str::to_string)
+        .map_err(|_| "Phản hồi GitHub Releases không phải UTF-8 hợp lệ.".to_string())
+}
+
+pub async fn check_latest_release(
+    http: &reqwest::Client,
+    current_version: &str,
+) -> Result<UpdateCheckOutcome, String> {
+    let json_text = fetch_latest_release_json(http).await?;
+    parse_github_release_json(&json_text, current_version)
 }
 
 async fn read_limited_bytes(
@@ -779,9 +784,16 @@ fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
-pub async fn download_and_verify_installer<F>(
+pub struct VerifiedDownloadTarget {
+    pub download_url: String,
+    pub final_path: PathBuf,
+    pub expected_size: u64,
+    pub sha256_hex: Option<String>,
+}
+
+pub async fn download_verified_github_pe<F>(
     http: &reqwest::Client,
-    release: &UpdateReleaseInfo,
+    target: &VerifiedDownloadTarget,
     cancelled: &AtomicBool,
     on_progress: F,
 ) -> Result<(PathBuf, bool), String>
@@ -789,47 +801,52 @@ where
     F: Fn(u64, u64) + Send,
 {
     if cancelled.load(Ordering::Acquire) {
-        return Err("Đã hủy tải bản cập nhật.".to_string());
+        return Err("Đã hủy tải xuống.".to_string());
     }
-    if !is_allowed_github_url(&release.download_url) {
-        return Err("URL tải bộ cài không thuộc tên miền GitHub hợp lệ.".to_string());
+    if !is_allowed_github_url(&target.download_url) {
+        return Err("URL tải về không thuộc tên miền GitHub hợp lệ.".to_string());
     }
 
-    let filename = safe_installer_filename(&release.version)?;
-    let dir = updates_cache_dir();
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("Không thể tạo thư mục tạm lưu bộ cài cập nhật: {e}"))?;
-    let final_path = dir.join(&filename);
-    let part_path = dir.join(format!("{filename}.part"));
+    let final_path = target.final_path.clone();
+    let Some(parent_dir) = final_path.parent() else {
+        return Err("Đường dẫn lưu tệp không hợp lệ.".to_string());
+    };
+    let file_name = final_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "Tên tệp đích không hợp lệ.".to_string())?;
+    std::fs::create_dir_all(parent_dir)
+        .map_err(|e| format!("Không thể tạo thư mục đích: {e}"))?;
+    let part_path = parent_dir.join(format!("{file_name}.part"));
 
-    if verify_existing_installer(&final_path, release.asset_size, release.sha256_hex.as_deref())
+    if verify_existing_installer(&final_path, target.expected_size, target.sha256_hex.as_deref())
         .unwrap_or(false)
     {
-        let sz = release.asset_size.max(
+        let sz = target.expected_size.max(
             std::fs::metadata(&final_path)
                 .map(|m| m.len())
                 .unwrap_or(0),
         );
         on_progress(sz, sz);
-        return Ok((final_path, release.sha256_hex.is_some()));
+        return Ok((final_path, target.sha256_hex.is_some()));
     }
 
-    let mut current_url = release.download_url.clone();
+    let mut current_url = target.download_url.clone();
     let mut hops = 0usize;
     let mut resp = loop {
         if cancelled.load(Ordering::Acquire) {
-            return Err("Đã hủy tải bản cập nhật.".to_string());
+            return Err("Đã hủy tải xuống.".to_string());
         }
         let r = http
             .get(&current_url)
             .header(reqwest::header::ACCEPT, "application/octet-stream")
             .send()
             .await
-            .map_err(|e| format!("Không thể tải bộ cài cập nhật: {e}"))?;
+            .map_err(|e| format!("Không thể tải xuống từ GitHub: {e}"))?;
         let status = r.status();
         if status.is_redirection() {
             if hops >= 6 {
-                return Err("Quá nhiều chuyển hướng khi tải bộ cài từ GitHub.".to_string());
+                return Err("Quá nhiều chuyển hướng khi tải xuống từ GitHub.".to_string());
             }
             let loc = r
                 .headers()
@@ -837,7 +854,7 @@ where
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| "Phản hồi chuyển hướng tải xuống thiếu Location.".to_string())?;
             let base = url::Url::parse(&current_url)
-                .map_err(|e| format!("URL tải cập nhật không hợp lệ: {e}"))?;
+                .map_err(|e| format!("URL tải xuống không hợp lệ: {e}"))?;
             let next_url = base
                 .join(loc.trim())
                 .map_err(|e| format!("URL chuyển hướng không hợp lệ: {e}"))?
@@ -850,19 +867,19 @@ where
             continue;
         }
         if !status.is_success() {
-            return Err(format!("Tải bộ cài cập nhật thất bại (HTTP {status})."));
+            return Err(format!("Tải xuống thất bại (HTTP {status})."));
         }
         break r;
     };
 
     if let Some(cl) = resp.content_length() {
         if cl > MAX_INSTALLER_BYTES {
-            return Err("Kích thước bộ cài tải về vượt giới hạn cho phép.".to_string());
+            return Err("Kích thước tệp tải về vượt giới hạn cho phép.".to_string());
         }
     }
 
-    let total_expected = release
-        .asset_size
+    let total_expected = target
+        .expected_size
         .max(resp.content_length().unwrap_or(0));
 
     let part_file = std::fs::OpenOptions::new()
@@ -870,7 +887,7 @@ where
         .write(true)
         .truncate(true)
         .open(&part_path)
-        .map_err(|e| format!("Không mở được file tạm để tải cập nhật: {e}"))?;
+        .map_err(|e| format!("Không mở được file tạm để tải: {e}"))?;
     let mut writer = BufWriter::new(part_file);
     let mut downloaded: u64 = 0;
     let mut magic_len: usize = 0;
@@ -883,10 +900,10 @@ where
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("Kết nối tải bộ cài bị gián đoạn: {e}"))?
+        .map_err(|e| format!("Kết nối tải xuống bị gián đoạn: {e}"))?
     {
         if cancelled.load(Ordering::Acquire) {
-            return Err("Đã hủy tải bản cập nhật.".to_string());
+            return Err("Đã hủy tải xuống.".to_string());
         }
         let next_total = downloaded.saturating_add(chunk.len() as u64);
         if next_total > MAX_INSTALLER_BYTES {
@@ -898,7 +915,7 @@ where
         }
         writer
             .write_all(&chunk)
-            .map_err(|e| format!("Lỗi ghi dữ liệu bộ cài xuống đĩa: {e}"))?;
+            .map_err(|e| format!("Lỗi ghi dữ liệu xuống đĩa: {e}"))?;
         downloaded = next_total;
 
         if downloaded.saturating_sub(last_emit_bytes) >= PROGRESS_EMIT_BYTES
@@ -912,7 +929,7 @@ where
 
     writer
         .flush()
-        .map_err(|e| format!("Lỗi đồng bộ file bộ cài xuống đĩa: {e}"))?;
+        .map_err(|e| format!("Lỗi đồng bộ file xuống đĩa: {e}"))?;
     let inner_file = writer
         .into_inner()
         .map_err(|e| format!("Lỗi đóng bộ đệm ghi file: {e}"))?;
@@ -920,23 +937,23 @@ where
     drop(inner_file);
 
     if downloaded == 0 || magic_len < 2 || magic_bytes != *b"MZ" {
-        return Err("File tải về không phải bộ cài Windows (.exe) hợp lệ.".to_string());
+        return Err("File tải về không phải tệp thực thi Windows (.exe) hợp lệ.".to_string());
     }
-    if release.asset_size > 0 && downloaded != release.asset_size {
+    if target.expected_size > 0 && downloaded != target.expected_size {
         return Err(format!(
-            "Kích thước bộ cài không khớp (nhận {downloaded} bytes, mong đợi {} bytes).",
-            release.asset_size
+            "Kích thước tệp không khớp (nhận {downloaded} bytes, mong đợi {} bytes).",
+            target.expected_size
         ));
     }
 
-    if let Some(expected_sha256) = &release.sha256_hex {
+    if let Some(expected_sha256) = &target.sha256_hex {
         let verify_path = part_path.clone();
         let actual_sha256 = tokio::task::spawn_blocking(move || sha256_file(&verify_path))
             .await
             .map_err(|e| format!("Lỗi tác vụ kiểm tra SHA-256: {e}"))??;
         if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
             return Err(
-                "Kiểm tra toàn vẹn SHA-256 thất bại! Bộ cài tải về không khớp với bản phát hành trên GitHub."
+                "Kiểm tra toàn vẹn SHA-256 thất bại! File tải về không khớp với bản phát hành trên GitHub."
                     .to_string(),
             );
         }
@@ -944,7 +961,26 @@ where
 
     atomic_replace_file(&part_path, &final_path)?;
     on_progress(downloaded, total_expected.max(downloaded));
-    Ok((final_path, release.sha256_hex.is_some()))
+    Ok((final_path, target.sha256_hex.is_some()))
+}
+
+pub async fn download_and_verify_installer<F>(
+    http: &reqwest::Client,
+    release: &UpdateReleaseInfo,
+    cancelled: &AtomicBool,
+    on_progress: F,
+) -> Result<(PathBuf, bool), String>
+where
+    F: Fn(u64, u64) + Send,
+{
+    let filename = safe_installer_filename(&release.version)?;
+    let target = VerifiedDownloadTarget {
+        download_url: release.download_url.clone(),
+        final_path: updates_cache_dir().join(filename),
+        expected_size: release.asset_size,
+        sha256_hex: release.sha256_hex.clone(),
+    };
+    download_verified_github_pe(http, &target, cancelled, on_progress).await
 }
 
 fn normalize_win_path_str(p: &Path) -> String {

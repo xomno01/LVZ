@@ -132,6 +132,128 @@ pub struct PlaceHit {
     pub lon: f64,
 }
 
+pub const AI_CONV_ID: &str = "__lvz_ai_assistant__";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AiChatMode {
+    Chat,
+    WebSearch,
+    GenerateImage,
+    ReadFile,
+    TranslateFile,
+    CreateFile,
+    SummarizeChat,
+    TranslateChat,
+}
+
+impl AiChatMode {
+    pub fn as_rpc_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::WebSearch => "web_search",
+            Self::GenerateImage => "generate_image",
+            Self::ReadFile => "read_file",
+            Self::TranslateFile => "translate_file",
+            Self::CreateFile => "create_file",
+            Self::SummarizeChat => "summarize_chat",
+            Self::TranslateChat => "translate_chat",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Chat => "Chat AI",
+            Self::WebSearch => "Tìm Web",
+            Self::GenerateImage => "Tạo ảnh",
+            Self::ReadFile => "Đọc/Tóm tắt File",
+            Self::TranslateFile => "Dịch File/PDF",
+            Self::CreateFile => "Tạo & Xuất File",
+            Self::SummarizeChat => "Tóm tắt Chat",
+            Self::TranslateChat => "Dịch Chat",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiFileAction {
+    Summarize,
+    Translate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiCitation {
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiMessageRecord {
+    pub id: String,
+    pub role: String,
+    pub mode: String,
+    pub content: String,
+    pub attachment_name: String,
+    pub attachment_path: String,
+    pub image_path: String,
+    pub file_path: String,
+    pub file_name: String,
+    pub file_size: u64,
+    pub citations: Vec<AiCitation>,
+    pub timestamp_ms: i64,
+    pub is_error: bool,
+    pub streaming: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiModelItem {
+    pub id: String,
+    pub display_name: String,
+    pub owned_by: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiAddonAssetInfo {
+    pub version: String,
+    pub tag_name: String,
+    pub asset_name: String,
+    pub download_url: String,
+    pub asset_size: u64,
+    pub sha256_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiAddonSettings {
+    pub enabled: bool,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub wire_api: String,
+    pub custom_headers: Vec<(String, String)>,
+    pub web_search: bool,
+    pub image_generation: bool,
+    pub prompt_dismissed: bool,
+    pub custom_addon_path: String,
+    pub installed_version: String,
+}
+
+impl Default for AiAddonSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            base_url: "https://api.openai.com/v1".to_string(),
+            api_key: String::new(),
+            model: "gpt-4.1".to_string(),
+            wire_api: "responses".to_string(),
+            custom_headers: Vec::new(),
+            web_search: true,
+            image_generation: true,
+            prompt_dismissed: false,
+            custom_addon_path: String::new(),
+            installed_version: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WsStatus {
     Disconnected,
@@ -350,6 +472,47 @@ pub enum UiCommand {
         release: Box<crate::updater::UpdateReleaseInfo>,
     },
     CancelUpdateDownload,
+    CheckAiAddonRelease {
+        manual: bool,
+    },
+    InstallAiAddonFromGitHub {
+        asset: Option<Box<AiAddonAssetInfo>>,
+    },
+    CancelAiAddonDownload,
+    UseLocalAiAddonPath {
+        path: PathBuf,
+    },
+    DismissAiOptionalPrompt,
+    SetAiAddonEnabled {
+        enabled: bool,
+    },
+    SaveAiSettings {
+        settings: Box<AiAddonSettings>,
+    },
+    FetchAiModels,
+    SendAiTask {
+        req_id: u64,
+        mode: AiChatMode,
+        prompt: String,
+        attachment_path: Option<PathBuf>,
+        attachment_name: String,
+        target_lang: String,
+        export_format: Option<String>,
+        export_filename: Option<String>,
+        zalo_conv_id: Option<String>,
+        zalo_conv_title: String,
+    },
+    AiAnalyzeRemoteZaloFile {
+        req_id: u64,
+        url: String,
+        filename: String,
+        action: AiFileAction,
+        target_lang: String,
+    },
+    CancelAiTask {
+        req_id: u64,
+    },
+    ClearAiHistory,
     Shutdown,
     Logout,
 }
@@ -526,6 +689,55 @@ pub enum AppEvent {
     UpdateDownloadFailed {
         error: String,
     },
+    AiRuntimeBooted {
+        addon_installed: bool,
+        addon_path: Option<PathBuf>,
+        adjacent_path: Option<PathBuf>,
+        settings: Box<AiAddonSettings>,
+        history: Vec<AiMessageRecord>,
+    },
+    AiAddonAssetDiscovered {
+        asset: Option<Box<AiAddonAssetInfo>>,
+        manual: bool,
+    },
+    AiAddonDownloadProgress {
+        downloaded: u64,
+        total: u64,
+    },
+    AiAddonInstalled {
+        addon_path: PathBuf,
+        version: String,
+        sha256_verified: bool,
+    },
+    AiAddonDownloadFailed {
+        error: String,
+    },
+    AiModelsLoaded {
+        models: Vec<AiModelItem>,
+    },
+    AiModelsFailed {
+        error: String,
+    },
+    AiTaskStarted {
+        record: Box<AiMessageRecord>,
+    },
+    AiTaskStatus {
+        req_id: u64,
+        message: String,
+    },
+    AiTaskDelta {
+        req_id: u64,
+        delta: String,
+    },
+    AiTaskCompleted {
+        req_id: u64,
+        record: Box<AiMessageRecord>,
+    },
+    AiTaskFailed {
+        req_id: u64,
+        error: String,
+    },
+    AiHistoryCleared,
     WsStatusChanged(WsStatus),
     LoggedOut,
 }

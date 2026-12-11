@@ -7,8 +7,10 @@ use crate::map_view::{
     MapCoords,
 };
 use crate::models::{
+    AiAddonAssetInfo, AiAddonSettings, AiChatMode, AiFileAction, AiMessageRecord, AiModelItem,
     AppEvent, AuthPhase, ChatMessage, ConvMediaKind, Conversation, GlobalSearchScope,
     GroupMemberItem, PhoneLookupUser, PlaceHit, SearchHit, StickerItem, UiCommand, WsStatus,
+    AI_CONV_ID,
 };
 use crate::protocol::{
     format_file_size, format_link_sidebar_preview, parse_sprite_meta, resize_media_rgba,
@@ -31,8 +33,8 @@ use crate::win_emoji::{
     tokenize_rich_text, ColorEmojiRenderer, RichToken,
 };
 use crate::win_native::{
-    copy_image_rgba_to_clipboard, pick_any_file, pick_photo_file, save_image_png_dialog,
-    WinNotifier,
+    copy_image_rgba_to_clipboard, pick_ai_addon_exe_file, pick_ai_document_or_image_file,
+    pick_any_file, pick_photo_file, save_file_copy_dialog, save_image_png_dialog, WinNotifier,
 };
 use chrono::{Datelike, Local, TimeZone};
 use egui::{
@@ -210,7 +212,41 @@ enum PickerResult {
     LightboxSaved {
         result: Result<Option<std::path::PathBuf>, String>,
     },
+    AiAttachmentPicked {
+        path: std::path::PathBuf,
+    },
+    AiAddonExePicked {
+        path: std::path::PathBuf,
+    },
+    AiFileSaved {
+        result: Result<Option<std::path::PathBuf>, String>,
+    },
     Error(String),
+}
+
+#[derive(Debug, Clone)]
+struct AiSidebarCardState {
+    visible: bool,
+    addon_installed: bool,
+    enabled: bool,
+    busy: bool,
+    model_label: String,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct AiHeaderState {
+    is_ai_conv: bool,
+    show_header_ai_btn: bool,
+    addon_installed: bool,
+    enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+struct AiSendToZaloModal {
+    path: PathBuf,
+    filename: String,
+    is_image: bool,
+    filter: String,
 }
 
 struct StagedPhoto {
@@ -835,6 +871,36 @@ pub struct ZaloNativeApp {
     update_release: Option<UpdateReleaseInfo>,
     update_install_mode: InstallMode,
 
+    ai_addon_available: bool,
+    ai_addon_path: Option<PathBuf>,
+    ai_adjacent_path: Option<PathBuf>,
+    ai_settings: AiAddonSettings,
+    ai_draft_settings: AiAddonSettings,
+    ai_addon_asset: Option<AiAddonAssetInfo>,
+    ai_addon_checking: bool,
+    ai_addon_downloading: Option<(u64, u64)>,
+    ai_addon_dl_error: Option<String>,
+    ai_messages: Vec<AiMessageRecord>,
+    ai_models: Vec<AiModelItem>,
+    ai_models_loading: bool,
+    ai_models_error: Option<String>,
+    ai_mode: AiChatMode,
+    ai_draft: String,
+    ai_attachment_path: Option<PathBuf>,
+    ai_attachment_name: String,
+    ai_target_lang: String,
+    ai_export_format: String,
+    ai_export_filename: String,
+    ai_status_line: String,
+    ai_active_req_id: Option<u64>,
+    ai_next_req_id: u64,
+    show_ai_modal: bool,
+    ai_show_api_key: bool,
+    ai_prompt_auto_shown: bool,
+    ai_header_key_draft: String,
+    ai_header_val_draft: String,
+    ai_send_modal: Option<AiSendToZaloModal>,
+
     ram: RamStats,
     last_ram_sample: Instant,
 }
@@ -993,6 +1059,35 @@ impl ZaloNativeApp {
             update_state: UpdateUiState::Idle,
             update_release: None,
             update_install_mode: detect_current_install_mode(),
+            ai_addon_available: false,
+            ai_addon_path: None,
+            ai_adjacent_path: None,
+            ai_settings: AiAddonSettings::default(),
+            ai_draft_settings: AiAddonSettings::default(),
+            ai_addon_asset: None,
+            ai_addon_checking: false,
+            ai_addon_downloading: None,
+            ai_addon_dl_error: None,
+            ai_messages: Vec::new(),
+            ai_models: Vec::new(),
+            ai_models_loading: false,
+            ai_models_error: None,
+            ai_mode: AiChatMode::Chat,
+            ai_draft: String::new(),
+            ai_attachment_path: None,
+            ai_attachment_name: String::new(),
+            ai_target_lang: "Tiếng Việt".to_string(),
+            ai_export_format: "docx".to_string(),
+            ai_export_filename: String::new(),
+            ai_status_line: String::new(),
+            ai_active_req_id: None,
+            ai_next_req_id: 1,
+            show_ai_modal: false,
+            ai_show_api_key: false,
+            ai_prompt_auto_shown: false,
+            ai_header_key_draft: String::new(),
+            ai_header_val_draft: String::new(),
+            ai_send_modal: None,
             ram: sample_current_process_ram(),
             last_ram_sample: Instant::now(),
         };
@@ -1140,6 +1235,35 @@ impl ZaloNativeApp {
             update_state: UpdateUiState::Idle,
             update_release: None,
             update_install_mode: InstallMode::Portable,
+            ai_addon_available: false,
+            ai_addon_path: None,
+            ai_adjacent_path: None,
+            ai_settings: AiAddonSettings::default(),
+            ai_draft_settings: AiAddonSettings::default(),
+            ai_addon_asset: None,
+            ai_addon_checking: false,
+            ai_addon_downloading: None,
+            ai_addon_dl_error: None,
+            ai_messages: Vec::new(),
+            ai_models: Vec::new(),
+            ai_models_loading: false,
+            ai_models_error: None,
+            ai_mode: AiChatMode::Chat,
+            ai_draft: String::new(),
+            ai_attachment_path: None,
+            ai_attachment_name: String::new(),
+            ai_target_lang: "Tiếng Việt".to_string(),
+            ai_export_format: "docx".to_string(),
+            ai_export_filename: String::new(),
+            ai_status_line: String::new(),
+            ai_active_req_id: None,
+            ai_next_req_id: 1,
+            show_ai_modal: false,
+            ai_show_api_key: false,
+            ai_prompt_auto_shown: true,
+            ai_header_key_draft: String::new(),
+            ai_header_val_draft: String::new(),
+            ai_send_modal: None,
             ram: RamStats {
                 private_mb: 48.0,
                 working_set_mb: 64.0,
@@ -1170,10 +1294,12 @@ impl ZaloNativeApp {
             || self.map_modal.is_some()
             || self.forward_modal.is_some()
             || self.group_call_modal.is_some()
+            || self.ai_send_modal.is_some()
             || self.show_global_search
             || self.show_accounts_modal
             || self.show_theme_modal
             || self.show_update_modal
+            || self.show_ai_modal
     }
 
     fn trigger_update_check_if_needed(&mut self) {
@@ -1580,6 +1706,34 @@ impl ZaloNativeApp {
                         self.toast = Some((e, true, Instant::now()));
                     }
                 },
+                PickerResult::AiAttachmentPicked { path } => {
+                    let fname = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "file".to_string());
+                    self.ai_attachment_name = fname.clone();
+                    self.ai_attachment_path = Some(path);
+                    if !matches!(self.ai_mode, AiChatMode::ReadFile | AiChatMode::TranslateFile) {
+                        self.ai_mode = AiChatMode::ReadFile;
+                    }
+                    self.toast = Some((format!("Đã đính kèm cho AI: {fname}"), false, Instant::now()));
+                }
+                PickerResult::AiAddonExePicked { path } => {
+                    let _ = self.worker.tx.send(UiCommand::UseLocalAiAddonPath { path });
+                }
+                PickerResult::AiFileSaved { result } => match result {
+                    Ok(Some(path)) => {
+                        let fname = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        self.toast = Some((format!("Đã lưu tệp AI: {fname}"), false, Instant::now()));
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.toast = Some((e, true, Instant::now()));
+                    }
+                },
                 PickerResult::Error(e) => {
                     self.upload_status = None;
                     self.send_error = Some(e);
@@ -1665,6 +1819,13 @@ impl ZaloNativeApp {
                     }
                     self.auth_phase = AuthPhase::Authenticated;
                     self.qr_texture = None;
+                    if !self.ai_addon_available
+                        && !self.ai_settings.prompt_dismissed
+                        && !self.ai_prompt_auto_shown
+                    {
+                        self.ai_prompt_auto_shown = true;
+                        self.show_ai_modal = true;
+                    }
                 }
                 AppEvent::SelfProfileUpdated {
                     display_name,
@@ -2356,6 +2517,201 @@ impl ZaloNativeApp {
                         self.update_state = UpdateUiState::Error(error);
                     }
                 }
+                AppEvent::AiRuntimeBooted {
+                    addon_installed,
+                    addon_path,
+                    adjacent_path,
+                    settings,
+                    history,
+                } => {
+                    self.ai_addon_available = addon_installed;
+                    self.ai_addon_path = addon_path;
+                    self.ai_adjacent_path = adjacent_path;
+                    self.ai_settings = *settings;
+                    self.ai_draft_settings = self.ai_settings.clone();
+                    self.ai_messages = history;
+                    if self.auth_phase == AuthPhase::Authenticated
+                        && !self.ai_addon_available
+                        && !self.ai_settings.prompt_dismissed
+                        && !self.ai_prompt_auto_shown
+                    {
+                        self.ai_prompt_auto_shown = true;
+                        self.show_ai_modal = true;
+                    }
+                }
+                AppEvent::AiAddonAssetDiscovered { asset, manual } => {
+                    self.ai_addon_checking = false;
+                    self.ai_addon_asset = asset.map(|b| *b);
+                    if manual && self.ai_addon_asset.is_none() {
+                        self.toast = Some((
+                            "Bản phát hành GitHub chưa có tệp LVZ-AI-*-x64.exe."
+                                .to_string(),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                }
+                AppEvent::AiAddonDownloadProgress { downloaded, total } => {
+                    self.ai_addon_downloading = Some((downloaded, total));
+                    self.ai_addon_dl_error = None;
+                }
+                AppEvent::AiAddonInstalled {
+                    addon_path,
+                    version,
+                    sha256_verified,
+                } => {
+                    self.ai_addon_available = true;
+                    self.ai_addon_path = Some(addon_path);
+                    self.ai_addon_downloading = None;
+                    self.ai_addon_dl_error = None;
+                    self.ai_settings.enabled = true;
+                    self.ai_draft_settings.enabled = true;
+                    if !version.is_empty() {
+                        self.ai_settings.installed_version = version.clone();
+                        self.ai_draft_settings.installed_version = version;
+                    }
+                    let msg = if sha256_verified {
+                        "Đã tải & xác minh SHA-256 gói Trợ lý AI thành công!"
+                    } else {
+                        "Đã kích hoạt gói Trợ lý AI thành công!"
+                    };
+                    self.toast = Some((msg.to_string(), false, Instant::now()));
+                }
+                AppEvent::AiAddonDownloadFailed { error } => {
+                    self.ai_addon_downloading = None;
+                    self.ai_addon_dl_error = Some(error.clone());
+                    self.toast = Some((error, true, Instant::now()));
+                }
+                AppEvent::AiModelsLoaded { models } => {
+                    self.ai_models_loading = false;
+                    self.ai_models_error = None;
+                    self.ai_models = models;
+                }
+                AppEvent::AiModelsFailed { error } => {
+                    self.ai_models_loading = false;
+                    self.ai_models_error = Some(error);
+                }
+                AppEvent::AiTaskStarted { record } => {
+                    let mode_s = record.mode.clone();
+                    let req_id_opt = parse_ai_req_id_from_msg_id(&record.id);
+                    self.ai_messages.push(*record);
+                    let ph_id = if let Some(rid) = req_id_opt {
+                        self.ai_active_req_id = Some(rid);
+                        format!("ai_stream_{rid}")
+                    } else {
+                        format!("ai_stream_{}", Local::now().timestamp_millis())
+                    };
+                    self.ai_messages.push(AiMessageRecord {
+                        id: ph_id,
+                        role: "assistant".to_string(),
+                        mode: mode_s,
+                        content: String::new(),
+                        attachment_name: String::new(),
+                        attachment_path: String::new(),
+                        image_path: String::new(),
+                        file_path: String::new(),
+                        file_name: String::new(),
+                        file_size: 0,
+                        citations: Vec::new(),
+                        timestamp_ms: Local::now().timestamp_millis(),
+                        is_error: false,
+                        streaming: true,
+                    });
+                }
+                AppEvent::AiTaskStatus { req_id, message } => {
+                    if self.ai_active_req_id.is_none() || self.ai_active_req_id == Some(req_id) {
+                        self.ai_active_req_id = Some(req_id);
+                        self.ai_status_line = message;
+                    }
+                }
+                AppEvent::AiTaskDelta { req_id, delta } => {
+                    let ph_id = format!("ai_stream_{req_id}");
+                    if let Some(pos) = self
+                        .ai_messages
+                        .iter()
+                        .rposition(|m| m.id == ph_id || (m.role == "assistant" && m.streaming))
+                    {
+                        self.ai_messages[pos].content.push_str(&delta);
+                    } else {
+                        self.ai_messages.push(AiMessageRecord {
+                            id: ph_id,
+                            role: "assistant".to_string(),
+                            mode: self.ai_mode.as_rpc_str().to_string(),
+                            content: delta,
+                            attachment_name: String::new(),
+                            attachment_path: String::new(),
+                            image_path: String::new(),
+                            file_path: String::new(),
+                            file_name: String::new(),
+                            file_size: 0,
+                            citations: Vec::new(),
+                            timestamp_ms: Local::now().timestamp_millis(),
+                            is_error: false,
+                            streaming: true,
+                        });
+                    }
+                    self.ai_active_req_id = Some(req_id);
+                }
+                AppEvent::AiTaskCompleted { req_id, record } => {
+                    let ph_id = format!("ai_stream_{req_id}");
+                    if self.ai_active_req_id == Some(req_id) {
+                        self.ai_active_req_id = None;
+                        self.ai_status_line.clear();
+                    }
+                    let rec = *record;
+                    if let Some(pos) = self
+                        .ai_messages
+                        .iter()
+                        .rposition(|m| m.id == ph_id || (m.role == "assistant" && m.streaming))
+                    {
+                        self.ai_messages[pos] = rec;
+                    } else {
+                        self.ai_messages.push(rec);
+                    }
+                }
+                AppEvent::AiTaskFailed { req_id, error } => {
+                    let ph_id = format!("ai_stream_{req_id}");
+                    if self.ai_active_req_id == Some(req_id) {
+                        self.ai_active_req_id = None;
+                        self.ai_status_line.clear();
+                    }
+                    if let Some(pos) = self
+                        .ai_messages
+                        .iter()
+                        .rposition(|m| m.id == ph_id || (m.role == "assistant" && m.streaming))
+                    {
+                        let slot = &mut self.ai_messages[pos];
+                        slot.id = format!("ai_err_{req_id}");
+                        slot.content = error.clone();
+                        slot.streaming = false;
+                        slot.is_error = true;
+                        slot.timestamp_ms = Local::now().timestamp_millis();
+                    } else {
+                        self.ai_messages.push(AiMessageRecord {
+                            id: format!("ai_err_{req_id}"),
+                            role: "assistant".to_string(),
+                            mode: self.ai_mode.as_rpc_str().to_string(),
+                            content: error.clone(),
+                            attachment_name: String::new(),
+                            attachment_path: String::new(),
+                            image_path: String::new(),
+                            file_path: String::new(),
+                            file_name: String::new(),
+                            file_size: 0,
+                            citations: Vec::new(),
+                            timestamp_ms: Local::now().timestamp_millis(),
+                            is_error: true,
+                            streaming: false,
+                        });
+                    }
+                    self.toast = Some((error, true, Instant::now()));
+                }
+                AppEvent::AiHistoryCleared => {
+                    self.ai_messages.clear();
+                    self.ai_active_req_id = None;
+                    self.ai_status_line.clear();
+                    self.toast = Some(("Đã xóa lịch sử trò chuyện AI.".to_string(), false, Instant::now()));
+                }
                 AppEvent::WsStatusChanged(st) => {
                     self.ws_status = st;
                 }
@@ -2518,19 +2874,27 @@ impl ZaloNativeApp {
     fn switch_conversation(&mut self, conv_id: String) {
         let changing = self.selected_conv_id.as_deref() != Some(conv_id.as_str());
         if changing {
+            if conv_id == AI_CONV_ID {
+                self.show_info_panel = false;
+            }
             if let Some(prev_id) = self.selected_conv_id.as_ref() {
-                if self.draft_text.trim().is_empty() {
-                    self.drafts_by_conv.remove(prev_id);
-                } else {
-                    self.drafts_by_conv
-                        .insert(prev_id.clone(), std::mem::take(&mut self.draft_text));
+                if prev_id != AI_CONV_ID {
+                    if self.draft_text.trim().is_empty() {
+                        self.drafts_by_conv.remove(prev_id);
+                    } else {
+                        self.drafts_by_conv
+                            .insert(prev_id.clone(), std::mem::take(&mut self.draft_text));
+                    }
                 }
             }
-            self.draft_text = self
-                .drafts_by_conv
-                .get(&conv_id)
-                .cloned()
-                .unwrap_or_default();
+            self.draft_text = if conv_id == AI_CONV_ID {
+                String::new()
+            } else {
+                self.drafts_by_conv
+                    .get(&conv_id)
+                    .cloned()
+                    .unwrap_or_default()
+            };
             self.staged_photo = None;
             self.reply_target = None;
             self.ime_composing = false;
@@ -2547,6 +2911,9 @@ impl ZaloNativeApp {
             self.selected_conv_id = Some(conv_id.clone());
             self.scroll_to_bottom_once = true;
             self.fonts_dirty = true;
+        }
+        if conv_id == AI_CONV_ID {
+            return;
         }
         self.touch_messages_lru(&conv_id);
         let mut selected_conv = None;
@@ -2566,6 +2933,9 @@ impl ZaloNativeApp {
 
     fn select_conversation(&mut self, conv_id: String) {
         self.switch_conversation(conv_id.clone());
+        if conv_id == AI_CONV_ID {
+            return;
+        }
         self.viewing_history_window_conv = None;
         self.jump_target_msg_id = None;
         self.jump_pending_load = false;
@@ -3030,6 +3400,19 @@ impl ZaloNativeApp {
                         let mut paint_top_actions = |ui: &mut egui::Ui, rtl: bool| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                             let mut add_btns = |ui: &mut egui::Ui| {
+                                if paint_pill_button(
+                                    ui,
+                                    "✨ AI",
+                                    self.show_ai_modal || self.ai_addon_available,
+                                    CornerRadius::same(12),
+                                    &t,
+                                )
+                                .on_hover_text("Cài đặt gói Trợ lý AI OpenAI tùy chọn")
+                                .clicked()
+                                {
+                                    self.ai_draft_settings = self.ai_settings.clone();
+                                    self.show_ai_modal = !self.show_ai_modal;
+                                }
                                 if paint_pill_button(
                                     ui,
                                     &format!("Style: {}", self.theme.display_name()),
@@ -3655,16 +4038,25 @@ impl ZaloNativeApp {
         // 1. Left Navigation Rail
         let _ = self.render_nav_rail(ctx, t);
 
+        let ai_card = AiSidebarCardState {
+            visible: self.ai_addon_available || !self.ai_settings.prompt_dismissed,
+            addon_installed: self.ai_addon_available,
+            enabled: self.ai_settings.enabled,
+            busy: self.ai_active_req_id.is_some(),
+            model_label: self.ai_settings.model.clone(),
+        };
+
         // 2. Middle Conversation List Pane
         let ConvListRenderOutput {
             panel_rect: _,
             to_fetch_avatars,
             clicked_conv,
             open_global_search,
+            open_ai_settings,
             toggle_pin,
             toggle_unread,
             open_info,
-        } = render_conv_list_side_panel_ex(
+        } = render_conv_list_side_panel_with_ai(
             ctx,
             &mut self.search_query,
             &mut self.conv_filter,
@@ -3673,6 +4065,7 @@ impl ZaloNativeApp {
             &self.avatar_textures,
             &self.failed_images,
             self.lightbox.is_none(),
+            Some(&ai_card),
             t,
         );
 
@@ -3681,6 +4074,10 @@ impl ZaloNativeApp {
         }
         if open_global_search {
             self.show_global_search = true;
+        }
+        if open_ai_settings {
+            self.ai_draft_settings = self.ai_settings.clone();
+            self.show_ai_modal = true;
         }
         if let Some((cid, pinned)) = toggle_pin {
             if let Some(conv) = self.conversations.iter().find(|c| c.id == cid).cloned() {
@@ -3733,6 +4130,8 @@ impl ZaloNativeApp {
         let mut pending_undo: Option<ChatMessage> = None;
         let mut pending_forward: Option<ChatMessage> = None;
         let mut pending_delete: Option<ChatMessage> = None;
+        let mut pending_ai_file: Option<(ChatMessage, AiFileAction)> = None;
+        let mut pending_ai_prompt: Option<ChatMessage> = None;
         let mut open_map_target: Option<MapCoords> = None;
         let mut pending_callback: Option<bool> = None;
 
@@ -3750,11 +4149,15 @@ impl ZaloNativeApp {
                     );
                 }
 
-                let selected = self
-                    .selected_conv_id
-                    .as_ref()
-                    .and_then(|id| self.conversations.iter().find(|c| &c.id == id))
-                    .cloned();
+                let is_ai_selected = self.selected_conv_id.as_deref() == Some(AI_CONV_ID);
+                let selected = if is_ai_selected {
+                    None
+                } else {
+                    self.selected_conv_id
+                        .as_ref()
+                        .and_then(|id| self.conversations.iter().find(|c| &c.id == id))
+                        .cloned()
+                };
 
                 let can_call_selected = selected.as_ref().is_some_and(|c| {
                     !c.peer_id.is_empty()
@@ -3767,9 +4170,15 @@ impl ZaloNativeApp {
                     available: self.call_available,
                     in_call: self.in_call,
                 };
+                let ai_header_state = AiHeaderState {
+                    is_ai_conv: is_ai_selected,
+                    show_header_ai_btn: true,
+                    addon_installed: self.ai_addon_available,
+                    enabled: self.ai_settings.enabled,
+                };
 
                 // Header bar
-                let header_actions = render_chat_header_bar(
+                let header_actions = render_chat_header_bar_ex(
                     ui,
                     selected.as_ref(),
                     &self.avatar_textures,
@@ -3779,8 +4188,31 @@ impl ZaloNativeApp {
                     self.show_chat_search,
                     self.show_info_panel,
                     call_header_state,
+                    Some(ai_header_state),
                     t,
                 );
+                if header_actions.open_ai_workspace {
+                    self.select_conversation(AI_CONV_ID.to_string());
+                }
+                if header_actions.open_ai_settings {
+                    self.ai_draft_settings = self.ai_settings.clone();
+                    self.show_ai_modal = true;
+                }
+                if header_actions.ai_summarize_conv {
+                    if let Some(conv) = selected.as_ref() {
+                        self.trigger_zalo_conv_ai(conv, AiChatMode::SummarizeChat, "Tiếng Việt");
+                    }
+                }
+                if header_actions.ai_translate_conv_vi {
+                    if let Some(conv) = selected.as_ref() {
+                        self.trigger_zalo_conv_ai(conv, AiChatMode::TranslateChat, "Tiếng Việt");
+                    }
+                }
+                if header_actions.ai_translate_conv_en {
+                    if let Some(conv) = selected.as_ref() {
+                        self.trigger_zalo_conv_ai(conv, AiChatMode::TranslateChat, "English");
+                    }
+                }
                 if header_actions.mobile_sync {
                     let _ = self.worker.tx.send(UiCommand::SyncFromMobile);
                 }
@@ -3869,6 +4301,11 @@ impl ZaloNativeApp {
                     if dismiss_upd {
                         self.update_banner_dismissed = true;
                     }
+                }
+
+                if is_ai_selected {
+                    self.render_ai_workspace_pane(ctx, ui, t);
+                    return;
                 }
 
                 let Some(conv) = selected else {
@@ -4512,6 +4949,8 @@ impl ZaloNativeApp {
                             &mut pending_undo,
                             &mut pending_forward,
                             &mut pending_delete,
+                            &mut pending_ai_file,
+                            &mut pending_ai_prompt,
                             &mut open_lightbox_target,
                             &mut open_map_target,
                             &mut pending_callback,
@@ -5090,6 +5529,21 @@ impl ZaloNativeApp {
                         is_group: conv.is_group,
                         msg: Box::new(m),
                     });
+                }
+                if let Some((m, action)) = pending_ai_file {
+                    self.trigger_zalo_file_ai(&m, action);
+                }
+                if let Some(m) = pending_ai_prompt {
+                    let snippet = if m.content.trim().is_empty() {
+                        m.file_url.clone()
+                    } else {
+                        m.content.clone()
+                    };
+                    self.ai_mode = AiChatMode::Chat;
+                    self.ai_draft = format!(
+                        "Hãy giải thích hoặc dịch nội dung tin nhắn sau sang Tiếng Việt:\n\n{snippet}"
+                    );
+                    self.select_conversation(AI_CONV_ID.to_string());
                 }
             });
 
@@ -6079,6 +6533,8 @@ impl ZaloNativeApp {
         pending_undo: &mut Option<ChatMessage>,
         pending_forward: &mut Option<ChatMessage>,
         pending_delete: &mut Option<ChatMessage>,
+        pending_ai_file: &mut Option<(ChatMessage, AiFileAction)>,
+        pending_ai_prompt: &mut Option<ChatMessage>,
         open_lightbox: &mut Option<(String, String, String)>,
         open_map: &mut Option<MapCoords>,
         pending_callback: &mut Option<bool>,
@@ -6725,13 +7181,45 @@ impl ZaloNativeApp {
                                         _ => "Mở / Tải tệp",
                                     }
                                 };
-                                if is_safe_http_url(&m.file_url)
-                                    && paint_ghost_chip(ui, btn_label, link_color, ghost_hover, 6)
-                                        .on_hover_text(&m.file_url)
+                                let is_file_chip = btn_label == "Mở / Tải tệp";
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 2.0);
+                                    if is_safe_http_url(&m.file_url)
+                                        && paint_ghost_chip(ui, btn_label, link_color, ghost_hover, 6)
+                                            .on_hover_text(&m.file_url)
+                                            .clicked()
+                                    {
+                                        self.open_external_url(&m.file_url);
+                                    }
+                                    if is_file_chip && is_safe_http_url(&m.file_url) {
+                                        if paint_ghost_chip(
+                                            ui,
+                                            "AI Tóm tắt",
+                                            t.accent,
+                                            ghost_hover,
+                                            6,
+                                        )
+                                        .on_hover_text("Tải tệp và nhờ Trợ lý AI đọc tóm tắt")
                                         .clicked()
-                                {
-                                    self.open_external_url(&m.file_url);
-                                }
+                                        {
+                                            *pending_ai_file =
+                                                Some((m.clone(), AiFileAction::Summarize));
+                                        }
+                                        if paint_ghost_chip(
+                                            ui,
+                                            "AI Dịch",
+                                            t.accent,
+                                            ghost_hover,
+                                            6,
+                                        )
+                                        .on_hover_text("Tải tệp và nhờ Trợ lý AI dịch toàn bộ")
+                                        .clicked()
+                                        {
+                                            *pending_ai_file =
+                                                Some((m.clone(), AiFileAction::Translate));
+                                        }
+                                    }
+                                });
                             }
                         }
 
@@ -6948,6 +7436,19 @@ impl ZaloNativeApp {
                                             .clicked()
                                         {
                                             *pending_undo = Some(m.clone());
+                                            self.open_more_menu_id = None;
+                                        }
+                                        if paint_ghost_chip(
+                                            ui,
+                                            "Hỏi / Dịch AI",
+                                            t.accent,
+                                            t.sidebar_item_hover,
+                                            6,
+                                        )
+                                        .on_hover_text("Đưa nội dung tin nhắn sang Trợ lý AI để hỏi hoặc dịch")
+                                        .clicked()
+                                        {
+                                            *pending_ai_prompt = Some(m.clone());
                                             self.open_more_menu_id = None;
                                         }
                                         if !m.msg_id.starts_with("local-")
@@ -9927,6 +10428,1665 @@ impl ZaloNativeApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
+
+    fn next_ai_req_id(&mut self) -> u64 {
+        let id = self.ai_next_req_id.max(1);
+        self.ai_next_req_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn trigger_ai_attachment_picker(&self, ctx: &egui::Context) {
+        if self
+            .open_dialog_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard_flag = Arc::clone(&self.open_dialog_in_flight);
+        let tx = self.picker_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let _guard = AtomicFlagGuard(guard_flag);
+            if let Some(path) = pick_ai_document_or_image_file() {
+                let _ = tx.send(PickerResult::AiAttachmentPicked { path });
+                ctx_clone.request_repaint();
+            }
+        });
+    }
+
+    fn trigger_ai_addon_exe_picker(&self, ctx: &egui::Context) {
+        if self
+            .open_dialog_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard_flag = Arc::clone(&self.open_dialog_in_flight);
+        let tx = self.picker_tx.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let _guard = AtomicFlagGuard(guard_flag);
+            if let Some(path) = pick_ai_addon_exe_file() {
+                let _ = tx.send(PickerResult::AiAddonExePicked { path });
+                ctx_clone.request_repaint();
+            }
+        });
+    }
+
+    fn trigger_ai_save_file_dialog(&mut self, ctx: &egui::Context, default_name: &str, src_path: PathBuf) {
+        if self
+            .save_dialog_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.toast = Some(("Hộp thoại lưu tệp đang mở...".to_string(), false, Instant::now()));
+            return;
+        }
+        let guard_flag = Arc::clone(&self.save_dialog_in_flight);
+        let tx = self.picker_tx.clone();
+        let ctx_clone = ctx.clone();
+        let name = default_name.to_string();
+        std::thread::spawn(move || {
+            let _guard = AtomicFlagGuard(guard_flag);
+            let result = save_file_copy_dialog(&name, &src_path);
+            let _ = tx.send(PickerResult::AiFileSaved { result });
+            ctx_clone.request_repaint();
+        });
+    }
+
+    fn trigger_zalo_conv_ai(&mut self, conv: &Conversation, mode: AiChatMode, target_lang: &str) {
+        let req_id = self.next_ai_req_id();
+        self.ai_mode = mode;
+        self.ai_target_lang = target_lang.to_string();
+        self.ai_active_req_id = Some(req_id);
+        self.ai_status_line = format!("Đang phân tích hội thoại \"{}\"...", conv.name);
+        self.select_conversation(AI_CONV_ID.to_string());
+        let prompt = match mode {
+            AiChatMode::SummarizeChat => {
+                format!("Hãy tóm tắt đầy đủ các ý chính, đầu việc và kết luận quan trọng từ cuộc trò chuyện \"{}\".", conv.name)
+            }
+            _ => {
+                format!("Hãy dịch rõ ràng nội dung cuộc trò chuyện \"{}\" sang {target_lang}, giữ nguyên tên người gửi và mốc thời gian.", conv.name)
+            }
+        };
+        let _ = self.worker.tx.send(UiCommand::SendAiTask {
+            req_id,
+            mode,
+            prompt,
+            attachment_path: None,
+            attachment_name: String::new(),
+            target_lang: target_lang.to_string(),
+            export_format: None,
+            export_filename: None,
+            zalo_conv_id: Some(conv.id.clone()),
+            zalo_conv_title: conv.name.clone(),
+        });
+    }
+
+    fn trigger_zalo_file_ai(&mut self, msg: &ChatMessage, action: AiFileAction) {
+        let req_id = self.next_ai_req_id();
+        let fname = extract_zalo_file_display_name(msg);
+        let target_lang = if self.ai_target_lang.trim().is_empty() {
+            "Tiếng Việt".to_string()
+        } else {
+            self.ai_target_lang.clone()
+        };
+        self.ai_mode = match action {
+            AiFileAction::Summarize => AiChatMode::ReadFile,
+            AiFileAction::Translate => AiChatMode::TranslateFile,
+        };
+        self.ai_active_req_id = Some(req_id);
+        self.ai_status_line = format!("Đang tải tệp \"{fname}\" để AI xử lý...");
+        self.select_conversation(AI_CONV_ID.to_string());
+        let _ = self.worker.tx.send(UiCommand::AiAnalyzeRemoteZaloFile {
+            req_id,
+            url: msg.file_url.clone(),
+            filename: fname,
+            action,
+            target_lang,
+        });
+    }
+
+    fn send_ai_prompt_from_composer(&mut self) {
+        if self.ai_active_req_id.is_some() {
+            return;
+        }
+        let prompt = self.ai_draft.trim().to_string();
+        let has_attachment = self.ai_attachment_path.is_some();
+        if prompt.is_empty()
+            && !(matches!(self.ai_mode, AiChatMode::ReadFile | AiChatMode::TranslateFile)
+                && has_attachment)
+        {
+            self.toast = Some((
+                "Hãy nhập yêu cầu hoặc đính kèm tệp để AI xử lý.".to_string(),
+                true,
+                Instant::now(),
+            ));
+            return;
+        }
+        if matches!(self.ai_mode, AiChatMode::ReadFile | AiChatMode::TranslateFile) && !has_attachment
+        {
+            self.toast = Some((
+                "Chế độ đọc/dịch tệp cần chọn tệp đính kèm trước.".to_string(),
+                true,
+                Instant::now(),
+            ));
+            return;
+        }
+        let req_id = self.next_ai_req_id();
+        let attachment_path = self.ai_attachment_path.take();
+        let attachment_name = std::mem::take(&mut self.ai_attachment_name);
+        self.ai_draft.clear();
+        self.ai_active_req_id = Some(req_id);
+        self.ai_status_line = "Đang gửi yêu cầu tới OpenAI...".to_string();
+        let (export_format, export_filename) = if self.ai_mode == AiChatMode::CreateFile {
+            let fname = self.ai_export_filename.trim();
+            (
+                Some(self.ai_export_format.clone()),
+                if fname.is_empty() {
+                    None
+                } else {
+                    Some(fname.to_string())
+                },
+            )
+        } else {
+            (None, None)
+        };
+
+        let _ = self.worker.tx.send(UiCommand::SendAiTask {
+            req_id,
+            mode: self.ai_mode,
+            prompt,
+            attachment_path,
+            attachment_name,
+            target_lang: self.ai_target_lang.clone(),
+            export_format,
+            export_filename,
+            zalo_conv_id: None,
+            zalo_conv_title: String::new(),
+        });
+    }
+
+    fn ensure_local_ai_image_loaded(
+        &mut self,
+        ctx: &egui::Context,
+        image_path: &str,
+    ) -> Option<(TextureHandle, Vec2)> {
+        let p = image_path.trim();
+        if p.is_empty() {
+            return None;
+        }
+        let key = format!("local://ai/{p}");
+        if let Some(found) = self.media_textures.get(&key) {
+            return Some(found.clone());
+        }
+        if self.failed_images.contains(&key) {
+            return None;
+        }
+        let Ok(raw_bytes) = std::fs::read(p) else {
+            self.record_failed_image(key, "Không đọc được file ảnh AI".to_string());
+            return None;
+        };
+        let Ok(dyn_img) = image::load_from_memory(&raw_bytes) else {
+            self.record_failed_image(key, "Dữ liệu ảnh AI không hợp lệ".to_string());
+            return None;
+        };
+        let (pw, ph, rgba) = resize_media_rgba(dyn_img, 1024);
+        let color_img = ColorImage::from_rgba_unmultiplied([pw, ph], &rgba);
+        let tex = ctx.load_texture(format!("med:{key}"), color_img, TextureOptions::LINEAR);
+        let sz = Vec2::new(pw as f32, ph as f32);
+        self.media_textures.insert(key.clone(), (tex.clone(), sz));
+        self.media_order.retain(|k| k != &key);
+        self.media_order.push_back(key);
+        while self.media_order.len() > MAX_MEDIA_CACHE {
+            if let Some(old) = self.media_order.pop_front() {
+                self.media_textures.remove(&old);
+                self.requested_images.remove(&format!("m:{old}"));
+            }
+        }
+        Some((tex, sz))
+    }
+
+    fn open_ai_image_in_lightbox(
+        &mut self,
+        ctx: &egui::Context,
+        image_path: &str,
+        title: &str,
+    ) {
+        let p = image_path.trim();
+        if p.is_empty() {
+            return;
+        }
+        let Ok(raw_bytes) = std::fs::read(p) else {
+            self.toast = Some(("Không đọc được file ảnh để phóng to.".to_string(), true, Instant::now()));
+            return;
+        };
+        let Ok(dyn_img) = image::load_from_memory(&raw_bytes) else {
+            self.toast = Some(("File ảnh không đúng định dạng.".to_string(), true, Instant::now()));
+            return;
+        };
+        let rgba8 = dyn_img.to_rgba8();
+        let w = rgba8.width() as usize;
+        let h = rgba8.height() as usize;
+        let rgba_vec = rgba8.into_raw();
+        let key = format!("local://ai/{p}");
+        let color_img = ColorImage::from_rgba_unmultiplied([w, h], &rgba_vec);
+        let tex = ctx.load_texture(format!("lb-ai:{key}"), color_img, TextureOptions::LINEAR);
+        let size = Vec2::new(w as f32, h as f32);
+        self.lightbox = Some(ImageLightboxState {
+            items: vec![LightboxItem {
+                conv_id: AI_CONV_ID.to_string(),
+                msg_id: String::new(),
+                thumb_url: key.clone(),
+                file_url: key.clone(),
+                title: title.to_string(),
+                failed_urls: HashSet::new(),
+            }],
+            index: 0,
+            active_url: key.clone(),
+            tried_urls: HashSet::new(),
+            loading: false,
+            error: None,
+            full_tex: Some(LightboxFullTex {
+                url: key,
+                tex,
+                size,
+                width: w,
+                height: h,
+                rgba: Arc::new(rgba_vec),
+            }),
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            status_note: None,
+            wheel_accum: 0.0,
+            last_wheel_zoom: None,
+            took_focus: false,
+            last_top_bar_rect: Rect::NOTHING,
+            last_view_rect: Rect::NOTHING,
+            last_img_rect: None,
+            last_card_rect: None,
+        });
+    }
+
+    fn render_ai_workspace_pane(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, t: ThemeSpec) {
+        if !self.any_modal_open() {
+            let dropped: Option<PathBuf> = ctx.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|df| df.path.clone())
+                    .find(|p| p.is_file())
+            });
+            if let Some(path) = dropped {
+                let fname = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "file".to_string());
+                self.ai_attachment_name = fname.clone();
+                self.ai_attachment_path = Some(path);
+                if !matches!(self.ai_mode, AiChatMode::ReadFile | AiChatMode::TranslateFile) {
+                    self.ai_mode = AiChatMode::ReadFile;
+                }
+                self.toast = Some((format!("Đã đính kèm cho AI: {fname}"), false, Instant::now()));
+            }
+        }
+
+        // Top warning banner when add-on not installed, disabled, or missing API key
+        if !self.ai_addon_available
+            || !self.ai_settings.enabled
+            || self.ai_settings.api_key.trim().is_empty()
+        {
+            Frame::new()
+                .fill(t.card_bg)
+                .stroke(Stroke::new(1.0_f32, t.accent))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(14, 10))
+                .outer_margin(Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    let (banner_title, banner_desc, btn_txt) = if !self.ai_addon_available {
+                        (
+                            "Gói Trợ lý AI OpenAI (tùy chọn) chưa được cài đặt",
+                            "LVZ-AI.exe không gộp vào LVZ.exe để giữ bản cài đặt gọn nhẹ. Tải thêm từ GitHub Releases hoặc chọn file có sẵn.",
+                            "Cài đặt / Tải gói AI...",
+                        )
+                    } else if !self.ai_settings.enabled {
+                        (
+                            "Trợ lý AI đang tạm tắt",
+                            "Bạn có thể bật lại bất kỳ lúc nào trong Cài đặt AI.",
+                            "Bật & Cấu hình AI...",
+                        )
+                    } else {
+                        (
+                            "Chưa nhập API Key OpenAI",
+                            "Nhập API key & Base URL trong Cài đặt AI (được mã hóa an toàn bằng Windows DPAPI).",
+                            "Nhập API Key...",
+                        )
+                    };
+                    let _ = render_right_action_row(
+                        ui,
+                        32.0,
+                        |ui| {
+                            if paint_gradient_cta_button(
+                                ui,
+                                btn_txt,
+                                Vec2::new(150.0, 30.0),
+                                CornerRadius::same(10),
+                                &t,
+                            )
+                            .clicked()
+                            {
+                                self.ai_draft_settings = self.ai_settings.clone();
+                                self.show_ai_modal = true;
+                            }
+                        },
+                        |ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(banner_title).size(12.5).strong().color(t.text_primary));
+                                ui.label(RichText::new(banner_desc).size(11.5).color(t.text_muted));
+                            });
+                        },
+                    );
+                });
+        }
+
+        let mut open_lightbox_img: Option<(String, String)> = None;
+        let mut save_file_req: Option<(String, PathBuf)> = None;
+        let mut send_zalo_req: Option<(PathBuf, String, bool)> = None;
+        let mut open_external_link: Option<String> = None;
+        let mut starter_click: Option<(AiChatMode, &str)> = None;
+
+        let extra_row_h = if matches!(
+            self.ai_mode,
+            AiChatMode::TranslateFile | AiChatMode::CreateFile | AiChatMode::ReadFile | AiChatMode::Chat
+        ) {
+            34.0
+        } else {
+            0.0
+        };
+        let attach_h = if self.ai_attachment_path.is_some() { 26.0 } else { 0.0 };
+        let status_h = if self.ai_active_req_id.is_some() && !self.ai_status_line.is_empty() {
+            24.0
+        } else {
+            0.0
+        };
+        let dock_est_h = 148.0 + extra_row_h + attach_h + status_h;
+        let msg_area_h = (ui.available_height() - dock_est_h).max(160.0);
+
+        ScrollArea::vertical()
+            .id_salt("ai-msg-scroll")
+            .max_height(msg_area_h)
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(10.0);
+                if self.ai_messages.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(20.0);
+                        let card_cr = CornerRadius::same(16);
+                        let outer_r = ui.available_rect_before_wrap();
+                        let card_w = outer_r.width().clamp(240.0, 540.0);
+                        ui.allocate_ui(Vec2::new(card_w, 0.0), |ui| {
+                            let border_slot = ui.painter().add(Shape::Noop);
+                            let card_inner = Frame::new()
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(card_cr)
+                                .inner_margin(Margin::same(18))
+                                .show(ui, |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            RichText::new("✨ Trợ lý AI OpenAI cho LVZ")
+                                                .size(17.0)
+                                                .strong()
+                                                .color(t.text_primary),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Model: {} • Giao thức: {} • Mã hóa API key bằng DPAPI",
+                                                self.ai_settings.model, self.ai_settings.wire_api
+                                            ))
+                                            .size(11.5)
+                                            .color(t.text_muted),
+                                        );
+                                        ui.add_space(12.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                            for (mode, label, sample_prompt) in [
+                                                (
+                                                    AiChatMode::WebSearch,
+                                                    "🔎 Tìm thông tin Web mới nhất",
+                                                    "Tìm giúp tôi thông tin mới nhất hôm nay về giá vàng SJC và tỷ giá USD/VND tại Việt Nam.",
+                                                ),
+                                                (
+                                                    AiChatMode::GenerateImage,
+                                                    "🎨 Tạo ảnh AI sắc nét",
+                                                    "Tạo một bức ảnh minh họa bàn làm việc công nghệ ban đêm phong cách cyberpunk ánh tím xanh, độ chi tiết cao.",
+                                                ),
+                                                (
+                                                    AiChatMode::CreateFile,
+                                                    "📄 Tạo & Xuất file Word/PDF",
+                                                    "Lập một bản kế hoạch triển khai dự án phần mềm 4 tuần gồm mục tiêu, mốc tiến độ và bảng phân công nhiệm vụ.",
+                                                ),
+                                            ] {
+                                                if paint_pill_button(
+                                                    ui,
+                                                    label,
+                                                    false,
+                                                    CornerRadius::same(10),
+                                                    &t,
+                                                )
+                                                .clicked()
+                                                {
+                                                    starter_click = Some((mode, sample_prompt));
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new("Mẹo: Kéo thả tệp PDF, DOCX, XLSX, PPTX, TXT hoặc ảnh PNG/JPG trực tiếp vào cửa sổ này để đọc, tóm tắt hoặc dịch.")
+                                                .size(11.5)
+                                                .color(t.text_muted),
+                                        );
+                                    });
+                                });
+                            let r = card_inner.response.rect;
+                            let grad_stops = ai_gradient_border_stops(t);
+                            paint_soft_shadow(ui.painter(), r, card_cr, t.shadow_color, 14, [0, 4]);
+                            let mut shapes = rounded_gradient_shapes(
+                                r,
+                                card_cr,
+                                &grad_stops,
+                                GradientAxis::Diagonal,
+                                None,
+                            );
+                            shapes.push(Shape::rect_filled(
+                                r.shrink(2.0),
+                                CornerRadius::same(14),
+                                t.card_bg,
+                            ));
+                            ui.painter().set(border_slot, Shape::Vec(shapes));
+                        });
+                    });
+                } else {
+                    let count = self.ai_messages.len();
+                    for idx in 0..count {
+                        let rec = self.ai_messages[idx].clone();
+                        self.render_ai_message_card(
+                            ctx,
+                            ui,
+                            &rec,
+                            t,
+                            &mut open_lightbox_img,
+                            &mut save_file_req,
+                            &mut send_zalo_req,
+                            &mut open_external_link,
+                        );
+                    }
+                }
+                ui.add_space(8.0);
+            });
+
+        if let Some((mode, sample)) = starter_click {
+            self.ai_mode = mode;
+            self.ai_draft = sample.to_string();
+        }
+        if let Some((path, title)) = open_lightbox_img {
+            self.open_ai_image_in_lightbox(ctx, &path, &title);
+        }
+        if let Some((name, path)) = save_file_req {
+            self.trigger_ai_save_file_dialog(ctx, &name, path);
+        }
+        if let Some((path, filename, is_image)) = send_zalo_req {
+            self.ai_send_modal = Some(AiSendToZaloModal {
+                path,
+                filename,
+                is_image,
+                filter: String::new(),
+            });
+        }
+        if let Some(url) = open_external_link {
+            self.open_external_url(&url);
+        }
+
+        // Floating Elevated AI Composer Dock
+        Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .inner_margin(Margin::symmetric(16, 8))
+            .show(ui, |ui| {
+                let dock_cr = CornerRadius::same(if t.card_radius <= 4 { 4 } else { 16 });
+                let dock_slot = ui.painter().add(Shape::Noop);
+                let dock_resp = Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .corner_radius(dock_cr)
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        // Row 1: Mode pills + Clear history button
+                        let pill_r = CornerRadius::same(10);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
+                            for mode in [
+                                AiChatMode::Chat,
+                                AiChatMode::WebSearch,
+                                AiChatMode::GenerateImage,
+                                AiChatMode::ReadFile,
+                                AiChatMode::TranslateFile,
+                                AiChatMode::CreateFile,
+                            ] {
+                                if paint_pill_button(
+                                    ui,
+                                    mode.display_label(),
+                                    self.ai_mode == mode,
+                                    pill_r,
+                                    &t,
+                                )
+                                .clicked()
+                                {
+                                    self.ai_mode = mode;
+                                }
+                            }
+                            if !self.ai_messages.is_empty()
+                                && paint_pill_button(ui, "Xóa lịch sử", false, pill_r, &t)
+                                    .on_hover_text("Xóa toàn bộ lịch sử trò chuyện AI cục bộ")
+                                    .clicked()
+                            {
+                                let _ = self.worker.tx.send(UiCommand::ClearAiHistory);
+                            }
+                        });
+
+                        ui.add_space(6.0);
+
+                        // Row 2: Contextual controls (attach file, target language, export format/name)
+                        if matches!(
+                            self.ai_mode,
+                            AiChatMode::Chat
+                                | AiChatMode::ReadFile
+                                | AiChatMode::TranslateFile
+                                | AiChatMode::CreateFile
+                        ) {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                if matches!(
+                                    self.ai_mode,
+                                    AiChatMode::Chat | AiChatMode::ReadFile | AiChatMode::TranslateFile
+                                ) && paint_pill_button(
+                                    ui,
+                                    "Đính kèm PDF/DOCX/Ảnh...",
+                                    self.ai_attachment_path.is_some(),
+                                    pill_r,
+                                    &t,
+                                )
+                                .clicked()
+                                {
+                                    self.trigger_ai_attachment_picker(ctx);
+                                }
+                                if self.ai_mode == AiChatMode::TranslateFile {
+                                    ui.label(
+                                        RichText::new("Dịch sang:")
+                                            .size(11.5)
+                                            .color(t.text_muted),
+                                    );
+                                    for lang in ["Tiếng Việt", "English", "日本語", "한국어", "中文"] {
+                                        if paint_pill_button(
+                                            ui,
+                                            lang,
+                                            self.ai_target_lang == lang,
+                                            CornerRadius::same(8),
+                                            &t,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.ai_target_lang = lang.to_string();
+                                        }
+                                    }
+                                }
+                                if self.ai_mode == AiChatMode::CreateFile {
+                                    ui.label(
+                                        RichText::new("Định dạng:")
+                                            .size(11.5)
+                                            .color(t.text_muted),
+                                    );
+                                    for fmt in ["docx", "pdf", "csv", "json", "md", "txt", "html"] {
+                                        if paint_pill_button(
+                                            ui,
+                                            &fmt.to_uppercase(),
+                                            self.ai_export_format == fmt,
+                                            CornerRadius::same(8),
+                                            &t,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.ai_export_format = fmt.to_string();
+                                        }
+                                    }
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.ai_export_filename)
+                                            .hint_text("Tên file (tùy chọn)")
+                                            .desired_width(130.0),
+                                    );
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+
+                        if self.ai_attachment_path.is_some() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("📎 Đính kèm: {}", self.ai_attachment_name))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(t.accent),
+                                );
+                                if ui.small_button("× Bỏ đính kèm").clicked() {
+                                    self.ai_attachment_path = None;
+                                    self.ai_attachment_name.clear();
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+
+                        if let Some(req_id) = self.ai_active_req_id {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                let msg = if self.ai_status_line.is_empty() {
+                                    "AI đang xử lý..."
+                                } else {
+                                    self.ai_status_line.as_str()
+                                };
+                                ui.label(RichText::new(msg).size(11.5).color(t.accent));
+                                if ui.small_button("Dừng").clicked() {
+                                    let _ = self.worker.tx.send(UiCommand::CancelAiTask { req_id });
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+
+                        // Input row + Send button
+                        let draft_id = egui::Id::new("lvz-ai-prompt-draft");
+                        let draft_focused = ctx.memory(|m| m.focused()) == Some(draft_id);
+                        let enter_pressed = draft_focused
+                            && !self.ime_composing
+                            && self.ai_active_req_id.is_none()
+                            && ctx.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            });
+                        if enter_pressed {
+                            self.send_ai_prompt_from_composer();
+                        }
+
+                        let row_w = ui.available_width().max(160.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(row_w, 48.0),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                if let Some(req_id) = self.ai_active_req_id {
+                                    if paint_pill_button(
+                                        ui,
+                                        "Dừng AI",
+                                        true,
+                                        CornerRadius::same(10),
+                                        &t,
+                                    )
+                                    .clicked()
+                                    {
+                                        let _ = self.worker.tx.send(UiCommand::CancelAiTask { req_id });
+                                    }
+                                } else if paint_gradient_cta_button(
+                                    ui,
+                                    "Gửi AI",
+                                    Vec2::new(82.0, 42.0),
+                                    CornerRadius::same(12),
+                                    &t,
+                                )
+                                .clicked()
+                                {
+                                    self.send_ai_prompt_from_composer();
+                                }
+
+                                let input_w = (ui.available_width() - 6.0).max(80.0);
+                                let hint = match self.ai_mode {
+                                    AiChatMode::Chat => "Hỏi Trợ lý AI bất cứ điều gì... (Enter gửi • Shift+Enter xuống dòng)",
+                                    AiChatMode::WebSearch => "Nhập chủ đề cần tìm thông tin trực tiếp trên Web...",
+                                    AiChatMode::GenerateImage => "Mô tả chi tiết hình ảnh bạn muốn AI vẽ/tạo...",
+                                    AiChatMode::ReadFile => "Đính kèm PDF/DOCX/XLSX/TXT/ảnh rồi nhập câu hỏi (hoặc để trống để tóm tắt)...",
+                                    AiChatMode::TranslateFile => "Đính kèm PDF/DOCX/TXT rồi nhập hướng dẫn dịch thêm (hoặc để trống để dịch toàn bộ)...",
+                                    AiChatMode::CreateFile => "Mô tả nội dung file bạn muốn AI soạn thảo & xuất...",
+                                    _ => "Nhập yêu cầu cho AI...",
+                                };
+                                Frame::new()
+                                    .fill(t.input_bg)
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if draft_focused { t.accent } else { t.border },
+                                    ))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut self.ai_draft)
+                                                .id(draft_id)
+                                                .frame(false)
+                                                .hint_text(hint)
+                                                .desired_rows(2)
+                                                .desired_width((input_w - 22.0).max(64.0)),
+                                        );
+                                    });
+                            },
+                        );
+                    });
+                paint_elevated_card_bg(
+                    ui.painter(),
+                    dock_slot,
+                    dock_resp.response.rect,
+                    dock_cr,
+                    t.surface_glass,
+                    Stroke::new(1.0_f32, t.border),
+                    Some((t.shadow_color, 14, [0, 3])),
+                );
+            });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_ai_message_card(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        rec: &AiMessageRecord,
+        t: ThemeSpec,
+        open_lightbox_img: &mut Option<(String, String)>,
+        save_file_req: &mut Option<(String, PathBuf)>,
+        send_zalo_req: &mut Option<(PathBuf, String, bool)>,
+        open_external_link: &mut Option<String>,
+    ) {
+        let is_user = rec.role == "user";
+        let avail_w = ui.available_width().max(180.0);
+        let bubble_max_w = (avail_w * 0.80).clamp(160.0, 680.0);
+        let bubble_cr = CornerRadius {
+            nw: 14,
+            ne: 14,
+            sw: if is_user { 14 } else { 5 },
+            se: if is_user { 5 } else { 14 },
+        };
+        let layout = if is_user {
+            Layout::right_to_left(Align::Min)
+        } else {
+            Layout::left_to_right(Align::Min)
+        };
+
+        let cached_ai_img = if !is_user && !rec.image_path.trim().is_empty() {
+            self.ensure_local_ai_image_loaded(ctx, &rec.image_path)
+        } else {
+            None
+        };
+
+        ui.with_layout(layout, |ui| {
+            ui.set_max_width(avail_w);
+            ui.add_space(if is_user { 12.0 } else { 14.0 });
+            let bg_slot = ui.painter().add(Shape::Noop);
+            let frame_resp = Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .corner_radius(bubble_cr)
+                .inner_margin(Margin::symmetric(13, 10))
+                .show(ui, |ui| {
+                    ui.set_max_width(bubble_max_w);
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        // Top metadata line: AI/User + Mode badge + time
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+                            let sender_lbl = if is_user { "Bạn" } else { "✨ Trợ lý AI" };
+                            ui.label(
+                                RichText::new(sender_lbl)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(if is_user { t.self_bubble_meta } else { t.accent }),
+                            );
+                            if !rec.mode.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("[{}]", ai_mode_badge_label(&rec.mode)))
+                                        .size(10.5)
+                                        .color(t.text_muted),
+                                );
+                            }
+                            if rec.streaming {
+                                ui.spinner();
+                                ui.label(RichText::new("Đang tạo phản hồi...").size(10.5).color(t.accent));
+                            }
+                        });
+
+                        if !rec.attachment_name.is_empty() {
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(format!("📎 Tệp đính kèm: {}", rec.attachment_name))
+                                    .size(11.5)
+                                    .color(t.accent),
+                            );
+                        }
+
+                        if !rec.content.trim().is_empty() {
+                            ui.add_space(4.0);
+                            let text_col = if rec.is_error {
+                                t.error_fg
+                            } else if is_user {
+                                t.self_bubble_text
+                            } else {
+                                t.peer_bubble_text
+                            };
+                            self.render_rich_text_block(
+                                ctx,
+                                ui,
+                                &rec.content,
+                                13.5,
+                                text_col,
+                                t.accent,
+                            );
+                        }
+
+                        // Inline Generated Image
+                        if let Some((tex, sz)) = cached_ai_img {
+                            ui.add_space(8.0);
+                            let max_img_w = 320.0_f32.min((bubble_max_w - 26.0).max(120.0));
+                            let scale = (max_img_w / sz.x.max(1.0)).min(1.0);
+                            let img_resp = ui
+                                .add(
+                                    egui::Image::new((tex.id(), sz * scale))
+                                        .sense(Sense::click()),
+                                )
+                                .on_hover_text("Nhấp để xem phóng to trong trình xem ảnh LVZ");
+                            if img_resp.clicked() {
+                                *open_lightbox_img =
+                                    Some((rec.image_path.clone(), "Ảnh do AI tạo".to_string()));
+                            }
+                            ui.add_space(6.0);
+                            let img_pb = PathBuf::from(&rec.image_path);
+                            let fname = img_pb
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "ai_generated.png".to_string());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                if paint_pill_button(ui, "Phóng to", false, CornerRadius::same(8), &t)
+                                    .clicked()
+                                {
+                                    *open_lightbox_img =
+                                        Some((rec.image_path.clone(), "Ảnh do AI tạo".to_string()));
+                                }
+                                if paint_pill_button(ui, "Lưu PNG...", false, CornerRadius::same(8), &t)
+                                    .clicked()
+                                {
+                                    *save_file_req = Some((fname.clone(), img_pb.clone()));
+                                }
+                                if paint_gradient_cta_button(
+                                    ui,
+                                    "Gửi sang Zalo...",
+                                    Vec2::new(118.0, 26.0),
+                                    CornerRadius::same(8),
+                                    &t,
+                                )
+                                .clicked()
+                                {
+                                    *send_zalo_req = Some((img_pb, fname, true));
+                                }
+                            });
+                        }
+
+                        // Created / Exported File Card
+                        if !rec.file_path.trim().is_empty() {
+                            ui.add_space(8.0);
+                            let fp = PathBuf::from(&rec.file_path);
+                            let fname = if rec.file_name.trim().is_empty() {
+                                fp.file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "output.txt".to_string())
+                            } else {
+                                rec.file_name.clone()
+                            };
+                            Frame::new()
+                                .fill(t.input_bg)
+                                .stroke(Stroke::new(1.0_f32, t.border))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "📄 {} ({})",
+                                            fname,
+                                            format_file_size(rec.file_size)
+                                        ))
+                                        .size(12.5)
+                                        .strong()
+                                        .color(t.text_primary),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                        if paint_pill_button(
+                                            ui,
+                                            "Lưu file...",
+                                            false,
+                                            CornerRadius::same(8),
+                                            &t,
+                                        )
+                                        .clicked()
+                                        {
+                                            *save_file_req = Some((fname.clone(), fp.clone()));
+                                        }
+                                        if fp.is_file()
+                                            && paint_pill_button(
+                                                ui,
+                                                "Mở thư mục",
+                                                false,
+                                                CornerRadius::same(8),
+                                                &t,
+                                            )
+                                            .clicked()
+                                        {
+                                            let _ = std::process::Command::new("explorer")
+                                                .arg(format!("/select,{}", fp.display()))
+                                                .spawn();
+                                        }
+                                        if fp.is_file()
+                                            && paint_gradient_cta_button(
+                                                ui,
+                                                "Gửi sang Zalo...",
+                                                Vec2::new(118.0, 26.0),
+                                                CornerRadius::same(8),
+                                                &t,
+                                            )
+                                            .clicked()
+                                        {
+                                            *send_zalo_req = Some((fp, fname, false));
+                                        }
+                                    });
+                                });
+                        }
+
+                        // Clickable Web Search Citations
+                        if !rec.citations.is_empty() {
+                            ui.add_space(6.0);
+                            Frame::new()
+                                .fill(t.quote_bg)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Nguồn tham khảo Web:")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(t.text_muted),
+                                    );
+                                    for c in &rec.citations {
+                                        if is_safe_http_url(&c.url) {
+                                            let lbl = clamp_ui_text(&c.title, 60);
+                                            let resp = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!("🔗 {lbl}"))
+                                                            .size(11.5)
+                                                            .color(t.accent)
+                                                            .underline(),
+                                                    )
+                                                    .truncate()
+                                                    .sense(Sense::click()),
+                                                )
+                                                .on_hover_text(&c.url);
+                                            if resp.clicked() {
+                                                *open_external_link = Some(c.url.clone());
+                                            }
+                                        }
+                                    }
+                                });
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format_ts(rec.timestamp_ms))
+                                    .size(10.5)
+                                    .color(t.text_muted),
+                            );
+                            if !rec.content.trim().is_empty()
+                                && paint_ghost_chip(ui, "Chép", t.text_muted, t.sidebar_item_hover, 6)
+                                    .clicked()
+                            {
+                                ctx.copy_text(rec.content.clone());
+                            }
+                        });
+                    });
+                });
+
+            let rect = frame_resp.response.rect;
+            if is_user && t.has_gradients {
+                paint_gradient_card_bg(
+                    ui.painter(),
+                    bg_slot,
+                    rect,
+                    bubble_cr,
+                    &t.self_bubble_stops(),
+                    GradientAxis::Diagonal,
+                    Some(Stroke::new(1.0_f32, t.self_bubble_border)),
+                    Some((t.shadow_color, 10, [0, 2])),
+                );
+            } else {
+                let border_col = if rec.is_error {
+                    t.error_fg
+                } else {
+                    t.peer_bubble_border
+                };
+                paint_elevated_card_bg(
+                    ui.painter(),
+                    bg_slot,
+                    rect,
+                    bubble_cr,
+                    t.peer_bubble_bg,
+                    Stroke::new(1.0_f32, border_col),
+                    Some((t.shadow_color, 10, [0, 2])),
+                );
+                if !is_user && !rec.is_error && t.has_gradients {
+                    let strip = Rect::from_min_size(
+                        Pos2::new(rect.left() + 14.0, rect.top() + 1.0),
+                        Vec2::new((rect.width() - 28.0).max(0.0), 2.0),
+                    );
+                    if strip.width() > 4.0 {
+                        paint_rounded_gradient(
+                            ui.painter(),
+                            strip,
+                            CornerRadius::same(1),
+                            &ai_gradient_border_stops(t),
+                            GradientAxis::Horizontal,
+                            None,
+                        );
+                    }
+                }
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    fn render_ai_send_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.ai_send_modal.take() else {
+            return;
+        };
+        let t = self.theme.spec();
+        let max_sz = modal_inner_max_size(ctx, Vec2::new(280.0, 220.0));
+        let modal_w = 430.0_f32.min(max_sz.x);
+        let modal_h = 420.0_f32.min(max_sz.y);
+
+        let mut open = true;
+        let mut chosen_conv: Option<Conversation> = None;
+        egui::Window::new(format!("Gửi \"{}\" sang Zalo", clamp_ui_text(&modal.filename, 28)))
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .fixed_size(Vec2::new(modal_w, modal_h))
+            .max_size(max_sz)
+            .constrain_to(ctx.screen_rect())
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut modal.filter)
+                        .hint_text("Tìm nhanh tên bạn bè / nhóm nhận...")
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(6.0);
+                let q = modal.filter.trim().to_lowercase();
+                let list_h = (modal_h - 90.0).max(120.0);
+                ScrollArea::vertical()
+                    .id_salt("ai-send-zalo-list")
+                    .max_height(list_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for c in &self.conversations {
+                            if !q.is_empty() && !c.name.to_lowercase().contains(&q) {
+                                continue;
+                            }
+                            if paint_popup_menu_item(ui, &c.name, &t).clicked() {
+                                chosen_conv = Some(c.clone());
+                            }
+                        }
+                    });
+            });
+
+        if let Some(conv) = chosen_conv {
+            if modal.is_image {
+                let path = modal.path;
+                let fname = modal.filename;
+                match std::fs::read(&path).and_then(|bytes| {
+                    let img = image::load_from_memory(&bytes)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                    Ok((bytes, img.width(), img.height()))
+                }) {
+                    Ok((bytes, w, h)) => {
+                        let _ = self.worker.tx.send(UiCommand::SendPhotoBytes {
+                            conv_id: conv.id.clone(),
+                            peer_id: conv.peer_id,
+                            is_group: conv.is_group,
+                            filename: fname,
+                            bytes,
+                            width: w,
+                            height: h,
+                            caption: String::new(),
+                        });
+                        self.toast = Some((
+                            format!("Đã gửi ảnh AI sang \"{}\"", conv.name),
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                    Err(e) => {
+                        self.toast = Some((
+                            format!("Không đọc được ảnh AI để gửi: {e}"),
+                            true,
+                            Instant::now(),
+                        ));
+                    }
+                }
+            } else {
+                let _ = self.worker.tx.send(UiCommand::SendFilePath {
+                    conv_id: conv.id.clone(),
+                    peer_id: conv.peer_id,
+                    is_group: conv.is_group,
+                    path: modal.path,
+                });
+                self.toast = Some((
+                    format!("Đã gửi tệp \"{}\" sang \"{}\"", modal.filename, conv.name),
+                    false,
+                    Instant::now(),
+                ));
+            }
+            return;
+        }
+
+        if open {
+            self.ai_send_modal = Some(modal);
+        }
+    }
+
+    fn render_ai_setup_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_ai_modal;
+        let t = self.theme.spec();
+        let max_sz = modal_inner_max_size(ctx, Vec2::new(300.0, 240.0));
+        let modal_w = 560.0_f32.min((max_sz.x - 12.0).max(260.0));
+        let modal_h = 420.0_f32.min((max_sz.y - 24.0).max(190.0));
+
+        let mut close_clicked = false;
+        let mut dismiss_clicked = false;
+        let mut download_clicked = false;
+        let mut cancel_dl_clicked = false;
+        let mut check_addon_clicked = false;
+        let mut use_adjacent_clicked = false;
+        let mut browse_exe_clicked = false;
+        let mut save_settings_clicked = false;
+        let mut fetch_models_clicked = false;
+        let mut toggle_enabled: Option<bool> = None;
+
+        egui::Window::new("Trợ lý AI OpenAI (Tùy chọn mở rộng)")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_size(Vec2::new(modal_w, modal_h))
+            .max_size(max_sz)
+            .constrain_to(ctx.screen_rect())
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(modal_w.min(540.0));
+                ScrollArea::vertical()
+                    .id_salt("lvz-ai-setup-scroll")
+                    .max_height((modal_h - 8.0).max(160.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        // Explicit Optional / Unbundled Notice Card
+                        Frame::new()
+                            .fill(t.input_bg)
+                            .stroke(Stroke::new(1.0_f32, t.accent))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Gói mở rộng tùy chọn — KHÔNG gộp vào LVZ.exe / LVZ-Setup")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(t.accent),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("Tính năng AI OpenAI chạy bằng gói phụ LVZ-AI.exe tách rời khỏi bản phát hành chính để giữ LVZ luôn nhẹ. Nếu không cần hoặc bấm Bỏ qua, mọi chức năng Zalo (nhắn tin, gọi điện, đồng bộ) vẫn hoạt động bình thường.")
+                                        .size(11.5)
+                                        .color(t.text_primary),
+                                );
+                            });
+
+                        ui.add_space(10.0);
+
+                        // Add-on Install / Status Section
+                        Frame::new()
+                            .fill(t.card_bg)
+                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("1. Trạng thái gói mở rộng LVZ-AI.exe:")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(t.text_primary),
+                                    );
+                                    if self.ai_addon_available {
+                                        let ver = if self.ai_settings.installed_version.trim().is_empty() {
+                                            "Đã cài".to_string()
+                                        } else {
+                                            format!("Đã cài v{}", self.ai_settings.installed_version)
+                                        };
+                                        ui.label(
+                                            RichText::new(format!("• {ver}"))
+                                                .size(12.0)
+                                                .strong()
+                                                .color(t.online_dot),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new("• Chưa cài (Tùy chọn)")
+                                                .size(12.0)
+                                                .strong()
+                                                .color(t.warn_fg),
+                                        );
+                                    }
+                                });
+
+                                if let Some(path) = &self.ai_addon_path {
+                                    ui.label(
+                                        RichText::new(format!("Đường dẫn: {}", path.display()))
+                                            .size(11.0)
+                                            .color(t.text_muted),
+                                    );
+                                }
+
+                                if let Some((dl, total)) = self.ai_addon_downloading {
+                                    ui.add_space(6.0);
+                                    let frac = if total > 0 {
+                                        (dl as f32 / total as f32).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    ui.add(
+                                        egui::ProgressBar::new(frac).text(format!(
+                                            "Đang tải LVZ-AI: {} / {}",
+                                            format_file_size(dl),
+                                            format_file_size(total)
+                                        )),
+                                    );
+                                    ui.add_space(4.0);
+                                    if paint_pill_button(ui, "Hủy tải", false, CornerRadius::same(8), &t)
+                                        .clicked()
+                                    {
+                                        cancel_dl_clicked = true;
+                                    }
+                                } else {
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                        let dl_label = if let Some(asset) = &self.ai_addon_asset {
+                                            format!(
+                                                "Tải & Cài LVZ-AI v{} ({})",
+                                                asset.version,
+                                                format_file_size(asset.asset_size)
+                                            )
+                                        } else if self.ai_addon_available {
+                                            "Cập nhật lại LVZ-AI từ GitHub".to_string()
+                                        } else {
+                                            "Tải & Cài đặt Gói AI từ GitHub".to_string()
+                                        };
+                                        if paint_gradient_cta_button(
+                                            ui,
+                                            &dl_label,
+                                            Vec2::new(190.0, 30.0),
+                                            CornerRadius::same(10),
+                                            &t,
+                                        )
+                                        .clicked()
+                                        {
+                                            download_clicked = true;
+                                        }
+                                        if let Some(_adj) = &self.ai_adjacent_path {
+                                            if !self.ai_addon_available
+                                                && paint_pill_button(
+                                                    ui,
+                                                    "Dùng LVZ-AI.exe cạnh app",
+                                                    false,
+                                                    CornerRadius::same(8),
+                                                    &t,
+                                                )
+                                                .clicked()
+                                            {
+                                                use_adjacent_clicked = true;
+                                            }
+                                        }
+                                        if paint_pill_button(
+                                            ui,
+                                            "Chọn file LVZ-AI.exe...",
+                                            false,
+                                            CornerRadius::same(8),
+                                            &t,
+                                        )
+                                        .clicked()
+                                        {
+                                            browse_exe_clicked = true;
+                                        }
+                                        if paint_pill_button(
+                                            ui,
+                                            if self.ai_addon_checking {
+                                                "Đang kiểm tra..."
+                                            } else {
+                                                "Kiểm tra bản gói"
+                                            },
+                                            false,
+                                            CornerRadius::same(8),
+                                            &t,
+                                        )
+                                        .clicked()
+                                            && !self.ai_addon_checking
+                                        {
+                                            check_addon_clicked = true;
+                                        }
+                                    });
+                                }
+
+                                if let Some(err) = &self.ai_addon_dl_error {
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(err).size(11.5).color(t.error_fg));
+                                }
+
+                                ui.add_space(6.0);
+                                let mut en = self.ai_draft_settings.enabled;
+                                if ui
+                                    .checkbox(&mut en, "Bật khung Trợ lý AI ở đầu danh sách hội thoại")
+                                    .changed()
+                                {
+                                    self.ai_draft_settings.enabled = en;
+                                    toggle_enabled = Some(en);
+                                }
+                            });
+
+                        ui.add_space(10.0);
+
+                        // OpenAI Connection Settings Section
+                        Frame::new()
+                            .fill(t.card_bg)
+                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("2. Kết nối OpenAI API & Chức năng:")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(t.text_primary),
+                                );
+                                ui.add_space(6.0);
+
+                                ui.label(RichText::new("Base URL:").size(11.5).color(t.text_muted));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.ai_draft_settings.base_url)
+                                        .hint_text("https://api.openai.com/v1")
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.add_space(6.0);
+
+                                ui.label(
+                                    RichText::new("API Key (tự động mã hóa DPAPI theo Windows user):")
+                                        .size(11.5)
+                                        .color(t.text_muted),
+                                );
+                                ui.horizontal(|ui| {
+                                    let key_w = (ui.available_width() - 64.0).max(120.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.ai_draft_settings.api_key)
+                                            .password(!self.ai_show_api_key)
+                                            .hint_text("sk-...")
+                                            .desired_width(key_w),
+                                    );
+                                    if paint_pill_button(
+                                        ui,
+                                        if self.ai_show_api_key { "Ẩn" } else { "Hiện" },
+                                        false,
+                                        CornerRadius::same(8),
+                                        &t,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.ai_show_api_key = !self.ai_show_api_key;
+                                    }
+                                });
+                                ui.add_space(6.0);
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Wire API:").size(11.5).color(t.text_muted));
+                                    if ui
+                                        .selectable_label(
+                                            self.ai_draft_settings.wire_api == "responses",
+                                            "Responses (/v1/responses)",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.ai_draft_settings.wire_api = "responses".to_string();
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            self.ai_draft_settings.wire_api == "chat_completions",
+                                            "Chat Completions",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.ai_draft_settings.wire_api = "chat_completions".to_string();
+                                    }
+                                });
+                                ui.add_space(6.0);
+
+                                ui.label(RichText::new("Model mặc định:").size(11.5).color(t.text_muted));
+                                ui.horizontal(|ui| {
+                                    let mw = (ui.available_width() - 140.0).max(120.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.ai_draft_settings.model)
+                                            .hint_text("gpt-4.1")
+                                            .desired_width(mw),
+                                    );
+                                    if paint_pill_button(
+                                        ui,
+                                        if self.ai_models_loading {
+                                            "Đang quét..."
+                                        } else {
+                                            "Quét /v1/models"
+                                        },
+                                        false,
+                                        CornerRadius::same(8),
+                                        &t,
+                                    )
+                                    .clicked()
+                                        && !self.ai_models_loading
+                                    {
+                                        fetch_models_clicked = true;
+                                    }
+                                });
+                                if let Some(err) = &self.ai_models_error {
+                                    ui.label(RichText::new(err).size(11.0).color(t.error_fg));
+                                }
+                                if !self.ai_models.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                        for m in &self.ai_models {
+                                            if paint_pill_button(
+                                                ui,
+                                                &m.id,
+                                                self.ai_draft_settings.model == m.id,
+                                                CornerRadius::same(8),
+                                                &t,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.ai_draft_settings.model = m.id.clone();
+                                            }
+                                        }
+                                    });
+                                }
+
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.checkbox(
+                                        &mut self.ai_draft_settings.web_search,
+                                        "Bật Tìm kiếm Web trực tiếp",
+                                    );
+                                    ui.checkbox(
+                                        &mut self.ai_draft_settings.image_generation,
+                                        "Bật Tạo hình ảnh AI",
+                                    );
+                                });
+
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("HTTP Headers tùy chỉnh (tùy chọn cho gateway/proxy):")
+                                        .size(11.0)
+                                        .color(t.text_muted),
+                                );
+                                let mut remove_idx: Option<usize> = None;
+                                for (idx, (hk, hv)) in self.ai_draft_settings.custom_headers.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(format!("{hk}: {hv}")).size(11.0));
+                                        if ui.small_button("× Xóa").clicked() {
+                                            remove_idx = Some(idx);
+                                        }
+                                    });
+                                }
+                                if let Some(idx) = remove_idx {
+                                    self.ai_draft_settings.custom_headers.remove(idx);
+                                }
+                                ui.horizontal(|ui| {
+                                    let half = ((ui.available_width() - 68.0) * 0.5).max(70.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.ai_header_key_draft)
+                                            .hint_text("Tên header")
+                                            .desired_width(half),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.ai_header_val_draft)
+                                            .hint_text("Giá trị")
+                                            .desired_width(half),
+                                    );
+                                    if paint_pill_button(ui, "Thêm", false, CornerRadius::same(8), &t)
+                                        .clicked()
+                                    {
+                                        let k = self.ai_header_key_draft.trim().to_string();
+                                        let v = self.ai_header_val_draft.trim().to_string();
+                                        if !k.is_empty() && !v.is_empty() {
+                                            self.ai_draft_settings.custom_headers.push((k, v));
+                                            self.ai_header_key_draft.clear();
+                                            self.ai_header_val_draft.clear();
+                                        }
+                                    }
+                                });
+                            });
+
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                            if paint_gradient_cta_button(
+                                ui,
+                                "Lưu cấu hình AI",
+                                Vec2::new(140.0, 32.0),
+                                CornerRadius::same(10),
+                                &t,
+                            )
+                            .clicked()
+                            {
+                                save_settings_clicked = true;
+                            }
+                            if self.ai_addon_available
+                                && paint_pill_button(
+                                    ui,
+                                    "Mở khung Trợ lý AI",
+                                    false,
+                                    CornerRadius::same(10),
+                                    &t,
+                                )
+                                .clicked()
+                            {
+                                self.select_conversation(AI_CONV_ID.to_string());
+                                close_clicked = true;
+                            }
+                            if !self.ai_addon_available
+                                && paint_pill_button(
+                                    ui,
+                                    "Bỏ qua (Dùng Zalo bình thường)",
+                                    false,
+                                    CornerRadius::same(10),
+                                    &t,
+                                )
+                                .clicked()
+                            {
+                                dismiss_clicked = true;
+                            }
+                            if paint_pill_button(ui, "Đóng", false, CornerRadius::same(10), &t)
+                                .clicked()
+                            {
+                                close_clicked = true;
+                            }
+                        });
+                    });
+            });
+
+        self.show_ai_modal = open && !close_clicked && !dismiss_clicked;
+
+        if dismiss_clicked {
+            self.ai_settings.prompt_dismissed = true;
+            self.ai_draft_settings.prompt_dismissed = true;
+            let _ = self.worker.tx.send(UiCommand::DismissAiOptionalPrompt);
+        }
+        if let Some(enabled) = toggle_enabled {
+            self.ai_settings.enabled = enabled;
+            let _ = self.worker.tx.send(UiCommand::SetAiAddonEnabled { enabled });
+        }
+        if save_settings_clicked || fetch_models_clicked {
+            self.ai_settings = self.ai_draft_settings.clone();
+            let _ = self.worker.tx.send(UiCommand::SaveAiSettings {
+                settings: Box::new(self.ai_settings.clone()),
+            });
+            if fetch_models_clicked {
+                self.ai_models_loading = true;
+                self.ai_models_error = None;
+                let _ = self.worker.tx.send(UiCommand::FetchAiModels);
+            }
+        }
+        if check_addon_clicked {
+            self.ai_addon_checking = true;
+            let _ = self
+                .worker
+                .tx
+                .send(UiCommand::CheckAiAddonRelease { manual: true });
+        }
+        if download_clicked {
+            self.ai_addon_dl_error = None;
+            let asset = self.ai_addon_asset.clone().map(Box::new);
+            let _ = self
+                .worker
+                .tx
+                .send(UiCommand::InstallAiAddonFromGitHub { asset });
+        }
+        if cancel_dl_clicked {
+            let _ = self.worker.tx.send(UiCommand::CancelAiAddonDownload);
+        }
+        if use_adjacent_clicked {
+            if let Some(adj) = self.ai_adjacent_path.clone() {
+                let _ = self
+                    .worker
+                    .tx
+                    .send(UiCommand::UseLocalAiAddonPath { path: adj });
+            }
+        }
+        if browse_exe_clicked {
+            self.trigger_ai_addon_exe_picker(ctx);
+        }
+    }
 }
 
 impl eframe::App for ZaloNativeApp {
@@ -9974,9 +12134,11 @@ impl eframe::App for ZaloNativeApp {
             || self.map_modal.is_some()
             || self.forward_modal.is_some()
             || self.group_call_modal.is_some()
+            || self.ai_send_modal.is_some()
             || self.show_accounts_modal
             || self.show_theme_modal
-            || self.show_update_modal;
+            || self.show_update_modal
+            || self.show_ai_modal;
 
         if (!self.any_modal_open() || self.show_theme_modal)
             && ctx.input_mut(|i| {
@@ -10029,8 +12191,10 @@ impl eframe::App for ZaloNativeApp {
         }
 
         let any_esc_target = self.show_update_modal
+            || self.show_ai_modal
             || self.show_theme_modal
             || self.show_accounts_modal
+            || self.ai_send_modal.is_some()
             || self.map_modal.is_some()
             || self.forward_modal.is_some()
             || self.group_call_modal.is_some()
@@ -10040,7 +12204,11 @@ impl eframe::App for ZaloNativeApp {
             && any_esc_target
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            if self.show_update_modal {
+            if self.show_ai_modal {
+                self.show_ai_modal = false;
+            } else if self.ai_send_modal.is_some() {
+                self.ai_send_modal = None;
+            } else if self.show_update_modal {
                 self.show_update_modal = false;
             } else if self.show_theme_modal {
                 self.show_theme_modal = false;
@@ -10103,6 +12271,12 @@ impl eframe::App for ZaloNativeApp {
         }
         if self.show_update_modal {
             self.render_update_modal(ctx);
+        }
+        if self.ai_send_modal.is_some() {
+            self.render_ai_send_modal(ctx);
+        }
+        if self.show_ai_modal {
+            self.render_ai_setup_modal(ctx);
         }
         self.render_toast_overlay(ctx);
     }
@@ -11608,6 +13782,7 @@ struct ConvListRenderOutput {
     to_fetch_avatars: Vec<String>,
     clicked_conv: Option<String>,
     open_global_search: bool,
+    open_ai_settings: bool,
     toggle_pin: Option<(String, bool)>,
     toggle_unread: Option<(String, bool)>,
     open_info: Option<String>,
@@ -11630,10 +13805,230 @@ struct ChatHeaderActions {
     toggle_info: bool,
     start_audio_call: bool,
     start_video_call: bool,
+    open_ai_workspace: bool,
+    open_ai_settings: bool,
+    ai_summarize_conv: bool,
+    ai_translate_conv_vi: bool,
+    ai_translate_conv_en: bool,
     left_rect: Rect,
     right_rect: Rect,
     #[cfg_attr(not(test), allow(dead_code))]
     sync_btn_rect: Rect,
+}
+
+fn parse_ai_req_id_from_msg_id(id: &str) -> Option<u64> {
+    let rest = id.strip_prefix("ai_u_")?;
+    let first = rest.split('_').next()?;
+    first.parse::<u64>().ok()
+}
+
+fn extract_zalo_file_display_name(m: &ChatMessage) -> String {
+    let mut s = m.content.trim();
+    if let Some(rest) = s.strip_prefix("[Tệp]") {
+        s = rest.trim();
+    }
+    if s.ends_with(')') {
+        if let Some(idx) = s.rfind(" (") {
+            let tail = &s[idx + 2..s.len() - 1];
+            if tail.contains(" B")
+                || tail.contains(" KB")
+                || tail.contains(" MB")
+                || tail.contains(" GB")
+            {
+                s = s[..idx].trim();
+            }
+        }
+    }
+    if !s.is_empty() {
+        return s.to_string();
+    }
+    url::Url::parse(m.file_url.trim())
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut seg| seg.next_back())
+                .map(str::to_string)
+        })
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "zalo_file.bin".to_string())
+}
+
+fn ai_mode_badge_label(mode: &str) -> &str {
+    match mode {
+        "chat" => "Chat AI",
+        "web_search" => "Tìm Web",
+        "generate_image" => "Tạo ảnh",
+        "read_file" => "Đọc/Tóm tắt File",
+        "translate_file" => "Dịch File",
+        "create_file" => "Xuất File",
+        "summarize_chat" => "Tóm tắt Chat",
+        "translate_chat" => "Dịch Chat",
+        _ => "AI",
+    }
+}
+
+fn ai_gradient_border_stops(t: ThemeSpec) -> Vec<(f32, Color32)> {
+    if t.is_dark || t.has_prism_accents {
+        vec![
+            (0.0, Color32::from_rgb(56, 189, 248)),
+            (0.33, Color32::from_rgb(129, 140, 248)),
+            (0.66, Color32::from_rgb(45, 212, 191)),
+            (1.0, Color32::from_rgb(245, 158, 11)),
+        ]
+    } else {
+        vec![
+            (0.0, Color32::from_rgb(108, 92, 231)),
+            (0.5, Color32::from_rgb(217, 70, 239)),
+            (1.0, Color32::from_rgb(14, 165, 233)),
+        ]
+    }
+}
+
+fn paint_ai_sidebar_card(
+    ui: &mut egui::Ui,
+    ai_card: &AiSidebarCardState,
+    is_sel: bool,
+    t: ThemeSpec,
+) -> (Rect, bool, bool) {
+    let mut clicked = false;
+    let mut open_settings = false;
+    let row_outer_w = ui.available_width().max(160.0);
+    let inset_x = 8.0_f32;
+    let card_inner_w = (row_outer_w - inset_x * 2.0 - 20.0).max(100.0);
+    let card_cr = CornerRadius::same(if t.card_radius <= 4 { 4 } else { 12 });
+    let stops = ai_gradient_border_stops(t);
+
+    let row_resp = ui.horizontal(|ui| {
+        ui.add_space(inset_x);
+        let card_slot = ui.painter().add(Shape::Noop);
+        let frame_resp = Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .corner_radius(card_cr)
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_min_width(card_inner_w);
+                ui.set_max_width(card_inner_w);
+                ui.horizontal(|ui| {
+                    let (av_rect, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                    paint_rounded_gradient(
+                        ui.painter(),
+                        av_rect,
+                        CornerRadius::same(20),
+                        &stops,
+                        GradientAxis::Diagonal,
+                        Some(Stroke::new(1.2_f32, Color32::WHITE)),
+                    );
+                    ui.painter().text(
+                        av_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "AI",
+                        FontId::proportional(14.5),
+                        Color32::WHITE,
+                    );
+
+                    let text_col_w = ui.available_width().max(60.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_col_w, 40.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_max_width(text_col_w);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(text_col_w, 20.0),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    let (pill_txt, pill_col) = if !ai_card.addon_installed {
+                                        ("Tùy chọn", t.warn_fg)
+                                    } else if !ai_card.enabled {
+                                        ("Đã tắt", t.text_muted)
+                                    } else if ai_card.busy {
+                                        ("Đang chạy", t.accent)
+                                    } else {
+                                        ("OpenAI", t.online_dot)
+                                    };
+                                    Frame::new()
+                                        .fill(t.quote_bg)
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(pill_txt)
+                                                    .size(9.5)
+                                                    .strong()
+                                                    .color(pill_col),
+                                            );
+                                        });
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("✨ Trợ lý AI")
+                                                    .size(13.5)
+                                                    .strong()
+                                                    .color(t.text_primary),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                },
+                            );
+                            let sub = if ai_card.addon_installed {
+                                format!("{} • Chat, Web, Ảnh, File", ai_card.model_label)
+                            } else {
+                                "Nhấn để cài hoặc cấu hình AI OpenAI".to_string()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(sub).size(11.5).color(t.text_muted),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                });
+            });
+        (card_slot, frame_resp.response.interact(Sense::click()))
+    });
+
+    let (card_slot, resp) = row_resp.inner;
+    let card_rect = resp.rect;
+    let fill_col = if is_sel {
+        t.sidebar_item_selected
+    } else if resp.hovered() {
+        t.sidebar_item_hover
+    } else {
+        t.card_bg
+    };
+    let mut shapes = Vec::with_capacity(4);
+    if is_sel || resp.hovered() {
+        if let Some(sh) = soft_shadow_shape(card_rect, card_cr, t.shadow_color, 10, [0, 3]) {
+            shapes.push(sh);
+        }
+    }
+    shapes.extend(rounded_gradient_shapes(
+        card_rect,
+        card_cr,
+        &stops,
+        GradientAxis::Diagonal,
+        None,
+    ));
+    let inner_r = card_rect.shrink(2.2);
+    let inner_cr = CornerRadius::same(card_cr.nw.saturating_sub(2));
+    shapes.push(Shape::rect_filled(inner_r, inner_cr, fill_col));
+    ui.painter().set(card_slot, Shape::Vec(shapes));
+
+    if resp.clicked() {
+        clicked = true;
+    }
+    resp.context_menu(|ui| {
+        if ui.button("Mở Trợ lý AI").clicked() {
+            clicked = true;
+            ui.close_menu();
+        }
+        if ui.button("Cài đặt AI & Gói mở rộng...").clicked() {
+            open_settings = true;
+            ui.close_menu();
+        }
+    });
+    (card_rect, clicked, open_settings)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -11731,6 +14126,7 @@ fn render_conv_list_side_panel(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn render_conv_list_side_panel_ex(
     ctx: &egui::Context,
@@ -11743,9 +14139,37 @@ fn render_conv_list_side_panel_ex(
     text_interactive: bool,
     t: ThemeSpec,
 ) -> ConvListRenderOutput {
+    render_conv_list_side_panel_with_ai(
+        ctx,
+        search_query,
+        conv_filter,
+        conversations,
+        selected_conv_id,
+        avatar_textures,
+        failed_images,
+        text_interactive,
+        None,
+        t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_conv_list_side_panel_with_ai(
+    ctx: &egui::Context,
+    search_query: &mut String,
+    conv_filter: &mut ConvFilter,
+    conversations: &[Conversation],
+    selected_conv_id: Option<&str>,
+    avatar_textures: &HashMap<String, TextureHandle>,
+    failed_images: &HashSet<String>,
+    text_interactive: bool,
+    ai_card: Option<&AiSidebarCardState>,
+    t: ThemeSpec,
+) -> ConvListRenderOutput {
     let mut to_fetch_avatars: Vec<String> = Vec::new();
     let mut clicked_conv: Option<String> = None;
     let mut open_global_search = false;
+    let mut open_ai_settings = false;
     let mut toggle_pin: Option<(String, bool)> = None;
     let mut toggle_unread: Option<(String, bool)> = None;
     let mut open_info: Option<String> = None;
@@ -11836,6 +14260,18 @@ fn render_conv_list_side_panel_ex(
                 Stroke::new(1.0_f32, t.border),
             );
             ui.add_space(4.0);
+
+            if let Some(ac) = ai_card.filter(|c| c.visible) {
+                let (_, ai_clicked, ai_cfg_clicked) =
+                    paint_ai_sidebar_card(ui, ac, selected_conv_id == Some(AI_CONV_ID), t);
+                if ai_clicked {
+                    clicked_conv = Some(AI_CONV_ID.to_string());
+                }
+                if ai_cfg_clicked {
+                    open_ai_settings = true;
+                }
+                ui.add_space(6.0);
+            }
 
             let q = search_query.trim().to_lowercase();
             let filtered: Vec<&Conversation> = conversations
@@ -12132,6 +14568,7 @@ fn render_conv_list_side_panel_ex(
         to_fetch_avatars,
         clicked_conv,
         open_global_search,
+        open_ai_settings,
         toggle_pin,
         toggle_unread,
         open_info,
@@ -12163,6 +14600,7 @@ fn paint_popup_menu_item(ui: &mut egui::Ui, label: &str, t: &ThemeSpec) -> egui:
     resp
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn render_chat_header_bar(
     ui: &mut egui::Ui,
@@ -12176,6 +14614,35 @@ fn render_chat_header_bar(
     call_state: CallHeaderState,
     t: ThemeSpec,
 ) -> ChatHeaderActions {
+    render_chat_header_bar_ex(
+        ui,
+        selected,
+        avatar_textures,
+        ram_private_mb,
+        ws_status,
+        sync_status,
+        search_open,
+        info_open,
+        call_state,
+        None,
+        t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_chat_header_bar_ex(
+    ui: &mut egui::Ui,
+    selected: Option<&Conversation>,
+    avatar_textures: &HashMap<String, TextureHandle>,
+    ram_private_mb: f64,
+    ws_status: &WsStatus,
+    sync_status: &str,
+    search_open: bool,
+    info_open: bool,
+    call_state: CallHeaderState,
+    ai_state: Option<AiHeaderState>,
+    t: ThemeSpec,
+) -> ChatHeaderActions {
     let mut actions = ChatHeaderActions {
         mobile_sync: false,
         full_resync: false,
@@ -12185,6 +14652,11 @@ fn render_chat_header_bar(
         toggle_info: false,
         start_audio_call: false,
         start_video_call: false,
+        open_ai_workspace: false,
+        open_ai_settings: false,
+        ai_summarize_conv: false,
+        ai_translate_conv_vi: false,
+        ai_translate_conv_en: false,
         left_rect: Rect::NOTHING,
         right_rect: Rect::NOTHING,
         sync_btn_rect: Rect::NOTHING,
@@ -12345,6 +14817,93 @@ fn render_chat_header_bar(
                             }
                         },
                     );
+
+                    // 2.5 Optional AI Dropdown / Settings Pill
+                    if let Some(ai_st) = ai_state.filter(|s| s.show_header_ai_btn) {
+                        if ai_st.is_ai_conv {
+                            if header_w >= 260.0 {
+                                let cfg_lbl = if header_w < 360.0 { "Cài đặt AI" } else { "⚙ Cài đặt AI" };
+                                let cfg_btn = paint_pill_button(
+                                    ui,
+                                    cfg_lbl,
+                                    false,
+                                    CornerRadius::same(12),
+                                    &t,
+                                )
+                                .on_hover_text("Cài đặt gói mở rộng LVZ-AI.exe & OpenAI API key");
+                                track_right(cfg_btn.rect);
+                                if cfg_btn.clicked() {
+                                    actions.open_ai_settings = true;
+                                }
+                            }
+                        } else if header_w >= 310.0 {
+                            let ai_popup_id = ui.make_persistent_id("lvz-header-ai-menu");
+                            let ai_open = ui.memory(|m| m.is_popup_open(ai_popup_id));
+                            let ai_label = if header_w < 380.0 { "AI" } else { "✨ AI ▾" };
+                            let ai_btn = paint_pill_button(
+                                ui,
+                                ai_label,
+                                ai_open || ai_st.addon_installed,
+                                CornerRadius::same(12),
+                                &t,
+                            )
+                            .on_hover_text("Trợ lý AI OpenAI: tóm tắt/dịch hội thoại, tạo ảnh, tìm web, xử lý file");
+                            track_right(ai_btn.rect);
+                            if ai_btn.clicked() {
+                                ui.memory_mut(|m| m.toggle_popup(ai_popup_id));
+                            }
+                            egui::popup::popup_below_widget(
+                                ui,
+                                ai_popup_id,
+                                &ai_btn,
+                                egui::PopupCloseBehavior::CloseOnClickOutside,
+                                |ui| {
+                                    ui.set_min_width(228.0);
+                                    if paint_popup_menu_item(ui, "Mở Trợ lý AI (Khung riêng)", &t)
+                                        .clicked()
+                                    {
+                                        actions.open_ai_workspace = true;
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                    if selected.is_some() {
+                                        ui.separator();
+                                        if paint_popup_menu_item(ui, "Tóm tắt đoạn chat này", &t)
+                                            .clicked()
+                                        {
+                                            actions.ai_summarize_conv = true;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                        if paint_popup_menu_item(ui, "Dịch đoạn chat → Tiếng Việt", &t)
+                                            .clicked()
+                                        {
+                                            actions.ai_translate_conv_vi = true;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                        if paint_popup_menu_item(ui, "Dịch đoạn chat → English", &t)
+                                            .clicked()
+                                        {
+                                            actions.ai_translate_conv_en = true;
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    }
+                                    ui.separator();
+                                    let cfg_item_lbl = if ai_st.addon_installed {
+                                        if ai_st.enabled {
+                                            "Cài đặt AI & Models..."
+                                        } else {
+                                            "Bật & Cấu hình AI..."
+                                        }
+                                    } else {
+                                        "Tải & Cài đặt Gói AI (tùy chọn)..."
+                                    };
+                                    if paint_popup_menu_item(ui, cfg_item_lbl, &t).clicked() {
+                                        actions.open_ai_settings = true;
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                },
+                            );
+                        }
+                    }
 
                     // 3 & 4. Thông tin & Tìm pills
                     if selected.is_some() {
@@ -12510,7 +15069,48 @@ fn render_chat_header_bar(
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.set_max_width(left_avail_w);
-                                if let Some(conv) = selected {
+                                if ai_state.is_some_and(|s| s.is_ai_conv) {
+                                    if left_avail_w >= 88.0 {
+                                        let (av_rect, _) =
+                                            ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                                        paint_rounded_gradient(
+                                            ui.painter(),
+                                            av_rect,
+                                            CornerRadius::same(18),
+                                            &ai_gradient_border_stops(t),
+                                            GradientAxis::Diagonal,
+                                            Some(Stroke::new(1.0_f32, Color32::WHITE)),
+                                        );
+                                        ui.painter().text(
+                                            av_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "AI",
+                                            FontId::proportional(13.5),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                    let title_w = ui.available_width().max(8.0);
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(title_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("✨ Trợ lý AI • OpenAI")
+                                                    .size(15.5)
+                                                    .strong()
+                                                    .color(t.text_primary),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("Chat, Tìm web, Tạo ảnh, Đọc/Dịch & Xuất file")
+                                                    .size(11.5)
+                                                    .color(t.text_muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                } else if let Some(conv) = selected {
                                     if left_avail_w >= 88.0 {
                                         render_avatar_with_cache(
                                             ui,
@@ -15346,5 +17946,197 @@ mod tests {
             &app.update_state,
             UpdateUiState::ReadyToInstall { version, sha256_verified: true, .. } if version == "0.11.0"
         ));
+    }
+
+    #[test]
+    fn ai_optional_popup_gradient_card_and_workspace_layout_no_overflow() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        let (mut app, ev_tx, _cmd_rx) = ZaloNativeApp::new_for_test();
+        app.conversations = sample_conversations();
+
+        // Boot optional AI runtime (not installed by default -> optional prompt visible)
+        let _ = ev_tx.send(AppEvent::AiRuntimeBooted {
+            addon_installed: false,
+            addon_path: None,
+            adjacent_path: None,
+            settings: Box::new(AiAddonSettings {
+                enabled: true,
+                model: "gpt-6.1-sol".to_string(),
+                ..AiAddonSettings::default()
+            }),
+            history: Vec::new(),
+        });
+        let _ = ev_tx.send(AppEvent::AiAddonAssetDiscovered {
+            asset: Some(Box::new(AiAddonAssetInfo {
+                version: "0.12.0".to_string(),
+                tag_name: "v0.12.0".to_string(),
+                asset_name: "LVZ-AI-0.12.0-x64.exe".to_string(),
+                download_url: "https://github.com/xomno01/LVZ/releases/download/v0.12.0/LVZ-AI-0.12.0-x64.exe".to_string(),
+                asset_size: 2_450_000,
+                sha256_hex: None,
+            })),
+            manual: false,
+        });
+        app.drain_events(&ctx);
+        app.show_ai_modal = true;
+        app.ai_draft_settings = app.ai_settings.clone();
+
+        for (preset, w, h) in [
+            (ThemePreset::ObsidianPrism, 640.0, 480.0),
+            (ThemePreset::PastelAura, 780.0, 540.0),
+        ] {
+            app.set_theme(&ctx, preset);
+            for frame in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                        time: Some(frame as f64 * 0.05),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.render_ai_setup_modal(ctx);
+                    },
+                );
+            }
+            let modal_rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("Trợ lý AI OpenAI (Tùy chọn mở rộng)")))
+                .expect("AI setup modal rect");
+            assert!(
+                modal_rect.left() >= -1.0
+                    && modal_rect.right() <= w + 1.0
+                    && modal_rect.top() >= -1.0
+                    && modal_rect.bottom() <= h + 1.0,
+                "AI setup modal overflowed {w}x{h}: {modal_rect:?}"
+            );
+        }
+
+        // Test streaming delta -> completed flow with citation & exported file
+        app.show_ai_modal = false;
+        app.selected_conv_id = Some(AI_CONV_ID.to_string());
+        let _ = ev_tx.send(AppEvent::AiTaskStarted {
+            record: Box::new(AiMessageRecord {
+                id: "ai_u_1_1796900000000".to_string(),
+                role: "user".to_string(),
+                mode: "web_search".to_string(),
+                content: "Tìm tin công nghệ hôm nay".to_string(),
+                attachment_name: String::new(),
+                attachment_path: String::new(),
+                image_path: String::new(),
+                file_path: String::new(),
+                file_name: String::new(),
+                file_size: 0,
+                citations: Vec::new(),
+                timestamp_ms: 1796900000000,
+                is_error: false,
+                streaming: false,
+            }),
+        });
+        app.drain_events(&ctx);
+        assert_eq!(app.ai_messages.len(), 2);
+        assert!(app.ai_messages[1].streaming);
+
+        let _ = ev_tx.send(AppEvent::AiTaskDelta {
+            req_id: 1,
+            delta: "Đang tổng hợp ".to_string(),
+        });
+        app.drain_events(&ctx);
+        assert_eq!(app.ai_messages[1].content, "Đang tổng hợp ");
+
+        let _ = ev_tx.send(AppEvent::AiTaskCompleted {
+            req_id: 1,
+            record: Box::new(AiMessageRecord {
+                id: "ai_a_1_1796900001000".to_string(),
+                role: "assistant".to_string(),
+                mode: "web_search".to_string(),
+                content: "Tóm tắt hoàn chỉnh.".to_string(),
+                attachment_name: String::new(),
+                attachment_path: String::new(),
+                image_path: String::new(),
+                file_path: r"C:\Temp\bao_cao.docx".to_string(),
+                file_name: "bao_cao.docx".to_string(),
+                file_size: 14_320,
+                citations: vec![crate::models::AiCitation {
+                    title: "OpenAI News".to_string(),
+                    url: "https://openai.com/news".to_string(),
+                }],
+                timestamp_ms: 1796900001000,
+                is_error: false,
+                streaming: false,
+            }),
+        });
+        app.drain_events(&ctx);
+        assert!(app.ai_active_req_id.is_none());
+        assert!(!app.ai_messages[1].streaming);
+        assert_eq!(app.ai_messages[1].citations.len(), 1);
+
+        // Render full 3-pane workspace with standout gradient AI card & header at 1024x680
+        app.set_theme(&ctx, ThemePreset::ObsidianPrism);
+        let t = app.theme.spec();
+        let mut header_left = Rect::NOTHING;
+        let mut header_right = Rect::NOTHING;
+        let mut central_rect = Rect::NOTHING;
+        for frame in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 680.0))),
+                    time: Some(frame as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let ai_card = AiSidebarCardState {
+                        visible: true,
+                        addon_installed: true,
+                        enabled: true,
+                        busy: false,
+                        model_label: "gpt-6.1-sol".to_string(),
+                    };
+                    let _ = render_conv_list_side_panel_with_ai(
+                        ctx,
+                        &mut app.search_query,
+                        &mut app.conv_filter,
+                        &app.conversations,
+                        app.selected_conv_id.as_deref(),
+                        &app.avatar_textures,
+                        &app.failed_images,
+                        true,
+                        Some(&ai_card),
+                        t,
+                    );
+                    let cp = egui::CentralPanel::default().show(ctx, |ui| {
+                        let ha = render_chat_header_bar_ex(
+                            ui,
+                            None,
+                            &app.avatar_textures,
+                            64.0,
+                            &WsStatus::Connected,
+                            "",
+                            false,
+                            false,
+                            CallHeaderState::default(),
+                            Some(AiHeaderState {
+                                is_ai_conv: true,
+                                show_header_ai_btn: true,
+                                addon_installed: true,
+                                enabled: true,
+                            }),
+                            t,
+                        );
+                        header_left = ha.left_rect;
+                        header_right = ha.right_rect;
+                        app.render_ai_workspace_pane(ctx, ui, t);
+                    });
+                    central_rect = cp.response.rect;
+                },
+            );
+        }
+        assert!(
+            header_left.max.x <= header_right.min.x + 1.0,
+            "AI header left {header_left:?} overlapped right {header_right:?}"
+        );
+        assert!(
+            header_right.max.x <= central_rect.max.x + 1.0,
+            "AI header right {header_right:?} overflowed {central_rect:?}"
+        );
     }
 }
