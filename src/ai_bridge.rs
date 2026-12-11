@@ -23,6 +23,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_AI_ADDON_BYTES: u64 = 64 * 1024 * 1024;
 const AI_CONFIG_FILENAME: &str = "ai_config.json";
 const AI_ADDON_EXE_NAME: &str = "LVZ-AI.exe";
+pub const DEFAULT_AI_MODEL: &str = "gemini-4-hydrogen-medium";
 
 #[derive(Debug, Clone)]
 pub enum AiBridgeEvent {
@@ -144,6 +145,14 @@ fn config_file_paths_for_read() -> Vec<PathBuf> {
         .collect()
 }
 
+pub fn normalize_wire_api(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gemini" => "gemini".to_string(),
+        "chat_completions" => "chat_completions".to_string(),
+        _ => "responses".to_string(),
+    }
+}
+
 pub fn load_ai_settings_from(path: &Path) -> AiAddonSettings {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return AiAddonSettings::default();
@@ -160,15 +169,11 @@ pub fn load_ai_settings_from(path: &Path) -> AiAddonSettings {
         },
         api_key: String::new(),
         model: if stored.model.trim().is_empty() {
-            AiAddonSettings::default().model
+            DEFAULT_AI_MODEL.to_string()
         } else {
             stored.model.trim().to_string()
         },
-        wire_api: if stored.wire_api.trim().is_empty() {
-            "responses".to_string()
-        } else {
-            stored.wire_api.trim().to_string()
-        },
+        wire_api: normalize_wire_api(&stored.wire_api),
         custom_headers: stored.custom_headers,
         web_search: stored.web_search,
         image_generation: stored.image_generation,
@@ -194,7 +199,177 @@ pub fn load_ai_settings() -> AiAddonSettings {
             return load_ai_settings_from(&p);
         }
     }
-    AiAddonSettings::default()
+    AiAddonSettings {
+        model: DEFAULT_AI_MODEL.to_string(),
+        ..AiAddonSettings::default()
+    }
+}
+
+fn strip_env_comment_and_quotes(raw: &str) -> String {
+    let mut out = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            out.push(ch);
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+            out.push(ch);
+            continue;
+        }
+        if !in_single && ch == '"' {
+            in_double = !in_double;
+            out.push(ch);
+            continue;
+        }
+        if !in_single && !in_double && ch == '#' {
+            break;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if trimmed.starts_with('"') {
+            return inner
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+                .trim()
+                .to_string();
+        }
+        return inner.trim().to_string();
+    }
+    trimmed.to_string()
+}
+
+pub fn parse_provider_config_paste(
+    raw: &str,
+    current: &AiAddonSettings,
+) -> Result<AiAddonSettings, String> {
+    let mut next = current.clone();
+    let mut found_any = false;
+    let mut parsed_base_url: Option<String> = None;
+    let mut parsed_api_key: Option<String> = None;
+    let mut parsed_model: Option<String> = None;
+    let mut parsed_wire_api: Option<String> = None;
+
+    for raw_line in raw.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        if let Some(after_export) = line.strip_prefix("export") {
+            if after_export.starts_with(char::is_whitespace) {
+                line = after_export.trim_start();
+            }
+        }
+        let Some((k_raw, v_raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim();
+        let val = strip_env_comment_and_quotes(v_raw);
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        match key.to_ascii_uppercase().as_str() {
+            "GOOGLE_GEMINI_BASE_URL" | "GEMINI_BASE_URL" | "OPENAI_BASE_URL" | "BASE_URL" => {
+                parsed_base_url = Some(val);
+                found_any = true;
+            }
+            "GEMINI_API_KEY" | "GOOGLE_API_KEY" | "OPENAI_API_KEY" | "API_KEY"
+            | "BEARER_TOKEN" => {
+                parsed_api_key = Some(val);
+                found_any = true;
+            }
+            "GEMINI_MODEL" | "OPENAI_MODEL" | "MODEL" => {
+                parsed_model = Some(val);
+                found_any = true;
+            }
+            "WIRE_API" => {
+                parsed_wire_api = Some(normalize_wire_api(&val));
+                found_any = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !found_any {
+        return Err(
+            "Không nhận diện được cấu hình từ đoạn văn bản đã dán (hỗ trợ `export GOOGLE_GEMINI_BASE_URL=...`, `GEMINI_API_KEY=...`, `GEMINI_MODEL=...` hoặc TOML)."
+                .to_string(),
+        );
+    }
+
+    if let Some(key) = parsed_api_key {
+        next.api_key = key;
+    }
+    if let Some(w) = parsed_wire_api {
+        next.wire_api = w;
+    }
+
+    let effective_base = parsed_base_url
+        .as_deref()
+        .unwrap_or(next.base_url.as_str())
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+
+    if let Ok(u) = url::Url::parse(&effective_base) {
+        let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+        let path_trimmed = u.path().trim_end_matches('/');
+        let is_antigravity_gateway = !host.contains("googleapis.com")
+            && (path_trimmed.eq_ignore_ascii_case("/antigravity")
+                || path_trimmed.to_ascii_lowercase().ends_with("/antigravity"));
+        if is_antigravity_gateway {
+            let host_port = match u.port() {
+                Some(p) => format!("{host}:{p}"),
+                None => host,
+            };
+            next.base_url = format!("{}://{}/v1", u.scheme(), host_port);
+            next.wire_api = "responses".to_string();
+            next.web_search = true;
+            let m = parsed_model.as_deref().unwrap_or("").trim();
+            if m.is_empty() || m.eq_ignore_ascii_case("gemini-2.0-flash") {
+                next.model = DEFAULT_AI_MODEL.to_string();
+            } else {
+                next.model = m.to_string();
+            }
+            return Ok(next);
+        }
+        if host.contains("generativelanguage.googleapis.com") {
+            next.base_url = effective_base;
+            next.wire_api = "gemini".to_string();
+            let m = parsed_model.as_deref().unwrap_or("").trim();
+            if m.is_empty() {
+                next.model = "gemini-2.5-flash".to_string();
+            } else {
+                next.model = m.to_string();
+            }
+            return Ok(next);
+        }
+    }
+
+    if !effective_base.is_empty() {
+        next.base_url = effective_base;
+    }
+    if let Some(m) = parsed_model {
+        next.model = m;
+    } else if next.model.trim().is_empty() {
+        next.model = DEFAULT_AI_MODEL.to_string();
+    }
+    Ok(next)
 }
 
 pub fn save_ai_settings_to(path: &Path, settings: &AiAddonSettings) -> Result<(), String> {
@@ -213,8 +388,12 @@ pub fn save_ai_settings_to(path: &Path, settings: &AiAddonSettings) -> Result<()
         enabled: settings.enabled,
         base_url: settings.base_url.trim().to_string(),
         api_key_dpapi_b64: key_b64,
-        model: settings.model.trim().to_string(),
-        wire_api: settings.wire_api.trim().to_string(),
+        model: if settings.model.trim().is_empty() {
+            DEFAULT_AI_MODEL.to_string()
+        } else {
+            settings.model.trim().to_string()
+        },
+        wire_api: normalize_wire_api(&settings.wire_api),
         custom_headers: settings.custom_headers.clone(),
         web_search: settings.web_search,
         image_generation: settings.image_generation,
@@ -350,8 +529,12 @@ pub fn build_configure_rpc(settings: &AiAddonSettings) -> Value {
         "config": {
             "base_url": settings.base_url.trim(),
             "api_key": settings.api_key.trim(),
-            "model": settings.model.trim(),
-            "wire_api": settings.wire_api.trim(),
+            "model": if settings.model.trim().is_empty() {
+                DEFAULT_AI_MODEL
+            } else {
+                settings.model.trim()
+            },
+            "wire_api": normalize_wire_api(&settings.wire_api),
             "custom_headers": settings.custom_headers,
             "web_search": settings.web_search,
             "image_generation": settings.image_generation,
@@ -700,5 +883,76 @@ mod tests {
             asset.sha256_hex.as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
+    }
+
+    #[test]
+    fn wire_api_settings_and_configure_rpc_preserve_responses_chat_completions_and_gemini() {
+        let dir = std::env::temp_dir().join(format!("lvz_ai_wire_test_{}", uuid::Uuid::new_v4()));
+        let cfg_path = dir.join(AI_CONFIG_FILENAME);
+
+        for (input, expected) in [
+            ("responses", "responses"),
+            ("chat_completions", "chat_completions"),
+            ("gemini", "gemini"),
+            ("  Gemini ", "gemini"),
+            ("", "responses"),
+        ] {
+            let settings = AiAddonSettings {
+                enabled: true,
+                base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
+                api_key: "AIza-test-key-not-real".to_string(),
+                model: "gemini-2.5-flash".to_string(),
+                wire_api: input.to_string(),
+                ..Default::default()
+            };
+            save_ai_settings_to(&cfg_path, &settings).expect("save wire_api config");
+            let loaded = load_ai_settings_from(&cfg_path);
+            assert_eq!(loaded.wire_api, expected);
+
+            let rpc = build_configure_rpc(&loaded);
+            assert_eq!(rpc["config"]["wire_api"], expected);
+        }
+    }
+
+    #[test]
+    fn parse_provider_config_paste_normalizes_antigravity_env_and_google_ai_studio() {
+        let base_settings = AiAddonSettings::default();
+
+        // 1. Shell export with /antigravity gateway normalizes to <scheme+host>/v1 + responses + gemini-4-hydrogen-medium
+        let antigravity_paste = r#"
+export GOOGLE_GEMINI_BASE_URL="https://gateway.example.com/antigravity" # gateway
+export GEMINI_API_KEY='sk-test-env-key'
+export GEMINI_MODEL="gemini-2.0-flash" # default flash
+"#;
+        let parsed_ag = parse_provider_config_paste(antigravity_paste, &base_settings)
+            .expect("parse antigravity export");
+        assert_eq!(parsed_ag.base_url, "https://gateway.example.com/v1");
+        assert_eq!(parsed_ag.api_key, "sk-test-env-key");
+        assert_eq!(parsed_ag.wire_api, "responses");
+        assert!(parsed_ag.web_search);
+        assert_eq!(parsed_ag.model, "gemini-4-hydrogen-medium");
+
+        // 2. Google AI Studio v1beta keeps gemini wire_api and model
+        let google_paste = r#"
+GOOGLE_GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta
+GEMINI_API_KEY=AIzaSyTestPaste123
+GEMINI_MODEL=gemini-2.5-pro
+"#;
+        let parsed_google =
+            parse_provider_config_paste(google_paste, &base_settings).expect("parse google env");
+        assert_eq!(
+            parsed_google.base_url,
+            "https://generativelanguage.googleapis.com/v1beta"
+        );
+        assert_eq!(parsed_google.api_key, "AIzaSyTestPaste123");
+        assert_eq!(parsed_google.wire_api, "gemini");
+        assert_eq!(parsed_google.model, "gemini-2.5-pro");
+
+        // 3. Google AI Studio with empty GEMINI_MODEL defaults to gemini-2.5-flash
+        let google_no_model = "export GOOGLE_GEMINI_BASE_URL=\"https://generativelanguage.googleapis.com/v1beta\"\nexport GEMINI_API_KEY=\"AIzaTest\"";
+        let parsed_google_default =
+            parse_provider_config_paste(google_no_model, &base_settings).expect("parse google default");
+        assert_eq!(parsed_google_default.wire_api, "gemini");
+        assert_eq!(parsed_google_default.model, "gemini-2.5-flash");
     }
 }

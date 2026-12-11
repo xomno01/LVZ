@@ -327,6 +327,17 @@ pub enum UiCommand {
         is_group: bool,
         path: PathBuf,
     },
+    DownloadAttachedFile {
+        req_id: u64,
+        url: String,
+        suggested_name: String,
+        dest_path: Option<PathBuf>,
+    },
+    FinalizeStagedDownload {
+        req_id: u64,
+        staged_path: PathBuf,
+        dest_path: PathBuf,
+    },
     LoadStickerPack {
         cate_id: i64,
     },
@@ -587,6 +598,28 @@ pub enum AppEvent {
         #[allow(dead_code)]
         conv_id: String,
         message: Option<String>,
+    },
+    FileDownloadProgress {
+        req_id: u64,
+        filename: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    FileDownloadReadyForSaveAs {
+        req_id: u64,
+        staged_path: PathBuf,
+        filename: String,
+        bytes: u64,
+    },
+    FileDownloadCompleted {
+        req_id: u64,
+        path: PathBuf,
+        filename: String,
+        bytes: u64,
+    },
+    FileDownloadFailed {
+        req_id: u64,
+        error: String,
     },
     ImageReady {
         url: String,

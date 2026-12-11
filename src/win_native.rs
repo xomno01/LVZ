@@ -11,7 +11,7 @@
 use image::{ImageFormat, RgbaImage};
 use std::ffi::{c_void, OsString};
 use std::io::Cursor;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -70,7 +70,31 @@ extern "system" {
         cbJobObjectInformationLength: u32,
     ) -> BOOL;
     fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
+    fn MoveFileExW(
+        lpExistingFileName: *const u16,
+        lpNewFileName: *const u16,
+        dwFlags: u32,
+    ) -> BOOL;
 }
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: HWND,
+        lpOperation: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShowCmd: i32,
+    ) -> isize;
+}
+
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+const MOVEFILE_COPY_ALLOWED: u32 = 0x2;
+const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+const ERROR_NOT_SAME_DEVICE: u32 = 17;
+const SW_SHOWNORMAL: i32 = 1;
+const MAX_WINDOWS_FILENAME_CHARS: usize = 180;
 
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
@@ -214,6 +238,122 @@ fn to_wide_null(s: &str) -> Vec<u16> {
         .filter(|&u| u != 0)
         .chain(std::iter::once(0))
         .collect()
+}
+
+fn path_to_wide_null(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .filter(|&u| u != 0)
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Sanitizes a single Windows filename while preserving Unicode/Vietnamese characters and
+/// file extensions (including when truncating long filenames). Returns `""` if nothing valid remains.
+pub fn sanitize_windows_filename(raw: &str) -> String {
+    let last_seg = raw
+        .rsplit(['/', '\\'])
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or("");
+    let filtered: String = last_seg
+        .chars()
+        .filter(|&ch| {
+            !ch.is_ascii_control()
+                && !matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        .collect();
+    let mut clean = filtered
+        .trim_start()
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return String::new();
+    }
+
+    let split_ext = |name: &str| -> Option<(String, String)> {
+        let dot_idx = name.rfind('.')?;
+        if dot_idx == 0 {
+            return None;
+        }
+        let stem = name[..dot_idx].trim_end_matches(['.', ' ']);
+        let ext = name[dot_idx + 1..].trim();
+        if stem.is_empty()
+            || ext.is_empty()
+            || ext.chars().count() > 20
+            || ext.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        Some((stem.to_string(), ext.to_string()))
+    };
+
+    if clean.chars().count() > MAX_WINDOWS_FILENAME_CHARS {
+        if let Some((stem, ext)) = split_ext(&clean) {
+            let ext_chars = ext.chars().count();
+            if ext_chars + 1 < MAX_WINDOWS_FILENAME_CHARS {
+                let max_stem = MAX_WINDOWS_FILENAME_CHARS - 1 - ext_chars;
+                let trunc_stem: String = stem
+                    .chars()
+                    .take(max_stem)
+                    .collect::<String>()
+                    .trim_end_matches(['.', ' '])
+                    .to_string();
+                clean = if trunc_stem.is_empty() {
+                    format!("file.{ext}")
+                } else {
+                    format!("{trunc_stem}.{ext}")
+                };
+            } else {
+                clean = clean
+                    .chars()
+                    .take(MAX_WINDOWS_FILENAME_CHARS)
+                    .collect::<String>()
+                    .trim_end_matches(['.', ' '])
+                    .to_string();
+            }
+        } else {
+            clean = clean
+                .chars()
+                .take(MAX_WINDOWS_FILENAME_CHARS)
+                .collect::<String>()
+                .trim_end_matches(['.', ' '])
+                .to_string();
+        }
+    }
+
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return String::new();
+    }
+
+    if crate::url_guard::is_windows_reserved_name(&clean) {
+        if clean.chars().count() >= MAX_WINDOWS_FILENAME_CHARS {
+            if let Some((stem, ext)) = split_ext(&clean) {
+                let ext_chars = ext.chars().count();
+                if ext_chars + 2 < MAX_WINDOWS_FILENAME_CHARS {
+                    let max_stem = MAX_WINDOWS_FILENAME_CHARS - 2 - ext_chars;
+                    let trunc_stem: String = stem
+                        .chars()
+                        .take(max_stem)
+                        .collect::<String>()
+                        .trim_end_matches(['.', ' '])
+                        .to_string();
+                    clean = format!("_{trunc_stem}.{ext}");
+                } else {
+                    clean.insert(0, '_');
+                }
+            } else {
+                clean = clean
+                    .chars()
+                    .take(MAX_WINDOWS_FILENAME_CHARS.saturating_sub(1))
+                    .collect();
+                clean.insert(0, '_');
+            }
+        } else {
+            clean.insert(0, '_');
+        }
+    }
+
+    clean
 }
 
 /// Restricts Windows dynamic DLL search order to `%SystemRoot%\System32` (CWE-427 mitigation)
@@ -1012,13 +1152,18 @@ fn legacy_pick_file_dialog(title: &str, filter_pairs: &[(&str, &str)]) -> Option
     None
 }
 
-fn legacy_save_png_dialog(stem: &str) -> Result<Option<PathBuf>, String> {
-    let filter_utf16 = build_legacy_filter_utf16(&[("Hình ảnh PNG (*.png)", "*.png")]);
+fn legacy_save_file_dialog(
+    title: &str,
+    default_name: &str,
+    default_ext: Option<&str>,
+    filter_pairs: &[(&str, &str)],
+) -> Result<Option<PathBuf>, String> {
+    let filter_utf16 = build_legacy_filter_utf16(filter_pairs);
     let mut file_buf = [0u16; 2048];
-    utf16_fixed(stem, &mut file_buf);
+    utf16_fixed(default_name, &mut file_buf);
 
-    let title_w = to_wide_null("Lưu hình ảnh từ LVZ");
-    let def_ext_w = to_wide_null("png");
+    let title_w = to_wide_null(title);
+    let def_ext_w = default_ext.filter(|s| !s.is_empty()).map(to_wide_null);
     unsafe {
         let mut ofn: OPENFILENAMEW = std::mem::zeroed();
         ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -1028,7 +1173,7 @@ fn legacy_save_png_dialog(stem: &str) -> Result<Option<PathBuf>, String> {
         ofn.lpstrFile = file_buf.as_mut_ptr();
         ofn.nMaxFile = file_buf.len() as u32;
         ofn.lpstrTitle = title_w.as_ptr();
-        ofn.lpstrDefExt = def_ext_w.as_ptr();
+        ofn.lpstrDefExt = def_ext_w.as_ref().map_or(null(), |v| v.as_ptr());
         ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
         if GetSaveFileNameW(&mut ofn) != 0 {
@@ -1049,6 +1194,15 @@ fn legacy_save_png_dialog(stem: &str) -> Result<Option<PathBuf>, String> {
             }
         }
     }
+}
+
+fn legacy_save_png_dialog(stem: &str) -> Result<Option<PathBuf>, String> {
+    legacy_save_file_dialog(
+        "Lưu hình ảnh từ LVZ",
+        stem,
+        Some("png"),
+        &[("Hình ảnh PNG (*.png)", "*.png")],
+    )
 }
 
 pub fn pick_file_dialog(title: &str, filter_pairs: &[(&str, &str)]) -> Option<PathBuf> {
@@ -1147,43 +1301,236 @@ pub fn save_image_png_dialog(
     Ok(Some(path))
 }
 
+fn extract_safe_dialog_ext(filename: &str) -> Option<String> {
+    let dot_idx = filename.rfind('.')?;
+    if dot_idx == 0 {
+        return None;
+    }
+    let ext = filename[dot_idx + 1..].trim();
+    if ext.is_empty()
+        || ext.len() > 20
+        || !ext
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some(ext.to_ascii_lowercase())
+}
+
+fn build_save_dialog_filters(ext_opt: Option<&str>) -> Vec<(String, String)> {
+    if let Some(ext) = ext_opt {
+        vec![
+            (format!("Tệp *.{ext}"), format!("*.{ext}")),
+            ("Tất cả tệp (*.*)".to_string(), "*.*".to_string()),
+        ]
+    } else {
+        vec![("Tất cả tệp (*.*)".to_string(), "*.*".to_string())]
+    }
+}
+
+fn pick_save_file_dialog_inner(
+    title: &str,
+    default_name: &str,
+    empty_fallback: &str,
+) -> Result<Option<PathBuf>, String> {
+    let Some(_flight) = DialogFlightGuard::try_acquire() else {
+        return Ok(None);
+    };
+    let clean_name = sanitize_windows_filename(default_name);
+    let base_name = if clean_name.is_empty() {
+        empty_fallback.to_string()
+    } else {
+        clean_name
+    };
+    let ext_opt = extract_safe_dialog_ext(&base_name);
+    let filters = build_save_dialog_filters(ext_opt.as_deref());
+    let legacy_pairs: Vec<(&str, &str)> = filters
+        .iter()
+        .map(|(l, p)| (l.as_str(), p.as_str()))
+        .collect();
+    match run_com_file_dialog_sta(
+        true,
+        title.to_string(),
+        filters.clone(),
+        Some(base_name.clone()),
+        ext_opt.clone(),
+    ) {
+        ComDialogOutcome::Selected(path) => Ok(Some(path)),
+        ComDialogOutcome::Cancelled => Ok(None),
+        ComDialogOutcome::ComUnavailable => {
+            legacy_save_file_dialog(title, &base_name, ext_opt.as_deref(), &legacy_pairs)
+        }
+    }
+}
+
+pub fn pick_save_download_path(default_name: &str, title: &str) -> Result<Option<PathBuf>, String> {
+    let effective_title = if title.trim().is_empty() {
+        "Lưu tệp đính kèm từ LVZ"
+    } else {
+        title.trim()
+    };
+    pick_save_file_dialog_inner(effective_title, default_name, "download")
+}
+
 pub fn save_file_copy_dialog(default_name: &str, src_path: &Path) -> Result<Option<PathBuf>, String> {
     if !src_path.is_file() {
         return Err(format!("Không tìm thấy tệp nguồn: {}", src_path.display()));
     }
-    let Some(_flight) = DialogFlightGuard::try_acquire() else {
-        return Ok(None);
-    };
-    let ext = Path::new(default_name)
-        .extension()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("txt")
-        .to_ascii_lowercase();
-    let base_name = Path::new(default_name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("lvz_output.txt")
-        .to_string();
-    let filters = vec![
-        (format!("Tệp *.{ext}"), format!("*.{ext}")),
-        ("Tất cả tệp (*.*)".to_string(), "*.*".to_string()),
-    ];
-    let chosen = match run_com_file_dialog_sta(
-        true,
-        "Lưu tệp từ Trợ lý AI LVZ".to_string(),
-        filters,
-        Some(base_name),
-        Some(ext),
-    ) {
-        ComDialogOutcome::Selected(path) => Some(path),
-        ComDialogOutcome::Cancelled | ComDialogOutcome::ComUnavailable => None,
-    };
-    let Some(dst) = chosen else {
+    let Some(dst) = pick_save_file_dialog_inner(
+        "Lưu tệp từ Trợ lý AI LVZ",
+        default_name,
+        "lvz_output",
+    )? else {
         return Ok(None);
     };
     std::fs::copy(src_path, &dst).map_err(|e| format!("Lưu tệp thất bại: {e}"))?;
     Ok(Some(dst))
+}
+
+/// Moves `src` to `dst` atomically via Win32 `MoveFileExW` (same-volume write-through replace,
+/// falling back to `MOVEFILE_COPY_ALLOWED` across drives/volumes).
+pub fn move_downloaded_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if !src.is_file() {
+        return Err(format!("Không tìm thấy tệp tải về: {}", src.display()));
+    }
+    if src == dst {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Không tạo được thư mục đích: {e}"))?;
+        }
+    }
+    let src_w = path_to_wide_null(src);
+    let dst_w = path_to_wide_null(dst);
+    let ok_same = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok_same != 0 {
+        return Ok(());
+    }
+    let err = unsafe { GetLastError() };
+    if err == ERROR_NOT_SAME_DEVICE {
+        let ok_cross = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED,
+            )
+        };
+        if ok_cross != 0 {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "Không thể lưu tệp tới đích ({}): {}",
+        dst.display(),
+        std::io::Error::last_os_error()
+    ))
+}
+
+fn clean_abs_windows_path(path: &Path) -> Result<PathBuf, String> {
+    let abs = std::path::absolute(path)
+        .map_err(|e| format!("Đường dẫn tệp không hợp lệ: {e}"))?;
+    let s = abs.to_string_lossy();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    Ok(PathBuf::from(stripped))
+}
+
+fn run_shell_execute_sta(
+    op: &str,
+    file: PathBuf,
+    params: Option<String>,
+    dir: Option<PathBuf>,
+) -> Result<(), String> {
+    let op_s = op.to_string();
+    let exec = move || -> Result<(), String> {
+        let op_w = to_wide_null(&op_s);
+        let file_w = path_to_wide_null(&file);
+        let params_w = params.as_deref().map(to_wide_null);
+        let dir_w = dir.as_deref().map(path_to_wide_null);
+        let rc = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                op_w.as_ptr(),
+                file_w.as_ptr(),
+                params_w.as_ref().map_or(null(), |v| v.as_ptr()),
+                dir_w.as_ref().map_or(null(), |v| v.as_ptr()),
+                SW_SHOWNORMAL,
+            )
+        };
+        if rc > 32 {
+            Ok(())
+        } else {
+            Err(format!("Không thể mở bằng Windows Shell (mã {rc})."))
+        }
+    };
+
+    unsafe {
+        let hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        if hr == S_OK || hr == S_FALSE {
+            let _guard = ComStaGuard;
+            return exec();
+        }
+        if hr == RPC_E_CHANGED_MODE {
+            return std::thread::spawn(move || {
+                let sub_hr = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+                if sub_hr != S_OK && sub_hr != S_FALSE {
+                    return Err("Không khởi tạo được COM STA cho Windows Shell.".to_string());
+                }
+                let _guard = ComStaGuard;
+                exec()
+            })
+            .join()
+            .unwrap_or_else(|_| Err("Luồng mở tệp gặp lỗi.".to_string()));
+        }
+    }
+    exec()
+}
+
+pub fn open_local_file_with_shell(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("Không tìm thấy tệp để mở: {}", path.display()));
+    }
+    let clean = clean_abs_windows_path(path)?;
+    let dir = clean
+        .parent()
+        .filter(|p| p.is_dir())
+        .map(Path::to_path_buf);
+    run_shell_execute_sta("open", clean, None, dir)
+}
+
+fn build_explorer_select_target(path: &Path) -> Result<(PathBuf, String), String> {
+    let explorer_exe = std::env::var_os("SystemRoot")
+        .map(|root| PathBuf::from(root).join("explorer.exe"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("explorer.exe"));
+    let clean = clean_abs_windows_path(path)?;
+    let clean_str = clean.to_string_lossy();
+    if clean_str.contains('\0') || clean_str.contains('"') {
+        return Err("Đường dẫn tệp chứa ký tự không hợp lệ.".to_string());
+    }
+    if clean.exists() {
+        return Ok((explorer_exe, format!("/select,\"{clean_str}\"")));
+    }
+    if let Some(parent) = clean.parent().filter(|p| p.is_dir()) {
+        let p_str = parent.to_string_lossy();
+        if !p_str.contains('\0') && !p_str.contains('"') {
+            return Ok((explorer_exe, format!("\"{p_str}\"")));
+        }
+    }
+    Err(format!("Không tìm thấy tệp hoặc thư mục: {}", path.display()))
+}
+
+pub fn reveal_file_in_explorer(path: &Path) -> Result<(), String> {
+    let (explorer_exe, params) = build_explorer_select_target(path)?;
+    run_shell_execute_sta("open", explorer_exe, Some(params), None)
 }
 
 pub fn pick_ai_document_or_image_file() -> Option<PathBuf> {
@@ -1301,9 +1648,11 @@ pub fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_legacy_filter_utf16, dpapi_protect, dpapi_unprotect, profile_mutex_name,
-        sanitize_filter_pairs, sanitize_save_png_filename, utf16_fixed,
-        window_title_matches_profile, CallJobObject, DialogFlightGuard, ProfileInstanceGuard,
+        build_explorer_select_target, build_legacy_filter_utf16, build_save_dialog_filters,
+        dpapi_protect, dpapi_unprotect, extract_safe_dialog_ext, move_downloaded_file,
+        profile_mutex_name, sanitize_filter_pairs, sanitize_save_png_filename,
+        sanitize_windows_filename, utf16_fixed, window_title_matches_profile, CallJobObject,
+        DialogFlightGuard, ProfileInstanceGuard,
     };
 
     #[test]
@@ -1490,5 +1839,60 @@ mod tests {
             let _ = child.wait();
         }
         assert!(exited, "child process must terminate when CallJobObject drops");
+    }
+
+    #[test]
+    fn windows_filename_and_save_dialog_filters_preserve_exact_extensions() {
+        assert_eq!(
+            sanitize_windows_filename("Báo cáo tài chính Q4 (bản cuối).xlsx"),
+            "Báo cáo tài chính Q4 (bản cuối).xlsx"
+        );
+        assert_eq!(sanitize_windows_filename("../../secret/report.pdf"), "report.pdf");
+        assert_eq!(sanitize_windows_filename(r"C:\fakepath\a:b*c?.docx"), "abc.docx");
+        assert_eq!(sanitize_windows_filename("CON.pdf"), "_CON.pdf");
+        assert_eq!(sanitize_windows_filename("Makefile"), "Makefile");
+        assert_eq!(sanitize_windows_filename("..."), "");
+
+        let long_stem = "a".repeat(220);
+        let long_sanitized = sanitize_windows_filename(&format!("{long_stem}.pptx"));
+        assert!(long_sanitized.ends_with(".pptx"), "got {long_sanitized}");
+        assert!(long_sanitized.chars().count() <= 180);
+
+        // Extensionless filenames MUST NOT default to .txt!
+        assert_eq!(extract_safe_dialog_ext("Makefile"), None);
+        assert_eq!(extract_safe_dialog_ext(".gitignore"), None);
+        assert_eq!(
+            build_save_dialog_filters(None),
+            vec![("Tất cả tệp (*.*)".to_string(), "*.*".to_string())]
+        );
+        assert_eq!(extract_safe_dialog_ext("report.PDF").as_deref(), Some("pdf"));
+        assert_eq!(
+            build_save_dialog_filters(Some("pdf")),
+            vec![
+                ("Tệp *.pdf".to_string(), "*.pdf".to_string()),
+                ("Tất cả tệp (*.*)".to_string(), "*.*".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn move_downloaded_file_and_explorer_select_args_work() {
+        let tmp = std::env::temp_dir().join(format!("lvz_win_dl_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("payload.bin.part");
+        let dst = tmp.join("sub").join("Tài liệu gốc.bin");
+        std::fs::write(&src, b"\x00\x01\x02hello-bytes\xff").unwrap();
+
+        move_downloaded_file(&src, &dst).expect("move_downloaded_file should succeed");
+        assert!(!src.exists());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"\x00\x01\x02hello-bytes\xff");
+
+        let (exe, params) = build_explorer_select_target(&dst).expect("explorer target");
+        assert!(exe.to_string_lossy().to_ascii_lowercase().ends_with("explorer.exe"));
+        assert!(params.starts_with("/select,\""), "got {params}");
+        assert!(params.contains("Tài liệu gốc.bin"), "got {params}");
+        assert!(!params.contains(r"\\?\"), "must strip UNC verbatim prefix: {params}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

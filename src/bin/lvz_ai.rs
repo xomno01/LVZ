@@ -31,8 +31,26 @@ const LVZ_AI_USER_AGENT: &str = concat!(
     " (Optional OpenAI Companion for LVZ; +https://github.com/xomno01/LVZ)"
 );
 const MAX_GENERATED_IMAGE_BYTES: usize = 24 * 1024 * 1024;
+const MAX_GEMINI_INLINE_BYTES: usize = 14 * 1024 * 1024;
 const MAX_SSE_BODY_BYTES: usize = 32 * 1024 * 1024;
 const DOC_CHUNK_CHARS: usize = 20_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireApiMode {
+    Responses,
+    ChatCompletions,
+    Gemini,
+}
+
+impl WireApiMode {
+    fn from_config(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gemini" => Self::Gemini,
+            "chat_completions" => Self::ChatCompletions,
+            _ => Self::Responses,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -52,7 +70,7 @@ impl Default for AiRuntimeConfig {
         Self {
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: String::new(),
-            model: "gpt-4.1".to_string(),
+            model: "gemini-4-hydrogen-medium".to_string(),
             wire_api: "responses".to_string(),
             custom_headers: Vec::new(),
             web_search: true,
@@ -202,11 +220,23 @@ fn apply_auth_headers(
                 .to_string(),
         );
     }
-    req = req.bearer_auth(key);
+    let wire_mode = WireApiMode::from_config(&cfg.wire_api);
+    let uses_bearer = wire_mode != WireApiMode::Gemini || key.starts_with("ya29.");
+    if uses_bearer {
+        req = req.bearer_auth(key);
+    } else {
+        req = req.header("x-goog-api-key", key);
+    }
     for (k, v) in &cfg.custom_headers {
         let kn = k.trim();
         let vn = v.trim();
-        if kn.is_empty() || kn.eq_ignore_ascii_case("authorization") {
+        if kn.is_empty() {
+            continue;
+        }
+        if uses_bearer && kn.eq_ignore_ascii_case("authorization") {
+            continue;
+        }
+        if !uses_bearer && kn.eq_ignore_ascii_case("x-goog-api-key") {
             continue;
         }
         if let (Ok(name), Ok(val)) = (
@@ -220,18 +250,20 @@ fn apply_auth_headers(
 }
 
 fn extract_json_error_fields(val: &Value) -> (&str, &str, &str) {
-    let err_obj = val
+    let root = val.as_array().and_then(|a| a.first()).unwrap_or(val);
+    let err_obj = root
         .get("error")
         .filter(|e| !e.is_null())
         .or_else(|| {
-            val.get("response")
+            root.get("response")
                 .and_then(|r| r.get("error"))
                 .filter(|e| !e.is_null())
         })
-        .unwrap_or(val);
+        .unwrap_or(root);
     let code = err_obj
         .get("code")
         .and_then(|x| x.as_str())
+        .or_else(|| err_obj.get("status").and_then(|x| x.as_str()))
         .unwrap_or("")
         .trim();
     let err_type = err_obj
@@ -245,9 +277,9 @@ fn extract_json_error_fields(val: &Value) -> (&str, &str, &str) {
         .or_else(|| err_obj.get("msg").and_then(|x| x.as_str()))
         .or_else(|| err_obj.get("detail").and_then(|x| x.as_str()))
         .or_else(|| {
-            val.get("message")
-                .or_else(|| val.get("msg"))
-                .or_else(|| val.get("detail"))
+            root.get("message")
+                .or_else(|| root.get("msg"))
+                .or_else(|| root.get("detail"))
                 .and_then(|x| x.as_str())
         })
         .unwrap_or("")
@@ -315,16 +347,17 @@ fn format_coding_client_restriction(
 }
 
 fn extract_embedded_json_error(val: &Value) -> Option<String> {
-    let has_err = val.get("error").is_some_and(|e| !e.is_null())
-        || val
+    let root = val.as_array().and_then(|a| a.first()).unwrap_or(val);
+    let has_err = root.get("error").is_some_and(|e| !e.is_null())
+        || root
             .get("response")
             .and_then(|r| r.get("error"))
             .is_some_and(|e| !e.is_null());
     if !has_err {
         return None;
     }
-    let (code, err_type, msg) = extract_json_error_fields(val);
-    let raw = val.to_string();
+    let (code, err_type, msg) = extract_json_error_fields(root);
+    let raw = root.to_string();
     if is_coding_client_restriction(code, err_type, msg, &raw) {
         let has_code_tag = has_client_not_allowed_marker(code, err_type, msg, &raw);
         return Some(format_coding_client_restriction(None, has_code_tag));
@@ -422,6 +455,116 @@ pub fn parse_models_catalog(json_text: &str) -> Result<Vec<Value>, String> {
             .cmp(b.get("id").and_then(|x| x.as_str()).unwrap_or(""))
     });
     Ok(items)
+}
+
+fn clean_gemini_model_id(raw: &str) -> &str {
+    let t = raw.trim();
+    t.strip_prefix("models/").unwrap_or(t).trim()
+}
+
+fn gemini_model_sort_key(id: &str) -> (u8, String) {
+    let lower = id.to_ascii_lowercase();
+    let tier = if lower.starts_with("gemini-3") {
+        0
+    } else if lower.starts_with("gemini-2.5") {
+        1
+    } else if lower.starts_with("gemini-") {
+        2
+    } else if lower.starts_with("imagen-") {
+        3
+    } else {
+        4
+    };
+    (tier, lower)
+}
+
+pub fn parse_gemini_models_catalog(json_text: &str) -> Result<Vec<Value>, String> {
+    if json_text.trim().is_empty() {
+        return Err("Máy chủ Gemini trả về danh sách model rỗng (HTTP 200).".to_string());
+    }
+    let v: Value = serde_json::from_str(json_text)
+        .map_err(|e| format!("Danh sách model Gemini trả về không phải JSON hợp lệ: {e}"))?;
+    if v.get("models").is_none() {
+        if let Some(err_msg) = extract_embedded_json_error(&v) {
+            return Err(err_msg);
+        }
+        return Err("Phản hồi /models của Gemini thiếu mảng `models`.".to_string());
+    }
+    let arr = v
+        .get("models")
+        .and_then(|d| d.as_array())
+        .ok_or_else(|| "Phản hồi /models của Gemini có trường `models` không hợp lệ.".to_string())?;
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in arr {
+        let Some(raw_name) = entry.get("name").and_then(|x| x.as_str()).map(str::trim) else {
+            continue;
+        };
+        let id = clean_gemini_model_id(raw_name);
+        if id.is_empty() || !seen.insert(id.to_string()) {
+            continue;
+        }
+        if let Some(methods) = entry
+            .get("supportedGenerationMethods")
+            .and_then(|x| x.as_array())
+        {
+            let supports_gen_or_predict = methods.iter().any(|m| {
+                m.as_str().is_some_and(|s| {
+                    let t = s.trim();
+                    t.eq_ignore_ascii_case("generateContent")
+                        || t.eq_ignore_ascii_case("predict")
+                })
+            });
+            if !supports_gen_or_predict {
+                continue;
+            }
+        }
+        let display_name = entry
+            .get("displayName")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id);
+        let owned_by = entry
+            .get("owned_by")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("google");
+        items.push(json!({
+            "id": id,
+            "display_name": display_name,
+            "owned_by": owned_by,
+        }));
+    }
+    items.sort_by(|a, b| {
+        let ida = a.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        let idb = b.get("id").and_then(|x| x.as_str()).unwrap_or("");
+        gemini_model_sort_key(ida).cmp(&gemini_model_sort_key(idb))
+    });
+    Ok(items)
+}
+
+async fn fetch_models_catalog(
+    http: &reqwest::Client,
+    cfg: &AiRuntimeConfig,
+) -> Result<Vec<Value>, String> {
+    let base = normalized_base_url(&cfg.base_url)?;
+    let url = format!("{base}/models");
+    let req = apply_auth_headers(http.get(&url), cfg)?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Không thể tải danh sách models: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format_api_error(status, &body));
+    }
+    match WireApiMode::from_config(&cfg.wire_api) {
+        WireApiMode::Gemini => parse_gemini_models_catalog(&body),
+        WireApiMode::Responses | WireApiMode::ChatCompletions => parse_models_catalog(&body),
+    }
 }
 
 fn process_responses_json_event(
@@ -597,6 +740,93 @@ fn process_chat_completions_json_event(
     Ok(())
 }
 
+fn process_gemini_json_event(
+    val: &Value,
+    accum: &mut ParsedResponseAccum,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    if let Some(err_msg) = extract_embedded_json_error(val) {
+        return Err(err_msg);
+    }
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            process_gemini_json_event(item, accum, on_delta)?;
+        }
+        return Ok(());
+    }
+    let candidates = val.get("candidates").and_then(|x| x.as_array());
+    let Some(first) = candidates.and_then(|c| c.first()) else {
+        if let Some(reason) = val
+            .get("promptFeedback")
+            .and_then(|p| p.get("blockReason"))
+            .and_then(|r| r.as_str())
+        {
+            if !accum.has_content() {
+                return Err(format!("Gemini đã chặn yêu cầu (blockReason: {reason})."));
+            }
+        }
+        return Ok(());
+    };
+
+    if let Some(parts) = first
+        .get("content")
+        .and_then(|c| c.get("parts"))
+        .and_then(|p| p.as_array())
+    {
+        for part in parts {
+            let is_thought = part
+                .get("thought")
+                .and_then(|t| t.as_bool())
+                .unwrap_or(false);
+            if !is_thought {
+                if let Some(txt) = part.get("text").and_then(|x| x.as_str()) {
+                    if !txt.is_empty() {
+                        accum.text.push_str(txt);
+                        on_delta(txt);
+                    }
+                }
+            }
+            if let Some(inline) = part
+                .get("inlineData")
+                .or_else(|| part.get("inline_data"))
+            {
+                if let Some(b64) = inline.get("data").and_then(|x| x.as_str()) {
+                    let trimmed = b64.trim();
+                    if !trimmed.is_empty() {
+                        accum.image_b64 = Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(chunks) = first
+        .get("groundingMetadata")
+        .or_else(|| first.get("grounding_metadata"))
+        .and_then(|gm| gm.get("groundingChunks").or_else(|| gm.get("grounding_chunks")))
+        .and_then(|c| c.as_array())
+    {
+        for chunk in chunks {
+            if let Some(web) = chunk.get("web") {
+                let uri = web
+                    .get("uri")
+                    .or_else(|| web.get("url"))
+                    .and_then(|u| u.as_str())
+                    .unwrap_or("");
+                let title = web
+                    .get("title")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
+                if !uri.trim().is_empty() {
+                    accum.push_citation(title.to_string(), uri.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 struct SseParser {
     buf: Vec<u8>,
 }
@@ -633,7 +863,7 @@ impl SseParser {
 
     fn is_plain_json(&self) -> Option<String> {
         let s = String::from_utf8_lossy(&self.buf).trim().to_string();
-        if s.starts_with('{') {
+        if s.starts_with('{') || s.starts_with('[') {
             Some(s)
         } else {
             None
@@ -896,8 +1126,8 @@ async fn call_images_generations_api(
     http: &reqwest::Client,
     cfg: &AiRuntimeConfig,
     prompt: &str,
-) -> Result<Vec<u8>, String> {
-    let base = normalized_base_url(&cfg.base_url)?;
+) -> Result<Vec<u8>, (Option<reqwest::StatusCode>, String)> {
+    let base = normalized_base_url(&cfg.base_url).map_err(|e| (None, e))?;
     let url = format!("{base}/images/generations");
     let img_model = if cfg.model.to_ascii_lowercase().contains("image")
         || cfg.model.to_ascii_lowercase().contains("dall-e")
@@ -913,11 +1143,646 @@ async fn call_images_generations_api(
         "prompt": prompt,
         "size": "1024x1024",
     });
+    let req = apply_auth_headers(http.post(&url).json(&payload), cfg).map_err(|e| (None, e))?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| (None, format!("Không thể kết nối Images API: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err((Some(status), format_api_error(status, &body)));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| (None, format!("Lỗi đọc kết quả tạo ảnh: {e}")))?;
+    if body.trim().is_empty() {
+        return Err((
+            Some(status),
+            "Images API trả về HTTP 200 nhưng nội dung phản hồi rỗng.".to_string(),
+        ));
+    }
+    let val: Value = serde_json::from_str(&body)
+        .map_err(|e| (None, format!("Phản hồi Images API lỗi: {e}")))?;
+    let first = val
+        .get("data")
+        .and_then(|d| d.as_array())
+        .and_then(|a| a.first())
+        .ok_or_else(|| (None, "Images API không trả về dữ liệu ảnh.".to_string()))?;
+
+    if let Some(b64) = first.get("b64_json").and_then(|x| x.as_str()) {
+        return B64
+            .decode(b64.trim())
+            .map_err(|e| (None, format!("Giải mã ảnh base64 thất bại: {e}")));
+    }
+    if let Some(img_url) = first.get("url").and_then(|x| x.as_str()) {
+        let u = img_url.trim();
+        if !url_guard::is_safe_http_url(u) {
+            return Err((None, "URL ảnh trả về không hợp lệ.".to_string()));
+        }
+        let img_resp = http
+            .get(u)
+            .send()
+            .await
+            .map_err(|e| (None, format!("Không tải được ảnh AI vừa tạo: {e}")))?;
+        if !img_resp.status().is_success() {
+            return Err((
+                Some(img_resp.status()),
+                format!("Tải ảnh AI thất bại (HTTP {}).", img_resp.status()),
+            ));
+        }
+        let bytes = img_resp
+            .bytes()
+            .await
+            .map_err(|e| (None, format!("Lỗi đọc bytes ảnh AI: {e}")))?;
+        if bytes.len() > MAX_GENERATED_IMAGE_BYTES {
+            return Err((None, "Ảnh AI vượt quá giới hạn 24 MB.".to_string()));
+        }
+        return Ok(bytes.to_vec());
+    }
+    Err((
+        None,
+        "Images API không trả về `b64_json` hay `url`.".to_string(),
+    ))
+}
+
+fn is_gemini_style_image_model(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    (lower.contains("gemini") && lower.contains("image")) || lower.contains("nano-banana")
+}
+
+fn extract_data_image_uri_b64(uri: &str) -> Option<String> {
+    let trimmed = uri.trim();
+    let rest = trimmed.strip_prefix("data:image/")?;
+    let (mime_sub, after_b64) = rest.split_once(";base64,")?;
+    let mime_lower = mime_sub.trim().to_ascii_lowercase();
+    if !matches!(mime_lower.as_str(), "png" | "jpeg" | "jpg" | "webp" | "gif") {
+        return None;
+    }
+    let b64: String = after_b64
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, ')' | '"' | '\'' | '>'))
+        .collect();
+    if b64.is_empty() {
+        None
+    } else {
+        Some(b64)
+    }
+}
+
+fn extract_data_image_from_text(text: &str) -> Option<(String, String)> {
+    let lower = text.to_ascii_lowercase();
+    let idx = lower.find("data:image/")?;
+    let slice = &text[idx..];
+    let b64 = extract_data_image_uri_b64(slice)?;
+    let before = &text[..idx];
+    let end_rel = slice
+        .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>'))
+        .unwrap_or(slice.len());
+    let after = &slice[end_rel..];
+
+    let cleaned = if let Some(md_start) = before.rfind("![") {
+        let between = &before[md_start + 2..];
+        if between.contains("](") && after.starts_with(')') {
+            format!(
+                "{}{}",
+                before[..md_start].trim_end(),
+                after[1..].trim_start()
+            )
+        } else {
+            format!("{}{}", before.trim_end(), after.trim_start())
+        }
+    } else {
+        format!("{}{}", before.trim_end(), after.trim_start())
+    };
+    Some((b64, cleaned.trim().to_string()))
+}
+
+fn extract_image_from_chat_completions_json(val: &Value) -> Option<(String, String)> {
+    let msg = val
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("message"))?;
+
+    let caption = msg
+        .get("content")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if let Some(images) = msg.get("images").and_then(|x| x.as_array()) {
+        for item in images {
+            let url_opt = item
+                .get("image_url")
+                .and_then(|u| u.get("url"))
+                .and_then(|s| s.as_str())
+                .or_else(|| item.get("url").and_then(|s| s.as_str()))
+                .or_else(|| item.as_str());
+            if let Some(url) = url_opt {
+                if let Some(b64) = extract_data_image_uri_b64(url) {
+                    return Some((b64, caption));
+                }
+            }
+        }
+    }
+
+    if let Some(content_str) = msg.get("content").and_then(|c| c.as_str()) {
+        if let Some(res) = extract_data_image_from_text(content_str) {
+            return Some(res);
+        }
+    }
+
+    if let Some(parts) = msg.get("content").and_then(|c| c.as_array()) {
+        let mut text_caption = String::new();
+        let mut found_b64: Option<String> = None;
+        for part in parts {
+            let ptype = part.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            if ptype == "image_url" {
+                if let Some(url) = part
+                    .get("image_url")
+                    .and_then(|u| u.get("url"))
+                    .and_then(|s| s.as_str())
+                {
+                    if let Some(b64) = extract_data_image_uri_b64(url) {
+                        found_b64 = Some(b64);
+                    }
+                }
+            } else if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+                if found_b64.is_none() {
+                    if let Some((b64, cleaned)) = extract_data_image_from_text(t) {
+                        found_b64 = Some(b64);
+                        if !cleaned.is_empty() {
+                            text_caption.push_str(&cleaned);
+                        }
+                        continue;
+                    }
+                }
+                if !t.trim().is_empty() {
+                    text_caption.push_str(t.trim());
+                }
+            }
+        }
+        if let Some(b64) = found_b64 {
+            return Some((b64, text_caption.trim().to_string()));
+        }
+    }
+    None
+}
+
+async fn call_chat_completions_image_fallback(
+    http: &reqwest::Client,
+    cfg: &AiRuntimeConfig,
+    prompt: &str,
+    model_override: &str,
+) -> Result<ParsedResponseAccum, String> {
+    let base = normalized_base_url(&cfg.base_url)?;
+    let url = format!("{base}/chat/completions");
+    let img_model = if model_override.trim().is_empty() {
+        "gemini-3.1-flash-image"
+    } else {
+        model_override.trim()
+    };
+    let payload = json!({
+        "model": img_model,
+        "messages": [
+            {
+                "role": "system",
+                "content": "Generate the requested image and return it cleanly."
+            },
+            {
+                "role": "user",
+                "content": prompt
+            }
+        ],
+        "stream": false,
+    });
     let req = apply_auth_headers(http.post(&url).json(&payload), cfg)?;
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("Không thể kết nối Images API: {e}"))?;
+        .map_err(|e| format!("Không thể kết nối Chat Completions fallback tạo ảnh: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format_api_error(status, &body));
+    }
+    if body.trim().is_empty() {
+        return Err(
+            "Chat Completions fallback trả về HTTP 200 nhưng nội dung phản hồi rỗng.".to_string(),
+        );
+    }
+
+    let mut accum = ParsedResponseAccum::default();
+    if let Ok(val) = serde_json::from_str::<Value>(&body) {
+        if let Some(err_msg) = extract_embedded_json_error(&val) {
+            return Err(err_msg);
+        }
+        if let Some((b64, caption)) = extract_image_from_chat_completions_json(&val) {
+            let decoded = B64
+                .decode(b64.trim())
+                .map_err(|e| format!("Giải mã ảnh base64 thất bại: {e}"))?;
+            if decoded.len() > MAX_GENERATED_IMAGE_BYTES {
+                return Err("Ảnh AI vượt quá giới hạn 24 MB.".to_string());
+            }
+            accum.text = caption;
+            accum.image_b64 = Some(b64);
+            return Ok(accum);
+        }
+    } else {
+        let mut sse = SseParser::new();
+        let _ = sse.push_and_drain(body.as_bytes(), |data_str| {
+            if let Ok(val) = serde_json::from_str::<Value>(data_str) {
+                process_chat_completions_json_event(&val, &mut accum, &mut |_| {})?;
+            }
+            Ok(false)
+        })?;
+        if let Some((b64, caption)) = extract_data_image_from_text(&accum.text) {
+            let decoded = B64
+                .decode(b64.trim())
+                .map_err(|e| format!("Giải mã ảnh base64 thất bại: {e}"))?;
+            if decoded.len() > MAX_GENERATED_IMAGE_BYTES {
+                return Err("Ảnh AI vượt quá giới hạn 24 MB.".to_string());
+            }
+            accum.text = caption;
+            accum.image_b64 = Some(b64);
+            return Ok(accum);
+        }
+    }
+
+    Err("Gateway không trả về dữ liệu ảnh trong phản hồi /chat/completions.".to_string())
+}
+
+async fn call_openai_image_generation_with_fallback(
+    http: &reqwest::Client,
+    cfg: &AiRuntimeConfig,
+    prompt: &str,
+) -> Result<ParsedResponseAccum, String> {
+    if is_gemini_style_image_model(&cfg.model) {
+        return call_chat_completions_image_fallback(http, cfg, prompt, cfg.model.trim()).await;
+    }
+    match call_images_generations_api(http, cfg, prompt).await {
+        Ok(bytes) => Ok(ParsedResponseAccum {
+            text: String::new(),
+            citations: Vec::new(),
+            seen_urls: HashSet::new(),
+            image_b64: Some(B64.encode(bytes)),
+        }),
+        Err((Some(status), err)) if matches!(status.as_u16(), 404 | 405 | 501) => {
+            let fallback_model = if is_gemini_style_image_model(&cfg.model) {
+                cfg.model.trim()
+            } else {
+                "gemini-3.1-flash-image"
+            };
+            call_chat_completions_image_fallback(http, cfg, prompt, fallback_model)
+                .await
+                .map_err(|fallback_err| format!("{err} (Fallback /chat/completions: {fallback_err})"))
+        }
+        Err((_, err)) => Err(err),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GeminiInlinePart {
+    mime_type: String,
+    data_b64: String,
+}
+
+fn parse_data_url_to_inline_part(data_url: &str) -> Option<GeminiInlinePart> {
+    let rest = data_url.trim().strip_prefix("data:")?;
+    let (meta, data_b64) = rest.split_once(',')?;
+    let mime = meta.strip_suffix(";base64")?.trim();
+    let clean_b64 = data_b64.trim();
+    if mime.is_empty() || clean_b64.is_empty() {
+        return None;
+    }
+    let estimated_bytes = (clean_b64.len() / 4) * 3;
+    if estimated_bytes > MAX_GEMINI_INLINE_BYTES {
+        return None;
+    }
+    Some(GeminiInlinePart {
+        mime_type: mime.to_string(),
+        data_b64: clean_b64.to_string(),
+    })
+}
+
+fn resolve_gemini_inline_part(
+    doc: Option<&ExtractedDocument>,
+    attachment_path: Option<&Path>,
+) -> Result<Option<GeminiInlinePart>, String> {
+    if let Some(d) = doc {
+        if let Some(img_url) = &d.image_data_url {
+            if let Some(part) = parse_data_url_to_inline_part(img_url) {
+                return Ok(Some(part));
+            }
+            return Err("Hình ảnh vượt quá giới hạn 14 MB cho Gemini inlineData.".to_string());
+        }
+        if let Some(pdf_url) = &d.pdf_data_url {
+            if let Some(part) = parse_data_url_to_inline_part(pdf_url) {
+                return Ok(Some(part));
+            }
+            if d.text.trim().is_empty() {
+                return Err("Tệp PDF vượt quá giới hạn 14 MB cho Gemini inlineData.".to_string());
+            }
+            return Ok(None);
+        }
+    }
+    if let Some(path) = attachment_path {
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.is_file() && meta.len() <= MAX_GEMINI_INLINE_BYTES as u64 {
+                let is_pdf_ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.trim().eq_ignore_ascii_case("pdf"));
+                if is_pdf_ext {
+                    let bytes = std::fs::read(path)
+                        .map_err(|e| format!("Không thể đọc tệp PDF đính kèm: {e}"))?;
+                    if bytes.len() <= MAX_GEMINI_INLINE_BYTES && bytes.starts_with(b"%PDF-") {
+                        return Ok(Some(GeminiInlinePart {
+                            mime_type: "application/pdf".to_string(),
+                            data_b64: B64.encode(&bytes),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn build_gemini_contents(
+    history: &[HistoryTurnInput],
+    user_prompt: &str,
+    doc: Option<&ExtractedDocument>,
+    extra_text: &str,
+    inline_part: Option<&GeminiInlinePart>,
+) -> Vec<Value> {
+    let mut contents: Vec<Value> = history
+        .iter()
+        .filter(|h| !h.content.trim().is_empty())
+        .map(|h| {
+            let role = if h.role == "assistant" || h.role == "model" {
+                "model"
+            } else {
+                "user"
+            };
+            json!({
+                "role": role,
+                "parts": [{ "text": h.content }],
+            })
+        })
+        .collect();
+
+    let mut combined = user_prompt.trim().to_string();
+    if !extra_text.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push_str("\n\n");
+        }
+        combined.push_str(extra_text.trim());
+    }
+    if let Some(d) = doc {
+        if !d.text.trim().is_empty() {
+            if !combined.is_empty() {
+                combined.push_str("\n\n");
+            }
+            combined.push_str(&format!(
+                "=== Nội dung tệp: {} ({}) ===\n{}",
+                d.filename,
+                d.format_label,
+                d.text.trim()
+            ));
+        }
+    }
+
+    let mut user_parts = Vec::new();
+    if !combined.is_empty() {
+        user_parts.push(json!({ "text": combined }));
+    }
+    if let Some(part) = inline_part {
+        user_parts.push(json!({
+            "inlineData": {
+                "mimeType": part.mime_type,
+                "data": part.data_b64,
+            }
+        }));
+    }
+    if user_parts.is_empty() {
+        user_parts.push(json!({ "text": "Xin chào!" }));
+    }
+
+    contents.push(json!({
+        "role": "user",
+        "parts": user_parts,
+    }));
+    contents
+}
+
+async fn call_gemini_generate_content_sse(
+    http: &reqwest::Client,
+    cfg: &AiRuntimeConfig,
+    instructions: &str,
+    contents: Vec<Value>,
+    tools: Vec<Value>,
+    cancel: &AtomicBool,
+    mut on_delta: impl FnMut(&str) + Send,
+) -> Result<ParsedResponseAccum, String> {
+    let base = normalized_base_url(&cfg.base_url)?;
+    let model = clean_gemini_model_id(&cfg.model);
+    if model.is_empty() {
+        return Err("Chưa cấu hình tên model Gemini trong Cài đặt AI.".to_string());
+    }
+    let url = format!("{base}/models/{model}:streamGenerateContent?alt=sse");
+
+    let mut payload = json!({
+        "contents": contents,
+    });
+    if !instructions.trim().is_empty() {
+        payload["systemInstruction"] = json!({
+            "parts": [{ "text": instructions }]
+        });
+    }
+    if !tools.is_empty() {
+        payload["tools"] = Value::Array(tools);
+    }
+
+    let req = apply_auth_headers(
+        http.post(&url)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .json(&payload),
+        cfg,
+    )?;
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Không thể kết nối Google Gemini API: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format_api_error(status, &body));
+    }
+
+    let is_json_resp = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+
+    if is_json_resp {
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("Lỗi đọc phản hồi JSON từ Gemini: {e}"))?;
+        if body.trim().is_empty() {
+            return Err(
+                "Máy chủ Google Gemini trả về HTTP 200 nhưng nội dung JSON rỗng.".to_string(),
+            );
+        }
+        let val: Value = serde_json::from_str(&body)
+            .map_err(|e| format!("Phản hồi JSON từ Gemini không hợp lệ: {e}"))?;
+        let mut accum = ParsedResponseAccum::default();
+        process_gemini_json_event(&val, &mut accum, &mut on_delta)?;
+        return finalize_http_200_accum(accum, body.len(), 1, &body, "Google Gemini");
+    }
+
+    let mut sse = SseParser::new();
+    let mut accum = ParsedResponseAccum::default();
+    let mut total_bytes: usize = 0;
+    let mut parsed_events: usize = 0;
+    let mut raw_preview = String::new();
+    let mut saw_done = false;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Kết nối stream Gemini gián đoạn: {e}"))?
+    {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Đã hủy yêu cầu AI.".to_string());
+        }
+        total_bytes = total_bytes.saturating_add(chunk.len());
+        append_preview_snippet(&mut raw_preview, &chunk, 260);
+        let done = sse.push_and_drain(&chunk, |data_str| {
+            if let Ok(val) = serde_json::from_str::<Value>(data_str) {
+                parsed_events += 1;
+                process_gemini_json_event(&val, &mut accum, &mut on_delta)?;
+            }
+            Ok(false)
+        })?;
+        if done {
+            saw_done = true;
+            break;
+        }
+    }
+    if !saw_done && !accum.has_content() {
+        if let Some(raw_json) = sse.is_plain_json() {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw_json) {
+                parsed_events += 1;
+                process_gemini_json_event(&val, &mut accum, &mut on_delta)?;
+            }
+        }
+    }
+    finalize_http_200_accum(
+        accum,
+        total_bytes,
+        parsed_events,
+        &raw_preview,
+        "Google Gemini",
+    )
+}
+
+fn resolve_gemini_image_model(raw_model: &str) -> String {
+    let clean = clean_gemini_model_id(raw_model);
+    let lower = clean.to_ascii_lowercase();
+    if clean.is_empty() {
+        return "gemini-2.5-flash-image".to_string();
+    }
+    if lower.contains("image") || lower.contains("imagen") || lower.contains("nano-banana") {
+        clean.to_string()
+    } else {
+        "gemini-2.5-flash-image".to_string()
+    }
+}
+
+async fn call_gemini_image_generation(
+    http: &reqwest::Client,
+    cfg: &AiRuntimeConfig,
+    prompt: &str,
+) -> Result<ParsedResponseAccum, String> {
+    let base = normalized_base_url(&cfg.base_url)?;
+    let img_model = resolve_gemini_image_model(&cfg.model);
+    let is_imagen = img_model.to_ascii_lowercase().starts_with("imagen-");
+
+    if is_imagen {
+        let url = format!("{base}/models/{img_model}:predict");
+        let payload = json!({
+            "instances": [{ "prompt": prompt }],
+            "parameters": { "sampleCount": 1 },
+        });
+        let req = apply_auth_headers(http.post(&url).json(&payload), cfg)?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Không thể kết nối Imagen API: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format_api_error(status, &body));
+        }
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| format!("Lỗi đọc kết quả tạo ảnh Imagen: {e}"))?;
+        if body.trim().is_empty() {
+            return Err("Imagen API trả về HTTP 200 nhưng nội dung phản hồi rỗng.".to_string());
+        }
+        let val: Value = serde_json::from_str(&body)
+            .map_err(|e| format!("Phản hồi Imagen API không hợp lệ: {e}"))?;
+        if let Some(err_msg) = extract_embedded_json_error(&val) {
+            return Err(err_msg);
+        }
+        let first = val
+            .get("predictions")
+            .and_then(|p| p.as_array())
+            .and_then(|a| a.first())
+            .ok_or_else(|| {
+                "Imagen API không trả về dữ liệu ảnh trong `predictions`.".to_string()
+            })?;
+        let b64 = first
+            .get("bytesBase64Encoded")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Imagen API không trả về `bytesBase64Encoded`.".to_string())?;
+        let decoded = B64
+            .decode(b64)
+            .map_err(|e| format!("Giải mã ảnh Imagen base64 thất bại: {e}"))?;
+        if decoded.len() > MAX_GENERATED_IMAGE_BYTES {
+            return Err("Ảnh AI vượt quá giới hạn 24 MB.".to_string());
+        }
+        return Ok(ParsedResponseAccum {
+            text: String::new(),
+            citations: Vec::new(),
+            seen_urls: HashSet::new(),
+            image_b64: Some(b64.to_string()),
+        });
+    }
+
+    let url = format!("{base}/models/{img_model}:generateContent");
+    let payload = json!({
+        "contents": [{
+            "role": "user",
+            "parts": [{ "text": prompt }]
+        }],
+        "generationConfig": {
+            "responseModalities": ["TEXT", "IMAGE"]
+        }
+    });
+    let req = apply_auth_headers(http.post(&url).json(&payload), cfg)?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Không thể kết nối Gemini Image API: {e}"))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -926,46 +1791,29 @@ async fn call_images_generations_api(
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("Lỗi đọc kết quả tạo ảnh: {e}"))?;
+        .map_err(|e| format!("Lỗi đọc kết quả tạo ảnh Gemini: {e}"))?;
     if body.trim().is_empty() {
-        return Err("Images API trả về HTTP 200 nhưng nội dung phản hồi rỗng.".to_string());
+        return Err("Gemini Image API trả về HTTP 200 nhưng nội dung phản hồi rỗng.".to_string());
     }
-    let val: Value =
-        serde_json::from_str(&body).map_err(|e| format!("Phản hồi Images API lỗi: {e}"))?;
-    let first = val
-        .get("data")
-        .and_then(|d| d.as_array())
-        .and_then(|a| a.first())
-        .ok_or_else(|| "Images API không trả về dữ liệu ảnh.".to_string())?;
-
-    if let Some(b64) = first.get("b64_json").and_then(|x| x.as_str()) {
-        return B64
-            .decode(b64.trim())
-            .map_err(|e| format!("Giải mã ảnh base64 thất bại: {e}"));
+    let val: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("Phản hồi Gemini Image API không hợp lệ: {e}"))?;
+    let mut accum = ParsedResponseAccum::default();
+    process_gemini_json_event(&val, &mut accum, &mut |_| {})?;
+    let Some(b64) = accum.image_b64.as_deref() else {
+        let detail = accum.text.trim();
+        if !detail.is_empty() {
+            let snippet: String = detail.chars().take(200).collect();
+            return Err(format!("Gemini không trả về dữ liệu ảnh: {snippet}"));
+        }
+        return Err("Gemini Image API không trả về dữ liệu ảnh (`inlineData`).".to_string());
+    };
+    let decoded = B64
+        .decode(b64.trim())
+        .map_err(|e| format!("Giải mã ảnh Gemini base64 thất bại: {e}"))?;
+    if decoded.len() > MAX_GENERATED_IMAGE_BYTES {
+        return Err("Ảnh AI vượt quá giới hạn 24 MB.".to_string());
     }
-    if let Some(img_url) = first.get("url").and_then(|x| x.as_str()) {
-        let u = img_url.trim();
-        if !url_guard::is_safe_http_url(u) {
-            return Err("URL ảnh trả về không hợp lệ.".to_string());
-        }
-        let img_resp = http
-            .get(u)
-            .send()
-            .await
-            .map_err(|e| format!("Không tải được ảnh AI vừa tạo: {e}"))?;
-        if !img_resp.status().is_success() {
-            return Err(format!("Tải ảnh AI thất bại (HTTP {}).", img_resp.status()));
-        }
-        let bytes = img_resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Lỗi đọc bytes ảnh AI: {e}"))?;
-        if bytes.len() > MAX_GENERATED_IMAGE_BYTES {
-            return Err("Ảnh AI vượt quá giới hạn 24 MB.".to_string());
-        }
-        return Ok(bytes.to_vec());
-    }
-    Err("Images API không trả về `b64_json` hay `url`.".to_string())
+    Ok(accum)
 }
 
 fn save_generated_image_bytes(output_dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
@@ -1094,6 +1942,7 @@ struct ModelCallRequest<'a> {
     history: &'a [HistoryTurnInput],
     prompt: &'a str,
     doc: Option<&'a ExtractedDocument>,
+    inline_part: Option<&'a GeminiInlinePart>,
     extra_text: &'a str,
     tools: Vec<Value>,
 }
@@ -1110,45 +1959,65 @@ async fn run_model_call(
         history,
         prompt,
         doc,
+        inline_part,
         extra_text,
         tools,
     } = req;
-    let use_responses = cfg.wire_api.trim().eq_ignore_ascii_case("responses")
-        || !tools.is_empty()
-        || doc.is_some_and(|d| d.pdf_data_url.is_some());
-
-    if use_responses {
-        let mut input_items: Vec<Value> = history
-            .iter()
-            .filter(|h| !h.content.trim().is_empty())
-            .map(|h| {
-                let role = if h.role == "assistant" {
-                    "assistant"
-                } else {
-                    "user"
-                };
-                json!({
-                    "role": role,
-                    "content": [{ "type": "input_text", "text": h.content }],
-                })
-            })
-            .collect();
-        let parts = build_user_content_parts_responses(prompt, doc, extra_text);
-        input_items.push(json!({
-            "role": "user",
-            "content": parts,
-        }));
-        call_responses_api(http, cfg, instructions, input_items, tools, cancel, on_delta).await
-    } else {
-        let mut combined_prompt = prompt.trim().to_string();
-        if !extra_text.trim().is_empty() {
-            if !combined_prompt.is_empty() {
-                combined_prompt.push_str("\n\n");
-            }
-            combined_prompt.push_str(extra_text.trim());
+    let wire_mode = WireApiMode::from_config(&cfg.wire_api);
+    match wire_mode {
+        WireApiMode::Gemini => {
+            let contents = build_gemini_contents(history, prompt, doc, extra_text, inline_part);
+            call_gemini_generate_content_sse(
+                http,
+                cfg,
+                instructions,
+                contents,
+                tools,
+                cancel,
+                on_delta,
+            )
+            .await
         }
-        let msgs = build_chat_completions_messages(history, &combined_prompt, doc);
-        call_chat_completions_api(http, cfg, instructions, msgs, cancel, on_delta).await
+        WireApiMode::Responses | WireApiMode::ChatCompletions => {
+            let use_responses = wire_mode == WireApiMode::Responses
+                || !tools.is_empty()
+                || doc.is_some_and(|d| d.pdf_data_url.is_some());
+
+            if use_responses {
+                let mut input_items: Vec<Value> = history
+                    .iter()
+                    .filter(|h| !h.content.trim().is_empty())
+                    .map(|h| {
+                        let role = if h.role == "assistant" {
+                            "assistant"
+                        } else {
+                            "user"
+                        };
+                        json!({
+                            "role": role,
+                            "content": [{ "type": "input_text", "text": h.content }],
+                        })
+                    })
+                    .collect();
+                let parts = build_user_content_parts_responses(prompt, doc, extra_text);
+                input_items.push(json!({
+                    "role": "user",
+                    "content": parts,
+                }));
+                call_responses_api(http, cfg, instructions, input_items, tools, cancel, on_delta)
+                    .await
+            } else {
+                let mut combined_prompt = prompt.trim().to_string();
+                if !extra_text.trim().is_empty() {
+                    if !combined_prompt.is_empty() {
+                        combined_prompt.push_str("\n\n");
+                    }
+                    combined_prompt.push_str(extra_text.trim());
+                }
+                let msgs = build_chat_completions_messages(history, &combined_prompt, doc);
+                call_chat_completions_api(http, cfg, instructions, msgs, cancel, on_delta).await
+            }
+        }
     }
 }
 
@@ -1187,6 +2056,7 @@ async fn execute_run_task(
     };
 
     let output_dir = PathBuf::from(cfg.output_dir.trim());
+    let wire_mode = WireApiMode::from_config(&cfg.wire_api);
     let target_lang_clean = if target_lang.trim().is_empty() {
         "Tiếng Việt".to_string()
     } else {
@@ -1201,61 +2071,111 @@ async fn execute_run_task(
             );
             return;
         }
-        emit_status("Đang gửi yêu cầu tạo hình ảnh tới OpenAI...");
         let mut final_img_bytes: Option<Vec<u8>> = None;
         let mut caption_text = String::new();
 
-        if cfg.wire_api.trim().eq_ignore_ascii_case("responses") {
-            let input_items = vec![json!({
-                "role": "user",
-                "content": [{
-                    "type": "input_text",
-                    "text": format!("Generate a high-quality image matching this description: {}", prompt.trim())
-                }]
-            })];
-            let tools = vec![json!({ "type": "image_generation", "size": "1024x1024" })];
-            match call_responses_api(
-                &http,
-                &cfg,
-                "Generate the requested image cleanly and provide a concise Vietnamese description.",
-                input_items,
-                tools,
-                &cancel,
-                &mut emit_delta,
-            )
-            .await
-            {
-                Ok(acc) => {
-                    caption_text = acc.text;
-                    if let Some(b64) = acc.image_b64 {
-                        if let Ok(decoded) = B64.decode(b64.trim()) {
-                            final_img_bytes = Some(decoded);
+        match wire_mode {
+            WireApiMode::Gemini => {
+                emit_status("Đang gửi yêu cầu tạo hình ảnh tới Gemini...");
+                match call_gemini_image_generation(&http, &cfg, prompt.trim()).await {
+                    Ok(acc) => {
+                        caption_text = acc.text;
+                        if !caption_text.trim().is_empty() {
+                            emit_delta(&caption_text);
+                        }
+                        if let Some(b64) = acc.image_b64 {
+                            match B64.decode(b64.trim()) {
+                                Ok(decoded) => final_img_bytes = Some(decoded),
+                                Err(e) => {
+                                    emit_event(
+                                        &tx,
+                                        json!({ "type": "task_error", "req_id": req_id, "error": format!("Giải mã ảnh Gemini base64 thất bại: {e}") }),
+                                    );
+                                    return;
+                                }
+                            }
                         }
                     }
-                }
-                Err(e) => {
-                    // If server rejects Responses `image_generation` tool due to model/tool support, try /images/generations fallback unless forbidden.
-                    if e.contains("client_not_allowed") || e.contains("coding CLI") || e.contains("401") {
+                    Err(err) => {
                         emit_event(
                             &tx,
-                            json!({ "type": "task_error", "req_id": req_id, "error": e }),
+                            json!({ "type": "task_error", "req_id": req_id, "error": err }),
                         );
                         return;
                     }
-                    emit_status("Đang chuyển sang /images/generations API...");
                 }
             }
-        }
+            WireApiMode::Responses | WireApiMode::ChatCompletions => {
+                emit_status("Đang gửi yêu cầu tạo hình ảnh tới OpenAI...");
+                if wire_mode == WireApiMode::Responses {
+                    let input_items = vec![json!({
+                        "role": "user",
+                        "content": [{
+                            "type": "input_text",
+                            "text": format!("Generate a high-quality image matching this description: {}", prompt.trim())
+                        }]
+                    })];
+                    let tools = vec![json!({ "type": "image_generation", "size": "1024x1024" })];
+                    match call_responses_api(
+                        &http,
+                        &cfg,
+                        "Generate the requested image cleanly and provide a concise Vietnamese description.",
+                        input_items,
+                        tools,
+                        &cancel,
+                        &mut emit_delta,
+                    )
+                    .await
+                    {
+                        Ok(acc) => {
+                            caption_text = acc.text;
+                            if let Some(b64) = acc.image_b64 {
+                                if let Ok(decoded) = B64.decode(b64.trim()) {
+                                    final_img_bytes = Some(decoded);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            // If server rejects Responses `image_generation` tool due to model/tool support, try /images/generations fallback unless forbidden.
+                            if e.contains("client_not_allowed") || e.contains("coding CLI") || e.contains("401") {
+                                emit_event(
+                                    &tx,
+                                    json!({ "type": "task_error", "req_id": req_id, "error": e }),
+                                );
+                                return;
+                            }
+                            emit_status("Đang chuyển sang /images/generations API...");
+                        }
+                    }
+                }
 
-        if final_img_bytes.is_none() {
-            match call_images_generations_api(&http, &cfg, prompt.trim()).await {
-                Ok(bytes) => final_img_bytes = Some(bytes),
-                Err(err) => {
-                    emit_event(
-                        &tx,
-                        json!({ "type": "task_error", "req_id": req_id, "error": err }),
-                    );
-                    return;
+                if final_img_bytes.is_none() {
+                    match call_openai_image_generation_with_fallback(&http, &cfg, prompt.trim()).await {
+                        Ok(acc) => {
+                            if caption_text.trim().is_empty() && !acc.text.trim().is_empty() {
+                                caption_text = acc.text;
+                            }
+                            if let Some(b64) = acc.image_b64 {
+                                match B64.decode(b64.trim()) {
+                                    Ok(bytes) => final_img_bytes = Some(bytes),
+                                    Err(e) => {
+                                        emit_event(
+                                            &tx,
+                                            json!({ "type": "task_error", "req_id": req_id, "error": format!("Giải mã ảnh base64 thất bại: {e}") }),
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            emit_event(
+                                &tx,
+                                json!({ "type": "task_error", "req_id": req_id, "error": err }),
+                            );
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -1299,10 +2219,15 @@ async fn execute_run_task(
     }
 
     // Optional attachment extraction (PDF, DOCX, XLSX, PPTX, TXT, CSV, Images...)
-    let doc_opt = match attachment_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(path_str) => {
+    let attach_path_opt = attachment_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let doc_opt = match attach_path_opt.as_deref() {
+        Some(path) => {
             emit_status("Đang đọc và phân tích tệp đính kèm...");
-            match extract_document(Path::new(path_str)) {
+            match extract_document(path) {
                 Ok(d) => Some(d),
                 Err(err) => {
                     emit_event(
@@ -1314,6 +2239,21 @@ async fn execute_run_task(
             }
         }
         None => None,
+    };
+
+    let gemini_inline_part = if wire_mode == WireApiMode::Gemini {
+        match resolve_gemini_inline_part(doc_opt.as_ref(), attach_path_opt.as_deref()) {
+            Ok(p) => p,
+            Err(err) => {
+                emit_event(
+                    &tx,
+                    json!({ "type": "task_error", "req_id": req_id, "error": err }),
+                );
+                return;
+            }
+        }
+    } else {
+        None
     };
 
     // Long document chunking for summarize_file / translate_file / read_file
@@ -1364,6 +2304,7 @@ async fn execute_run_task(
                         history: &[],
                         prompt: &user_req,
                         doc: None,
+                        inline_part: None,
                         extra_text: "",
                         tools: Vec::new(),
                     },
@@ -1417,8 +2358,13 @@ async fn execute_run_task(
     let mut tools = Vec::new();
     let instructions = match mode.as_str() {
         "web_search" => {
-            tools.push(json!({ "type": "web_search" }));
-            emit_status("Đang tìm kiếm thông tin trực tuyến với OpenAI...");
+            if wire_mode == WireApiMode::Gemini {
+                tools.push(json!({ "google_search": {} }));
+                emit_status("Đang tìm kiếm thông tin trực tuyến với Gemini...");
+            } else {
+                tools.push(json!({ "type": "web_search" }));
+                emit_status("Đang tìm kiếm thông tin trực tuyến với OpenAI...");
+            }
             "Bạn là trợ lý tìm kiếm và tổng hợp thông tin thời gian thực cho người dùng LVZ. Trả lời bằng tiếng Việt rõ ràng, chính xác, trích dẫn nguồn đáng tin cậy."
                 .to_string()
         }
@@ -1459,8 +2405,12 @@ async fn execute_run_task(
             }
         }
         _ => {
-            if cfg.web_search && cfg.wire_api.trim().eq_ignore_ascii_case("responses") && doc_opt.is_none() {
-                tools.push(json!({ "type": "web_search" }));
+            if cfg.web_search && doc_opt.is_none() {
+                match wire_mode {
+                    WireApiMode::Gemini => tools.push(json!({ "google_search": {} })),
+                    WireApiMode::Responses => tools.push(json!({ "type": "web_search" })),
+                    WireApiMode::ChatCompletions => {}
+                }
             }
             emit_status("Trợ lý AI đang suy nghĩ...");
             "Bạn là Trợ lý AI thông minh tích hợp trong LVZ (Zalo Native Client). Trả lời chính xác, súc tích, thân thiện bằng tiếng Việt (hoặc theo ngôn ngữ người dùng yêu cầu)."
@@ -1488,6 +2438,7 @@ async fn execute_run_task(
             history: &history,
             prompt: &effective_prompt,
             doc: doc_opt.as_ref(),
+            inline_part: gemini_inline_part.as_ref(),
             extra_text: &conv_transcript,
             tools,
         },
@@ -1663,62 +2614,17 @@ async fn main() {
                 let http = http_api.clone();
                 let tx = out_tx.clone();
                 tokio::spawn(async move {
-                    let base = match normalized_base_url(&cfg.base_url) {
-                        Ok(b) => b,
+                    match fetch_models_catalog(&http, &cfg).await {
+                        Ok(models) => {
+                            emit_event(
+                                &tx,
+                                json!({ "type": "models", "req_id": req_id, "models": models }),
+                            );
+                        }
                         Err(err) => {
                             emit_event(
                                 &tx,
                                 json!({ "type": "models_error", "req_id": req_id, "error": err }),
-                            );
-                            return;
-                        }
-                    };
-                    let url = format!("{base}/models");
-                    let req = match apply_auth_headers(http.get(&url), &cfg) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            emit_event(
-                                &tx,
-                                json!({ "type": "models_error", "req_id": req_id, "error": err }),
-                            );
-                            return;
-                        }
-                    };
-                    match req.send().await {
-                        Ok(resp) => {
-                            let status = resp.status();
-                            let body = resp.text().await.unwrap_or_default();
-                            if !status.is_success() {
-                                let err = format_api_error(status, &body);
-                                emit_event(
-                                    &tx,
-                                    json!({ "type": "models_error", "req_id": req_id, "error": err }),
-                                );
-                                return;
-                            }
-                            match parse_models_catalog(&body) {
-                                Ok(models) => {
-                                    emit_event(
-                                        &tx,
-                                        json!({ "type": "models", "req_id": req_id, "models": models }),
-                                    );
-                                }
-                                Err(err) => {
-                                    emit_event(
-                                        &tx,
-                                        json!({ "type": "models_error", "req_id": req_id, "error": err }),
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            emit_event(
-                                &tx,
-                                json!({
-                                    "type": "models_error",
-                                    "req_id": req_id,
-                                    "error": format!("Không thể tải danh sách models: {e}")
-                                }),
                             );
                         }
                     }
@@ -1979,7 +2885,7 @@ mod tests {
         AiRuntimeConfig {
             base_url,
             api_key: "test-key".to_string(),
-            model: "gpt-4.1".to_string(),
+            model: "gemini-4-hydrogen-medium".to_string(),
             ..Default::default()
         }
     }
@@ -2098,5 +3004,443 @@ mod tests {
         .expect("image-only response should succeed");
         assert_eq!(acc.image_b64.as_deref(), Some("QUFB"));
         assert!(acc.text.is_empty());
+    }
+
+    async fn spawn_mock_http_server_capturing(
+        raw_response: String,
+    ) -> (String, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind capturing mock server");
+        let addr = listener.local_addr().expect("mock addr");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                while let Ok(n) = socket.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let h_end = pos + 4;
+                            header_end = Some(h_end);
+                            let headers_str = String::from_utf8_lossy(&data[..pos]);
+                            for line in headers_str.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(h_end) = header_end {
+                        let expected_total = h_end + content_len.unwrap_or(0);
+                        if data.len() >= expected_total {
+                            break;
+                        }
+                    }
+                }
+                let _ = tx.send(String::from_utf8_lossy(&data).into_owned());
+                let _ = socket.write_all(raw_response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://127.0.0.1:{}/v1beta", addr.port()), rx)
+    }
+
+    fn gemini_test_config(base_url: String, api_key: &str, model: &str) -> AiRuntimeConfig {
+        AiRuntimeConfig {
+            base_url,
+            api_key: api_key.to_string(),
+            model: model.to_string(),
+            wire_api: "gemini".to_string(),
+            custom_headers: vec![("x-custom-test".to_string(), "lvz-ok".to_string())],
+            web_search: true,
+            image_generation: true,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_list_models_parses_filters_sorts_and_uses_safe_auth_headers() {
+        let http = build_test_http_client();
+        let body = r#"{
+          "models": [
+            {
+              "name": "models/text-embedding-004",
+              "displayName": "Text Embedding 004",
+              "supportedGenerationMethods": ["embedContent"]
+            },
+            {
+              "name": "models/imagen-3.0-generate-002",
+              "displayName": "Imagen 3.0",
+              "supportedGenerationMethods": ["predict"]
+            },
+            {
+              "name": "models/gemini-2.5-flash",
+              "displayName": "Gemini 2.5 Flash",
+              "supportedGenerationMethods": ["generateContent", "countTokens"]
+            },
+            {
+              "name": "models/gemini-3-pro-preview",
+              "displayName": "Gemini 3 Pro Preview",
+              "supportedGenerationMethods": ["generateContent"]
+            }
+          ]
+        }"#;
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (base, req_rx) = spawn_mock_http_server_capturing(raw_resp.clone()).await;
+        let cfg = gemini_test_config(base, "AIzaSyTestKey123", "gemini-2.5-flash");
+        let models = fetch_models_catalog(&http, &cfg)
+            .await
+            .expect("gemini list models");
+        let raw_req = req_rx.await.expect("captured request");
+        let req_lower = raw_req.to_ascii_lowercase();
+        assert!(raw_req.starts_with("GET /v1beta/models HTTP/1.1"));
+        assert!(!raw_req.contains("?key="), "Must never leak key in URL");
+        assert!(req_lower.contains("x-goog-api-key: aizasyteskey123") || raw_req.contains("AIzaSyTestKey123"));
+        assert!(!req_lower.contains("authorization: bearer"));
+        assert!(req_lower.contains("x-custom-test: lvz-ok"));
+
+        let ids: Vec<&str> = models
+            .iter()
+            .filter_map(|m| m.get("id").and_then(|x| x.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "gemini-3-pro-preview",
+                "gemini-2.5-flash",
+                "imagen-3.0-generate-002"
+            ]
+        );
+        assert_eq!(models[1]["display_name"], "Gemini 2.5 Flash");
+
+        // OAuth ya29.* token must use Authorization: Bearer instead of x-goog-api-key
+        let (base_oauth, oauth_rx) = spawn_mock_http_server_capturing(raw_resp).await;
+        let cfg_oauth = gemini_test_config(base_oauth, "ya29.test-oauth-token", "gemini-2.5-flash");
+        let _ = fetch_models_catalog(&http, &cfg_oauth)
+            .await
+            .expect("gemini list models oauth");
+        let raw_oauth_req = oauth_rx.await.expect("captured oauth request");
+        let oauth_lower = raw_oauth_req.to_ascii_lowercase();
+        assert!(raw_oauth_req.contains("Bearer ya29.test-oauth-token"));
+        assert!(!oauth_lower.contains("x-goog-api-key:"));
+    }
+
+    #[tokio::test]
+    async fn gemini_sse_chat_streams_deltas_and_google_search_grounding_citations() {
+        let http = build_test_http_client();
+        let cancel = AtomicBool::new(false);
+        let sse_body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"internal reasoning\"},{\"text\":\"Hà Nội \"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hôm nay nắng nhẹ.\"}]},\"groundingMetadata\":{\"groundingChunks\":[{\"web\":{\"uri\":\"https://example.com/weather\",\"title\":\"Dự báo thời tiết\"}},{\"web\":{\"uri\":\"javascript:alert(1)\",\"title\":\"Unsafe\"}}]}}]}\n\n"
+        );
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+            sse_body
+        );
+        let (base, req_rx) = spawn_mock_http_server_capturing(raw_resp).await;
+        let cfg = gemini_test_config(base, "AIzaSySearchKey", "models/gemini-2.5-flash");
+        let history = vec![
+            HistoryTurnInput {
+                role: "user".to_string(),
+                content: "Chào bạn".to_string(),
+            },
+            HistoryTurnInput {
+                role: "assistant".to_string(),
+                content: "Xin chào!".to_string(),
+            },
+        ];
+        let mut streamed = String::new();
+        let acc = run_model_call(
+            &http,
+            &cfg,
+            ModelCallRequest {
+                instructions: "Trả lời ngắn gọn.",
+                history: &history,
+                prompt: "Thời tiết Hà Nội hôm nay?",
+                doc: None,
+                inline_part: None,
+                extra_text: "",
+                tools: vec![json!({ "google_search": {} })],
+            },
+            &cancel,
+            &mut |d| streamed.push_str(d),
+        )
+        .await
+        .expect("gemini sse chat succeeds");
+
+        assert_eq!(streamed, "Hà Nội hôm nay nắng nhẹ.");
+        assert_eq!(acc.text, "Hà Nội hôm nay nắng nhẹ.");
+        assert_eq!(
+            acc.citations,
+            vec![AiCitationOut {
+                title: "Dự báo thời tiết".to_string(),
+                url: "https://example.com/weather".to_string(),
+            }]
+        );
+
+        let raw_req = req_rx.await.expect("captured sse req");
+        assert!(raw_req.starts_with(
+            "POST /v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse HTTP/1.1"
+        ));
+        assert!(!raw_req.contains("?key="));
+        let (_, body_str) = raw_req.split_once("\r\n\r\n").expect("http body");
+        let body_json: Value = serde_json::from_str(body_str).expect("valid request json");
+        assert_eq!(
+            body_json["systemInstruction"]["parts"][0]["text"],
+            "Trả lời ngắn gọn."
+        );
+        assert_eq!(body_json["contents"][0]["role"], "user");
+        assert_eq!(body_json["contents"][1]["role"], "model");
+        assert_eq!(body_json["contents"][2]["role"], "user");
+        assert_eq!(body_json["tools"], json!([{ "google_search": {} }]));
+    }
+
+    #[tokio::test]
+    async fn gemini_attachment_inline_data_supports_images_and_pdfs_within_14mb() {
+        let http = build_test_http_client();
+        let cancel = AtomicBool::new(false);
+
+        let dir = std::env::temp_dir().join(format!("lvz_gemini_attach_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let pdf_path = dir.join("sample.pdf");
+        let pdf_bytes = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n";
+        std::fs::write(&pdf_path, pdf_bytes).expect("write temp pdf");
+
+        let doc = extract_document(&pdf_path).expect("extract pdf");
+        let inline = resolve_gemini_inline_part(Some(&doc), Some(&pdf_path))
+            .expect("resolve inline part")
+            .expect("pdf <= 14MB must produce inlineData");
+        assert_eq!(inline.mime_type, "application/pdf");
+        assert_eq!(inline.data_b64, B64.encode(pdf_bytes));
+
+        // Oversized > 14MB PDF data URL must be bounded safely
+        let oversized_b64 = "A".repeat((MAX_GEMINI_INLINE_BYTES / 3 + 32) * 4);
+        let oversized_doc = ExtractedDocument {
+            filename: "huge.pdf".to_string(),
+            format_label: "Tài liệu PDF".to_string(),
+            text: String::new(),
+            image_data_url: None,
+            pdf_data_url: Some(format!("data:application/pdf;base64,{oversized_b64}")),
+            truncated: false,
+            note: String::new(),
+        };
+        let err = resolve_gemini_inline_part(Some(&oversized_doc), None).unwrap_err();
+        assert!(err.contains("14 MB"));
+
+        // Verify inlineData + image data URL payload sent over wire
+        let img_doc = ExtractedDocument {
+            filename: "chart.png".to_string(),
+            format_label: "Hình ảnh (image/png)".to_string(),
+            text: String::new(),
+            image_data_url: Some("data:image/png;base64,iVBORw0KGgo=".to_string()),
+            pdf_data_url: None,
+            truncated: false,
+            note: String::new(),
+        };
+        let img_inline = resolve_gemini_inline_part(Some(&img_doc), None)
+            .expect("resolve image inline")
+            .expect("image inline present");
+
+        let sse_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Biểu đồ tăng trưởng.\"}]}}]}\n\n";
+        let (base, req_rx) = spawn_mock_http_server_capturing(sse_resp.to_string()).await;
+        let cfg = gemini_test_config(base, "AIzaSyAttach", "gemini-2.5-flash");
+        let acc = run_model_call(
+            &http,
+            &cfg,
+            ModelCallRequest {
+                instructions: "Phân tích ảnh.",
+                history: &[],
+                prompt: "Mô tả biểu đồ này",
+                doc: Some(&img_doc),
+                inline_part: Some(&img_inline),
+                extra_text: "",
+                tools: Vec::new(),
+            },
+            &cancel,
+            &mut |_| {},
+        )
+        .await
+        .expect("gemini image attachment call");
+        assert_eq!(acc.text, "Biểu đồ tăng trưởng.");
+
+        let raw_req = req_rx.await.expect("captured attach req");
+        let (_, body_str) = raw_req.split_once("\r\n\r\n").expect("http body");
+        let body_json: Value = serde_json::from_str(body_str).expect("valid attach json");
+        let parts = body_json["contents"][0]["parts"].as_array().expect("parts array");
+        assert_eq!(parts[0]["text"], "Mô tả biểu đồ này");
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(parts[1]["inlineData"]["data"], "iVBORw0KGgo=");
+    }
+
+    #[tokio::test]
+    async fn gemini_image_generation_supports_generate_content_and_imagen_predict() {
+        let http = build_test_http_client();
+
+        // 1. Text-only chat model defaults to gemini-2.5-flash-image and uses :generateContent
+        let gc_body = r#"{
+          "candidates": [{
+            "content": {
+              "parts": [
+                {"text": "Ảnh chú mèo máy"},
+                {"inlineData": {"mimeType": "image/png", "data": "QUFB"}}
+              ]
+            }
+          }]
+        }"#;
+        let gc_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            gc_body.len(),
+            gc_body
+        );
+        let (base_gc, req_gc_rx) = spawn_mock_http_server_capturing(gc_resp).await;
+        let cfg_gc = gemini_test_config(base_gc, "AIzaSyImg", "gemini-2.5-flash");
+        let acc_gc = call_gemini_image_generation(&http, &cfg_gc, "draw a cyber cat")
+            .await
+            .expect("gemini generateContent image");
+        assert_eq!(acc_gc.text, "Ảnh chú mèo máy");
+        assert_eq!(acc_gc.image_b64.as_deref(), Some("QUFB"));
+        let raw_gc_req = req_gc_rx.await.expect("captured gc req");
+        assert!(raw_gc_req
+            .starts_with("POST /v1beta/models/gemini-2.5-flash-image:generateContent HTTP/1.1"));
+        let (_, gc_req_body) = raw_gc_req.split_once("\r\n\r\n").expect("gc body");
+        let gc_req_json: Value = serde_json::from_str(gc_req_body).expect("gc req json");
+        assert_eq!(
+            gc_req_json["generationConfig"]["responseModalities"],
+            json!(["TEXT", "IMAGE"])
+        );
+
+        // 2. imagen-* model calls :predict and reads predictions[0].bytesBase64Encoded
+        let predict_body = r#"{
+          "predictions": [{
+            "bytesBase64Encoded": "QkJC",
+            "mimeType": "image/png"
+          }]
+        }"#;
+        let predict_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            predict_body.len(),
+            predict_body
+        );
+        let (base_im, req_im_rx) = spawn_mock_http_server_capturing(predict_resp).await;
+        let cfg_im = gemini_test_config(base_im, "AIzaSyImagen", "imagen-3.0-generate-002");
+        let acc_im = call_gemini_image_generation(&http, &cfg_im, "a sunlit mountain")
+            .await
+            .expect("imagen predict");
+        assert_eq!(acc_im.image_b64.as_deref(), Some("QkJC"));
+        let raw_im_req = req_im_rx.await.expect("captured imagen req");
+        assert!(raw_im_req
+            .starts_with("POST /v1beta/models/imagen-3.0-generate-002:predict HTTP/1.1"));
+        let (_, im_req_body) = raw_im_req.split_once("\r\n\r\n").expect("im body");
+        let im_req_json: Value = serde_json::from_str(im_req_body).expect("im req json");
+        assert_eq!(im_req_json["instances"][0]["prompt"], "a sunlit mountain");
+        assert_eq!(im_req_json["parameters"]["sampleCount"], 1);
+    }
+
+    #[tokio::test]
+    async fn gemini_no_spoofing_and_error_envelopes_are_handled_cleanly() {
+        let ua_lower = LVZ_AI_USER_AGENT.to_ascii_lowercase();
+        assert!(!ua_lower.contains("codex"));
+        assert!(!ua_lower.contains("claude"));
+        assert!(!ua_lower.contains("cursor"));
+
+        let google_err_json =
+            r#"{"error":{"code":403,"message":"API key expired","status":"PERMISSION_DENIED"}}"#;
+        let msg = format_api_error(reqwest::StatusCode::FORBIDDEN, google_err_json);
+        assert!(msg.contains("HTTP 403"));
+        assert!(msg.contains("API key expired"));
+
+        let array_err_json = r#"[{"error":{"code":400,"message":"Invalid argument in request","status":"INVALID_ARGUMENT"}}]"#;
+        let msg_arr = format_api_error(reqwest::StatusCode::BAD_REQUEST, array_err_json);
+        assert!(msg_arr.contains("HTTP 400"));
+        assert!(msg_arr.contains("Invalid argument in request"));
+
+        // Empty-body HTTP 200 SSE rejection for Gemini
+        let http = build_test_http_client();
+        let cancel = AtomicBool::new(false);
+        let empty_resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (base, _) = spawn_mock_http_server_capturing(empty_resp.to_string()).await;
+        let cfg = gemini_test_config(base, "AIzaSyEmpty", "gemini-2.5-flash");
+        let err = call_gemini_generate_content_sse(
+            &http,
+            &cfg,
+            "sys",
+            vec![json!({"role":"user","parts":[{"text":"hi"}]})],
+            Vec::new(),
+            &cancel,
+            |_| {},
+        )
+        .await
+        .err()
+        .expect("empty HTTP 200 Gemini SSE must fail");
+        assert!(err.contains("HTTP 200") && err.contains("rỗng"));
+    }
+
+    #[tokio::test]
+    async fn openai_images_404_falls_back_to_chat_completions_data_uri() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let http = build_test_http_client();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fallback server");
+        let addr = listener.local_addr().expect("addr");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+        tokio::spawn(async move {
+            for idx in 0..2 {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    let mut buf = [0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let _ = tx.send(req_str);
+                    if idx == 0 {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = r#"{"choices":[{"message":{"role":"assistant","content":"Đây là ảnh của bạn:\n![image](data:image/jpeg;base64,QUFB)"}}]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = socket.shutdown().await;
+                }
+            }
+        });
+
+        let cfg = AiRuntimeConfig {
+            base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+            api_key: "sk-test-fallback".to_string(),
+            model: "gemini-4-hydrogen-medium".to_string(),
+            wire_api: "responses".to_string(),
+            ..Default::default()
+        };
+
+        let acc = call_openai_image_generation_with_fallback(&http, &cfg, "vẽ con mèo")
+            .await
+            .expect("fallback should succeed");
+        assert_eq!(acc.image_b64.as_deref(), Some("QUFB"));
+        assert_eq!(acc.text, "Đây là ảnh của bạn:");
+
+        let req1 = rx.recv().await.expect("req1");
+        let req2 = rx.recv().await.expect("req2");
+        assert!(req1.starts_with("POST /v1/images/generations HTTP/1.1"));
+        assert!(req2.starts_with("POST /v1/chat/completions HTTP/1.1"));
+        assert!(req2.contains("gemini-3.1-flash-image"));
     }
 }

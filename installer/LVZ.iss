@@ -1,7 +1,7 @@
 ; LVZ — Inno Setup 6 Installer Script
-; Builds a single self-contained Windows x64 installer in ..\dist\LVZ-Setup-0.13.0-x64.exe
+; Builds a single self-contained Windows x64 installer in ..\dist\LVZ-Setup-0.14.0-x64.exe
 
-#define MyAppVersion "0.13.0"
+#define MyAppVersion "0.14.0"
 
 [Setup]
 AppId={{8E4C72C4-91D5-4E6B-8A10-37F1C2A9B401}

@@ -1,5 +1,6 @@
 //! Native GPU-accelerated 3-pane Zalo PC UI (`eframe` / `egui`).
 
+use crate::ai_bridge::{parse_provider_config_paste, DEFAULT_AI_MODEL};
 use crate::config::ZALO_BUILD_PROVENANCE;
 use crate::map_view::{
     extract_map_coords, google_maps_url, lat_lon_to_tile_xy, osm_tile_url, osm_web_url,
@@ -37,8 +38,10 @@ use crate::win_emoji::{
     tokenize_rich_text, ColorEmojiRenderer, RichToken,
 };
 use crate::win_native::{
-    copy_image_rgba_to_clipboard, pick_ai_addon_exe_file, pick_ai_document_or_image_file,
-    pick_any_file, pick_photo_file, save_file_copy_dialog, save_image_png_dialog, WinNotifier,
+    copy_image_rgba_to_clipboard, open_local_file_with_shell, pick_ai_addon_exe_file,
+    pick_ai_document_or_image_file, pick_any_file, pick_photo_file, pick_save_download_path,
+    reveal_file_in_explorer, sanitize_windows_filename, save_file_copy_dialog,
+    save_image_png_dialog, WinNotifier,
 };
 use chrono::{Datelike, Local, TimeZone};
 use egui::{
@@ -730,6 +733,24 @@ impl Drop for AtomicFlagGuard {
     }
 }
 
+#[derive(Clone, Debug)]
+enum FileDownloadUiState {
+    Downloading {
+        req_id: u64,
+        filename: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Completed {
+        path: PathBuf,
+        filename: String,
+        bytes: u64,
+    },
+    Failed {
+        error: String,
+    },
+}
+
 pub struct ZaloNativeApp {
     worker: WorkerHandle,
     event_rx: mpsc::UnboundedReceiver<AppEvent>,
@@ -903,7 +924,11 @@ pub struct ZaloNativeApp {
     ai_prompt_auto_shown: bool,
     ai_header_key_draft: String,
     ai_header_val_draft: String,
+    ai_config_paste_draft: String,
+    ai_config_paste_error: Option<String>,
     ai_send_modal: Option<AiSendToZaloModal>,
+    file_download_status: Option<FileDownloadUiState>,
+    file_download_next_req_id: u64,
 
     pin_state: PinStatusSnapshot,
     pin_unlock_input: String,
@@ -1106,7 +1131,11 @@ impl ZaloNativeApp {
             ai_prompt_auto_shown: false,
             ai_header_key_draft: String::new(),
             ai_header_val_draft: String::new(),
+            ai_config_paste_draft: String::new(),
+            ai_config_paste_error: None,
             ai_send_modal: None,
+            file_download_status: None,
+            file_download_next_req_id: 1,
             pin_state: default_pin_status_snapshot(),
             pin_unlock_input: String::new(),
             pin_unlock_error: None,
@@ -1296,7 +1325,11 @@ impl ZaloNativeApp {
             ai_prompt_auto_shown: true,
             ai_header_key_draft: String::new(),
             ai_header_val_draft: String::new(),
+            ai_config_paste_draft: String::new(),
+            ai_config_paste_error: None,
             ai_send_modal: None,
+            file_download_status: None,
+            file_download_next_req_id: 1,
             pin_state: default_pin_status_snapshot(),
             pin_unlock_input: String::new(),
             pin_unlock_error: None,
@@ -2816,6 +2849,85 @@ impl ZaloNativeApp {
                     self.ai_status_line.clear();
                     self.toast = Some(("Đã xóa lịch sử trò chuyện AI.".to_string(), false, Instant::now()));
                 }
+                AppEvent::FileDownloadProgress {
+                    req_id,
+                    filename,
+                    downloaded,
+                    total,
+                } => {
+                    self.file_download_status = Some(FileDownloadUiState::Downloading {
+                        req_id,
+                        filename,
+                        downloaded,
+                        total,
+                    });
+                }
+                AppEvent::FileDownloadReadyForSaveAs {
+                    req_id,
+                    staged_path,
+                    filename,
+                    bytes,
+                } => match pick_save_download_path(&filename, "Lưu tệp đính kèm") {
+                    Ok(Some(dest_path)) => {
+                        self.file_download_status = Some(FileDownloadUiState::Downloading {
+                            req_id,
+                            filename,
+                            downloaded: bytes,
+                            total: (bytes > 0).then_some(bytes),
+                        });
+                        let _ = self.worker.tx.send(UiCommand::FinalizeStagedDownload {
+                            req_id,
+                            staged_path,
+                            dest_path,
+                        });
+                    }
+                    Ok(None) => {
+                        if self.file_download_status.as_ref().is_some_and(|s| {
+                            matches!(s, FileDownloadUiState::Downloading { req_id: r, .. } if *r == req_id)
+                        }) {
+                            self.file_download_status = None;
+                        }
+                        self.toast = Some(("Đã hủy lưu tệp.".to_string(), false, Instant::now()));
+                    }
+                    Err(e) => {
+                        self.file_download_status =
+                            Some(FileDownloadUiState::Failed { error: e.clone() });
+                        self.toast = Some((e, true, Instant::now()));
+                    }
+                },
+                AppEvent::FileDownloadCompleted {
+                    req_id,
+                    path,
+                    filename,
+                    bytes,
+                } => {
+                    let is_stale = self.file_download_status.as_ref().is_some_and(|s| {
+                        matches!(s, FileDownloadUiState::Downloading { req_id: active, .. } if *active != req_id)
+                    });
+                    if !is_stale {
+                        self.file_download_status = Some(FileDownloadUiState::Completed {
+                            path,
+                            filename: filename.clone(),
+                            bytes,
+                        });
+                    }
+                    self.toast = Some((
+                        format!("Đã tải xong: {filename}"),
+                        false,
+                        Instant::now(),
+                    ));
+                }
+                AppEvent::FileDownloadFailed { req_id, error } => {
+                    let is_stale = self.file_download_status.as_ref().is_some_and(|s| {
+                        matches!(s, FileDownloadUiState::Downloading { req_id: active, .. } if *active != req_id)
+                    });
+                    if !is_stale {
+                        self.file_download_status = Some(FileDownloadUiState::Failed {
+                            error: error.clone(),
+                        });
+                    }
+                    self.toast = Some((error, true, Instant::now()));
+                }
                 AppEvent::PinStateChanged(snap) => {
                     let was_recovery = self.pin_state.recovery_qr_active;
                     let now_locked = snap.enabled && snap.locked;
@@ -2928,6 +3040,7 @@ impl ZaloNativeApp {
                     self.in_call = false;
                     self.call_status_text.clear();
                     self.toast = None;
+                    self.file_download_status = None;
                     self.expanded_links.clear();
                     self.expanded_links_order.clear();
                     self.logs.clear();
@@ -7356,7 +7469,11 @@ impl ZaloNativeApp {
                                             .on_hover_text(&m.file_url)
                                             .clicked()
                                     {
-                                        self.open_external_url(&m.file_url);
+                                        if is_file_chip {
+                                            self.trigger_attached_file_download(m);
+                                        } else {
+                                            self.open_external_url(&m.file_url);
+                                        }
                                     }
                                     if is_file_chip && is_safe_http_url(&m.file_url) {
                                         if paint_ghost_chip(
@@ -7687,6 +7804,7 @@ impl ZaloNativeApp {
         let mut retry_media: Vec<(String, String, bool)> = Vec::new();
         let mut open_lightbox_items: Option<(Arc<Vec<ChatMessage>>, String, String, String)> = None;
         let mut open_external: Option<String> = None;
+        let mut pending_file_download: Option<ChatMessage> = None;
         let mut open_map_coords: Option<MapCoords> = None;
         let mut jump_target: Option<(String, String, i64)> = None;
         let mut sync_current_tab = false;
@@ -8277,14 +8395,22 @@ impl ZaloNativeApp {
                                                     } else if is_safe_http_url(&item.file_url)
                                                         && paint_ghost_chip(
                                                             ui,
-                                                            "Mở",
+                                                            if kind == ConvMediaKind::File {
+                                                                "Mở / Tải tệp"
+                                                            } else {
+                                                                "Mở"
+                                                            },
                                                             t.accent,
                                                             t.sidebar_item_hover,
                                                             6,
                                                         )
                                                         .clicked()
                                                     {
-                                                        open_external = Some(item.file_url.clone());
+                                                        if kind == ConvMediaKind::File {
+                                                            pending_file_download = Some(item.clone());
+                                                        } else {
+                                                            open_external = Some(item.file_url.clone());
+                                                        }
                                                     }
                                                     if kind == ConvMediaKind::Link
                                                         && !item.file_url.is_empty()
@@ -8343,6 +8469,9 @@ impl ZaloNativeApp {
         }
         if let Some(u) = open_external {
             self.open_external_url(&u);
+        }
+        if let Some(item) = pending_file_download {
+            self.trigger_attached_file_download(&item);
         }
         if let Some((items, msg_id, thumb_u, file_u)) = open_lightbox_items {
             self.open_image_lightbox(&items, &msg_id, &thumb_u, &file_u);
@@ -9648,6 +9777,221 @@ impl ZaloNativeApp {
                     Some((t.shadow_color, 16, [0, 4])),
                 );
             });
+    }
+
+    fn next_file_download_req_id(&mut self) -> u64 {
+        let id = self.file_download_next_req_id.max(1);
+        self.file_download_next_req_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn trigger_attached_file_download(&mut self, msg: &ChatMessage) {
+        let url = msg.file_url.trim().to_string();
+        if !is_safe_http_url(&url) {
+            self.toast = Some((
+                "Liên kết tệp không hợp lệ.".to_string(),
+                true,
+                Instant::now(),
+            ));
+            return;
+        }
+        let suggested_name = build_suggested_attachment_name(msg);
+        let req_id = self.next_file_download_req_id();
+        if has_plausible_file_extension(&suggested_name) {
+            match pick_save_download_path(&suggested_name, "Lưu tệp đính kèm") {
+                Ok(Some(dest_path)) => {
+                    self.file_download_status = Some(FileDownloadUiState::Downloading {
+                        req_id,
+                        filename: suggested_name.clone(),
+                        downloaded: 0,
+                        total: None,
+                    });
+                    let _ = self.worker.tx.send(UiCommand::DownloadAttachedFile {
+                        req_id,
+                        url,
+                        suggested_name,
+                        dest_path: Some(dest_path),
+                    });
+                }
+                Ok(None) => {
+                    self.toast = Some(("Đã hủy lưu tệp.".to_string(), false, Instant::now()));
+                }
+                Err(e) => {
+                    self.file_download_status =
+                        Some(FileDownloadUiState::Failed { error: e.clone() });
+                    self.toast = Some((e, true, Instant::now()));
+                }
+            }
+        } else {
+            let display_name = if suggested_name.is_empty() {
+                "Đang xác định tên tệp...".to_string()
+            } else {
+                suggested_name.clone()
+            };
+            self.file_download_status = Some(FileDownloadUiState::Downloading {
+                req_id,
+                filename: display_name,
+                downloaded: 0,
+                total: None,
+            });
+            let _ = self.worker.tx.send(UiCommand::DownloadAttachedFile {
+                req_id,
+                url,
+                suggested_name,
+                dest_path: None,
+            });
+        }
+    }
+
+    fn render_file_download_overlay(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.file_download_status.clone() else {
+            return;
+        };
+        let t = self.theme.spec();
+        let screen = ctx.screen_rect();
+        let y_offset = if self.toast.is_some() { -72.0 } else { -24.0 };
+        let mut clear_state = false;
+        let mut open_path: Option<PathBuf> = None;
+        let mut reveal_path: Option<PathBuf> = None;
+
+        egui::Area::new(egui::Id::new("lvz-file-download-overlay"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, y_offset))
+            .constrain_to(screen)
+            .show(ctx, |ui| {
+                let cr = CornerRadius::same(14);
+                let slot = ui.painter().add(Shape::Noop);
+                let stroke_col = match &state {
+                    FileDownloadUiState::Failed { .. } => t.error_fg,
+                    _ => t.accent,
+                };
+                let resp = Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .corner_radius(cr)
+                    .inner_margin(Margin::symmetric(14, 9))
+                    .show(ui, |ui| {
+                        ui.set_max_width((screen.width() - 56.0).clamp(220.0, 560.0));
+                        match &state {
+                            FileDownloadUiState::Downloading {
+                                req_id: _,
+                                filename,
+                                downloaded,
+                                total,
+                            } => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                                    ui.label(
+                                        RichText::new(format!("Đang tải: {filename}"))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(t.text_primary),
+                                    );
+                                    let progress_txt = match total {
+                                        Some(tot) if *tot > 0 => format!(
+                                            "{} / {}",
+                                            format_file_size(*downloaded),
+                                            format_file_size(*tot)
+                                        ),
+                                        _ => format_file_size(*downloaded),
+                                    };
+                                    ui.label(
+                                        RichText::new(progress_txt)
+                                            .size(11.5)
+                                            .color(t.text_muted),
+                                    );
+                                });
+                                if let Some(tot) = total {
+                                    if *tot > 0 {
+                                        let frac = (*downloaded as f32 / *tot as f32).clamp(0.0, 1.0);
+                                        ui.add_space(4.0);
+                                        ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
+                                    }
+                                }
+                            }
+                            FileDownloadUiState::Completed {
+                                path,
+                                filename,
+                                bytes,
+                            } => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Đã lưu: {} ({})",
+                                            filename,
+                                            format_file_size(*bytes)
+                                        ))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(t.text_primary),
+                                    );
+                                    if paint_pill_button(
+                                        ui,
+                                        "Mở tệp",
+                                        true,
+                                        CornerRadius::same(8),
+                                        &t,
+                                    )
+                                    .clicked()
+                                    {
+                                        open_path = Some(path.clone());
+                                    }
+                                    if paint_pill_button(
+                                        ui,
+                                        "Mở thư mục",
+                                        false,
+                                        CornerRadius::same(8),
+                                        &t,
+                                    )
+                                    .clicked()
+                                    {
+                                        reveal_path = Some(path.clone());
+                                    }
+                                    if ui.small_button("×").clicked() {
+                                        clear_state = true;
+                                    }
+                                });
+                            }
+                            FileDownloadUiState::Failed { error } => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                    ui.label(
+                                        RichText::new(format!("Lỗi tải tệp: {error}"))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(t.error_fg),
+                                    );
+                                    if ui.small_button("×").clicked() {
+                                        clear_state = true;
+                                    }
+                                });
+                            }
+                        }
+                    });
+                paint_elevated_card_bg(
+                    ui.painter(),
+                    slot,
+                    resp.response.rect,
+                    cr,
+                    t.card_bg,
+                    Stroke::new(1.5_f32, stroke_col),
+                    Some((t.shadow_color, 16, [0, 4])),
+                );
+            });
+
+        if let Some(path) = open_path {
+            if let Err(e) = open_local_file_with_shell(&path) {
+                self.toast = Some((e, true, Instant::now()));
+            }
+        }
+        if let Some(path) = reveal_path {
+            if let Err(e) = reveal_file_in_explorer(&path) {
+                self.toast = Some((e, true, Instant::now()));
+            }
+        }
+        if clear_state {
+            self.file_download_status = None;
+        }
     }
 
     fn render_log_drawer(&self, ctx: &egui::Context) {
@@ -12003,6 +12347,18 @@ impl ZaloNativeApp {
                                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                                     let presets = [
                                         (
+                                            "Hydrogen Medium (Mặc định)",
+                                            "",
+                                            "responses",
+                                            DEFAULT_AI_MODEL,
+                                        ),
+                                        (
+                                            "Google Gemini (v1beta)",
+                                            "https://generativelanguage.googleapis.com/v1beta",
+                                            "gemini",
+                                            "gemini-2.5-flash",
+                                        ),
+                                        (
                                             "OpenAI chính chủ",
                                             "https://api.openai.com/v1",
                                             "responses",
@@ -12034,7 +12390,21 @@ impl ZaloNativeApp {
                                         .trim_end_matches('/')
                                         .to_string();
                                     for (label, url, wire, default_model) in presets {
-                                        let active = cur_base.eq_ignore_ascii_case(url);
+                                        let active = if url.is_empty() {
+                                            self.ai_draft_settings.model == default_model
+                                                && self.ai_draft_settings.wire_api == wire
+                                                && self.ai_draft_settings.web_search
+                                        } else {
+                                            cur_base.eq_ignore_ascii_case(url)
+                                                && self.ai_draft_settings.wire_api == wire
+                                        };
+                                        let tip = if url.is_empty() {
+                                            format!(
+                                                "Đặt model {default_model}, wire_api={wire}, bật tìm kiếm web (giữ nguyên Base URL / API Key của bạn)"
+                                            )
+                                        } else {
+                                            format!("{url} ({wire}, model {default_model})")
+                                        };
                                         if paint_pill_button(
                                             ui,
                                             label,
@@ -12042,10 +12412,23 @@ impl ZaloNativeApp {
                                             CornerRadius::same(8),
                                             &t,
                                         )
-                                        .on_hover_text(format!("{url} ({wire}, model {default_model})"))
+                                        .on_hover_text(tip)
                                         .clicked()
                                         {
-                                            self.ai_draft_settings.base_url = url.to_string();
+                                            if !url.is_empty() {
+                                                self.ai_draft_settings.base_url = url.to_string();
+                                            } else {
+                                                self.ai_draft_settings.web_search = true;
+                                                if self.ai_draft_settings.base_url.trim().is_empty()
+                                                    || self.ai_draft_settings.api_key.trim().is_empty()
+                                                {
+                                                    self.toast = Some((
+                                                        "Đã chọn Hydrogen Medium (gemini-4-hydrogen-medium). Vui lòng nhập Base URL và API Key gateway của bạn.".to_string(),
+                                                        false,
+                                                        Instant::now(),
+                                                    ));
+                                                }
+                                            }
                                             self.ai_draft_settings.wire_api = wire.to_string();
                                             self.ai_draft_settings.model =
                                                 default_model.to_string();
@@ -12112,7 +12495,79 @@ impl ZaloNativeApp {
                                     {
                                         self.ai_draft_settings.wire_api = "chat_completions".to_string();
                                     }
+                                    if ui
+                                        .selectable_label(
+                                            self.ai_draft_settings.wire_api == "gemini",
+                                            "Google Gemini (v1beta)",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.ai_draft_settings.wire_api = "gemini".to_string();
+                                    }
                                 });
+                                ui.add_space(6.0);
+
+                                ui.label(
+                                    RichText::new(
+                                        "Dán cấu hình nhanh (TOML [model_providers.*] hoặc export GOOGLE_GEMINI_BASE_URL=... / export GEMINI_API_KEY=... / export GEMINI_MODEL=...):",
+                                    )
+                                    .size(11.0)
+                                    .color(t.text_muted),
+                                );
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.ai_config_paste_draft)
+                                        .desired_rows(3)
+                                        .desired_width(ui.available_width())
+                                        .hint_text(
+                                            "[model_providers.custom]\nbase_url = \"https://...\"\n\nhoặc:\nexport GOOGLE_GEMINI_BASE_URL=\"https://...\"\nexport GEMINI_API_KEY=\"...\"\nexport GEMINI_MODEL=\"gemini-4-hydrogen-medium\"",
+                                        ),
+                                );
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if paint_pill_button(
+                                        ui,
+                                        "Áp dụng cấu hình dán",
+                                        false,
+                                        CornerRadius::same(8),
+                                        &t,
+                                    )
+                                    .clicked()
+                                    {
+                                        match parse_provider_config_paste(
+                                            &self.ai_config_paste_draft,
+                                            &self.ai_draft_settings,
+                                        ) {
+                                            Ok(parsed) => {
+                                                self.ai_draft_settings = parsed;
+                                                self.ai_config_paste_error = None;
+                                                self.toast = Some((
+                                                    "Đã áp dụng cấu hình AI từ đoạn dán.".to_string(),
+                                                    false,
+                                                    Instant::now(),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                self.ai_config_paste_error = Some(err);
+                                            }
+                                        }
+                                    }
+                                    if !self.ai_config_paste_draft.is_empty()
+                                        && paint_pill_button(
+                                            ui,
+                                            "Xóa ô dán",
+                                            false,
+                                            CornerRadius::same(8),
+                                            &t,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.ai_config_paste_draft.clear();
+                                        self.ai_config_paste_error = None;
+                                    }
+                                });
+                                if let Some(err) = &self.ai_config_paste_error {
+                                    ui.label(RichText::new(err).size(11.0).color(t.error_fg));
+                                }
                                 ui.add_space(6.0);
 
                                 ui.label(RichText::new("Model mặc định:").size(11.5).color(t.text_muted));
@@ -12120,7 +12575,7 @@ impl ZaloNativeApp {
                                     let mw = (ui.available_width() - 140.0).max(120.0);
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.ai_draft_settings.model)
-                                            .hint_text("gpt-4.1")
+                                            .hint_text(DEFAULT_AI_MODEL)
                                             .desired_width(mw),
                                     );
                                     if paint_pill_button(
@@ -13483,6 +13938,7 @@ impl ZaloNativeApp {
             self.render_pin_settings_modal(ctx);
         }
         self.render_toast_overlay(ctx);
+        self.render_file_download_overlay(ctx);
     }
 }
 
@@ -15055,6 +15511,47 @@ fn parse_ai_req_id_from_msg_id(id: &str) -> Option<u64> {
     let rest = id.strip_prefix("ai_u_")?;
     let first = rest.split('_').next()?;
     first.parse::<u64>().ok()
+}
+
+fn build_suggested_attachment_name(m: &ChatMessage) -> String {
+    let mut s = m.content.trim();
+    if let Some(rest) = s.strip_prefix("[Tệp]") {
+        s = rest.trim();
+    }
+    if s.ends_with(')') {
+        if let Some(idx) = s.rfind(" (") {
+            let tail = &s[idx + 2..s.len() - 1];
+            if tail.contains(" B")
+                || tail.contains(" KB")
+                || tail.contains(" MB")
+                || tail.contains(" GB")
+            {
+                s = s[..idx].trim();
+            }
+        }
+    }
+    if !s.is_empty()
+        && !matches!(s, "Tệp đính kèm" | "File" | "[Tệp]")
+        && !s.starts_with("http://")
+        && !s.starts_with("https://")
+    {
+        let cleaned = sanitize_windows_filename(s);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    String::new()
+}
+
+fn has_plausible_file_extension(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    std::path::Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| !ext.is_empty() && ext.len() <= 10 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
 fn extract_zalo_file_display_name(m: &ChatMessage) -> String {
@@ -19727,6 +20224,62 @@ mod tests {
         assert!(texts.contains("OpenRouter"), "missing OpenRouter preset: {texts}");
         assert!(texts.contains("Gemini OpenAI"), "missing Gemini preset: {texts}");
         assert!(texts.contains("Ollama cục bộ"), "missing Ollama preset: {texts}");
+        assert!(texts.contains("Hydrogen Medium (Mặc định)"), "missing Hydrogen preset: {texts}");
+        assert!(texts.contains("Google Gemini (v1beta)"), "missing Gemini v1beta preset/option: {texts}");
+        assert!(texts.contains("Áp dụng cấu hình dán"), "missing paste config button: {texts}");
         assert!(texts.contains("403 client_not_allowed"), "missing non-spoofing note: {texts}");
+    }
+
+    #[test]
+    fn file_download_name_extraction_and_overlay_states_render_cleanly() {
+        let msg = ChatMessage {
+            msg_id: "m1".to_string(),
+            cli_msg_id: String::new(),
+            conv_id: "c1".to_string(),
+            sender_id: "u1".to_string(),
+            sender_name: "Tester".to_string(),
+            content: "[Tệp] Báo cáo quý 4.pdf (1.2 MB)".to_string(),
+            thumb_url: String::new(),
+            file_url: "https://cdn.example/dl/abc123".to_string(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1_700_000_000_000,
+            is_self: false,
+            msg_type: "share.file".to_string(),
+        };
+        let suggested = build_suggested_attachment_name(&msg);
+        assert_eq!(suggested, "Báo cáo quý 4.pdf");
+        assert!(has_plausible_file_extension(&suggested));
+
+        let generic = ChatMessage {
+            content: "[Tệp]".to_string(),
+            ..msg
+        };
+        assert_eq!(build_suggested_attachment_name(&generic), "");
+        assert!(!has_plausible_file_extension(""));
+        assert!(!has_plausible_file_extension("tailieu_khong_duoi"));
+
+        let (mut app, _ev_tx, _cmd_rx) = ZaloNativeApp::new_for_test();
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        app.file_download_status = Some(FileDownloadUiState::Completed {
+            path: PathBuf::from(r"C:\Temp\Báo cáo quý 4.pdf"),
+            filename: "Báo cáo quý 4.pdf".to_string(),
+            bytes: 1200,
+        });
+        let mut last_out = None;
+        for frame in 0..2 {
+            last_out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(780.0, 540.0))),
+                    time: Some(frame as f64 * 0.05),
+                    ..Default::default()
+                },
+                |ctx| app.render_file_download_overlay(ctx),
+            ));
+        }
+        let texts = collect_painted_texts(last_out.as_ref().expect("overlay out"));
+        assert!(texts.contains("Mở tệp"), "missing Mở tệp button: {texts}");
+        assert!(texts.contains("Mở thư mục"), "missing Mở thư mục button: {texts}");
     }
 }

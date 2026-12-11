@@ -56,17 +56,17 @@ use image::{
 };
 use jxl_oxide::integration::JxlDecoder;
 use md5::{Digest, Md5};
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use qrcode::{Color as QrColor, QrCode};
 use reqwest::cookie::CookieStore;
 use serde_json::{json, Value};
 use std::collections::{hash_map::Entry, BTreeSet, HashMap, HashSet, VecDeque};
-use std::io::Cursor;
+use std::io::{BufWriter, Cursor, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
@@ -3268,6 +3268,27 @@ async fn worker_main(
                             });
                         }
                     }
+                    UiCommand::DownloadAttachedFile {
+                        req_id,
+                        url,
+                        suggested_name,
+                        dest_path,
+                    } => {
+                        handle_download_attached_file(
+                            &ctx,
+                            req_id,
+                            url,
+                            suggested_name,
+                            dest_path,
+                        );
+                    }
+                    UiCommand::FinalizeStagedDownload {
+                        req_id,
+                        staged_path,
+                        dest_path,
+                    } => {
+                        handle_finalize_staged_download(&ctx, req_id, staged_path, dest_path);
+                    }
                     UiCommand::LoadStickerPack { cate_id } => {
                         if let Some(sess) = ctx.session.clone() {
                             let deps = ctx.deps();
@@ -4223,6 +4244,811 @@ fn handle_fetch_ai_models(ctx: &mut WorkerCtx) {
     })) {
         ctx.emit(AppEvent::AiModelsFailed { error });
     }
+}
+
+const MAX_ATTACHED_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+const ATTACHED_DL_PROGRESS_BYTES: u64 = 256 * 1024;
+const ATTACHED_DL_PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+
+pub fn sanitize_attachment_filename(raw: &str) -> String {
+    crate::win_native::sanitize_windows_filename(raw)
+}
+
+fn has_filename_extension(name: &str) -> bool {
+    let Some(dot_idx) = name.rfind('.') else {
+        return false;
+    };
+    if dot_idx == 0 {
+        return false;
+    }
+    let ext = name[dot_idx + 1..].trim();
+    !ext.is_empty() && ext.chars().count() <= 20 && !ext.chars().any(char::is_whitespace)
+}
+
+fn filename_ext_lower(name: &str) -> Option<String> {
+    if !has_filename_extension(name) {
+        return None;
+    }
+    let dot_idx = name.rfind('.')?;
+    Some(name[dot_idx + 1..].trim().to_ascii_lowercase())
+}
+
+fn split_cd_parameters(header_val: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in header_val.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_quotes && ch == '\\' {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            cur.push(ch);
+            continue;
+        }
+        if ch == ';' && !in_quotes {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+            cur.clear();
+            continue;
+        }
+        cur.push(ch);
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    parts
+}
+
+fn unquote_cd_value(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        let inner = &t[1..t.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        t.to_string()
+    }
+}
+
+pub fn parse_content_disposition_filename(header_val: &str) -> Option<String> {
+    let mut ext_candidate: Option<String> = None;
+    let mut plain_candidate: Option<String> = None;
+
+    for part in split_cd_parameters(header_val) {
+        let Some((raw_key, raw_val)) = part.split_once('=') else {
+            continue;
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let val = raw_val.trim();
+        if key == "filename*" {
+            let unquoted = unquote_cd_value(val);
+            let decoded = if let Some((charset, rest)) = unquoted.split_once('\'') {
+                let encoded = rest
+                    .split_once('\'')
+                    .map(|(_, v)| v)
+                    .unwrap_or(rest);
+                if charset.trim().eq_ignore_ascii_case("iso-8859-1") {
+                    let bytes = percent_decode_str(encoded).collect::<Vec<u8>>();
+                    bytes.into_iter().map(char::from).collect::<String>()
+                } else {
+                    percent_decode_str(encoded).decode_utf8_lossy().into_owned()
+                }
+            } else {
+                percent_decode_str(&unquoted).decode_utf8_lossy().into_owned()
+            };
+            let clean = sanitize_attachment_filename(&decoded);
+            if !clean.is_empty() {
+                ext_candidate = Some(clean);
+            }
+        } else if key == "filename" {
+            let unquoted = unquote_cd_value(val);
+            let clean = sanitize_attachment_filename(&unquoted);
+            if !clean.is_empty() {
+                plain_candidate = Some(clean);
+            }
+        }
+    }
+
+    ext_candidate.or(plain_candidate)
+}
+
+fn mime_extension_from_content_type(ct_opt: Option<&str>) -> Option<&'static str> {
+    let raw = ct_opt?.split(';').next()?.trim().to_ascii_lowercase();
+    match raw.as_str() {
+        "application/pdf" => Some("pdf"),
+        "application/zip" | "application/x-zip-compressed" => Some("zip"),
+        "application/x-rar-compressed" | "application/vnd.rar" => Some("rar"),
+        "application/x-7z-compressed" => Some("7z"),
+        "application/gzip" | "application/x-gzip" => Some("gz"),
+        "application/x-tar" => Some("tar"),
+        "application/msword" => Some("doc"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => Some("docx"),
+        "application/vnd.ms-excel" => Some("xls"),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => Some("xlsx"),
+        "application/vnd.ms-powerpoint" => Some("ppt"),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => Some("pptx"),
+        "text/csv" => Some("csv"),
+        "application/json" | "text/json" => Some("json"),
+        "application/xml" | "text/xml" => Some("xml"),
+        "text/markdown" => Some("md"),
+        "text/html" | "application/xhtml+xml" => Some("html"),
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/webp" => Some("webp"),
+        "image/gif" => Some("gif"),
+        "image/svg+xml" => Some("svg"),
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "video/quicktime" => Some("mov"),
+        "audio/mpeg" => Some("mp3"),
+        "audio/mp4" | "audio/x-m4a" => Some("m4a"),
+        "audio/ogg" => Some("ogg"),
+        "audio/wav" | "audio/x-wav" => Some("wav"),
+        // Intentionally never map `text/plain` or `application/octet-stream` to `.txt`/`.bin`.
+        _ => None,
+    }
+}
+
+fn is_generic_file_placeholder(name: &str) -> bool {
+    let t = name.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("tệp đính kèm")
+        || t.eq_ignore_ascii_case("file đính kèm")
+        || t.eq_ignore_ascii_case("[file đính kèm]")
+}
+
+pub fn resolve_attachment_filename(
+    suggested_name: &str,
+    content_disposition: Option<&str>,
+    final_url: &str,
+    content_type: Option<&str>,
+) -> String {
+    let msg_name = if is_generic_file_placeholder(suggested_name) {
+        String::new()
+    } else {
+        sanitize_attachment_filename(suggested_name)
+    };
+    let cd_name = content_disposition
+        .and_then(parse_content_disposition_filename)
+        .filter(|s| !is_generic_file_placeholder(s));
+    let url_name = url::Url::parse(final_url.trim())
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+                .map(|seg| percent_decode_str(seg).decode_utf8_lossy().into_owned())
+        })
+        .map(|s| sanitize_attachment_filename(&s))
+        .filter(|s| !is_generic_file_placeholder(s))
+        .unwrap_or_default();
+
+    let mut chosen = match cd_name {
+        Some(cd) => {
+            if has_filename_extension(&cd) || msg_name.is_empty() || !has_filename_extension(&msg_name)
+            {
+                cd
+            } else {
+                msg_name
+            }
+        }
+        None if !msg_name.is_empty() => msg_name,
+        None if !url_name.is_empty() => url_name,
+        None => "zalo_attachment".to_string(),
+    };
+
+    if !has_filename_extension(&chosen) {
+        if let Some(ext) = mime_extension_from_content_type(content_type) {
+            let with_ext = sanitize_attachment_filename(&format!("{chosen}.{ext}"));
+            if !with_ext.is_empty() {
+                chosen = with_ext;
+            }
+        }
+    }
+    chosen
+}
+
+fn is_html_content_type(ct_opt: Option<&str>) -> bool {
+    let Some(raw) = ct_opt.and_then(|s| s.split(';').next()).map(str::trim) else {
+        return false;
+    };
+    raw.eq_ignore_ascii_case("text/html") || raw.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+fn is_json_content_type(ct_opt: Option<&str>) -> bool {
+    let Some(raw) = ct_opt.and_then(|s| s.split(';').next()).map(str::trim) else {
+        return false;
+    };
+    raw.eq_ignore_ascii_case("application/json")
+        || raw.eq_ignore_ascii_case("text/json")
+        || raw.eq_ignore_ascii_case("application/problem+json")
+}
+
+fn is_html_ext(ext: Option<&str>) -> bool {
+    matches!(ext, Some("html" | "htm" | "xhtml"))
+}
+
+fn is_json_ext(ext: Option<&str>) -> bool {
+    matches!(ext, Some("json" | "geojson"))
+}
+
+fn looks_like_html_error(head: &[u8]) -> bool {
+    let without_bom = head.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(head);
+    let trimmed_start = without_bom
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&[][..], |idx| &without_bom[idx..]);
+    let prefix: Vec<u8> = trimmed_start
+        .iter()
+        .take(24)
+        .map(|b| b.to_ascii_lowercase())
+        .collect();
+    prefix.starts_with(b"<!doctype html")
+        || prefix.starts_with(b"<html")
+        || prefix.starts_with(b"<head")
+}
+
+fn looks_like_zalo_json_error(buf: &[u8]) -> bool {
+    let without_bom = buf.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(buf);
+    let s = String::from_utf8_lossy(without_bom);
+    let trimmed = s.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return false;
+    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+    if let Some(ec) = map.get("error_code") {
+        let nonzero = val_to_i64(ec).is_some_and(|v| v != 0)
+            || ec.as_str().is_some_and(|st| !st.trim().is_empty() && st.trim() != "0");
+        if nonzero || map.contains_key("error_message") {
+            return true;
+        }
+    }
+    if let Some(err_v) = map.get("error") {
+        let nonzero = val_to_i64(err_v).is_some_and(|v| v != 0)
+            || err_v.as_bool() == Some(true)
+            || err_v.as_str().is_some_and(|st| !st.trim().is_empty() && st.trim() != "0");
+        if nonzero
+            && (map.contains_key("error_message")
+                || map.contains_key("message")
+                || map.contains_key("msg"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_attached_zalo_dl_client() -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::USER_AGENT,
+        reqwest::header::HeaderValue::from_static(USER_AGENT),
+    );
+    headers.insert(
+        reqwest::header::ORIGIN,
+        reqwest::header::HeaderValue::from_static("https://chat.zalo.me"),
+    );
+    headers.insert(
+        reqwest::header::REFERER,
+        reqwest::header::HeaderValue::from_static("https://chat.zalo.me/"),
+    );
+    apply_env_root_cert(
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(600)),
+    )
+    .build()
+    .expect("attached zalo download client build")
+}
+
+fn build_attached_public_dl_client(
+    pin_domain: Option<(&str, &[SocketAddr])>,
+    validate_ssrf: bool,
+) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::USER_AGENT,
+        reqwest::header::HeaderValue::from_static(LVZ_PUBLIC_USER_AGENT),
+    );
+    let mut builder = reqwest::Client::builder()
+        .default_headers(headers)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(600));
+    if validate_ssrf {
+        builder = builder.dns_resolver(Arc::new(SsrfSafeDnsResolver));
+        if let Some((domain, addrs)) = pin_domain {
+            if !addrs.is_empty() {
+                builder = builder.resolve_to_addrs(domain, addrs);
+            }
+        }
+    }
+    apply_env_root_cert(builder)
+        .build()
+        .expect("attached public download client build")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_attached_file_core(
+    req_id: u64,
+    url: String,
+    suggested_name: String,
+    dest_path: Option<PathBuf>,
+    cookie_jar: Arc<reqwest::cookie::Jar>,
+    zpw_sek: String,
+    event_tx: mpsc::UnboundedSender<AppEvent>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
+    validate_ssrf: bool,
+) {
+    let emit = |ev: AppEvent| {
+        let _ = event_tx.send(ev);
+        (repaint)();
+    };
+
+    let res = download_attached_file_inner(
+        req_id,
+        &url,
+        &suggested_name,
+        dest_path,
+        &cookie_jar,
+        &zpw_sek,
+        &event_tx,
+        &repaint,
+        validate_ssrf,
+    )
+    .await;
+
+    match res {
+        Ok(ev) => emit(ev),
+        Err(error) => emit(AppEvent::FileDownloadFailed { req_id, error }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_attached_file_inner(
+    req_id: u64,
+    raw_url: &str,
+    suggested_name: &str,
+    dest_path: Option<PathBuf>,
+    cookie_jar: &Arc<reqwest::cookie::Jar>,
+    zpw_sek: &str,
+    event_tx: &mpsc::UnboundedSender<AppEvent>,
+    repaint: &Arc<dyn Fn() + Send + Sync>,
+    validate_ssrf: bool,
+) -> Result<AppEvent, String> {
+    let trimmed = raw_url.trim();
+    if !is_safe_http_url(trimmed) {
+        return Err("Liên kết tệp đính kèm không hợp lệ hoặc không an toàn.".to_string());
+    }
+    let mut current_url =
+        url::Url::parse(trimmed).map_err(|e| format!("URL tệp đính kèm không hợp lệ: {e}"))?;
+
+    let zalo_client = build_attached_zalo_dl_client();
+    let chat_cookie_url = url::Url::parse("https://chat.zalo.me/").ok();
+    let wpa_cookie_url = url::Url::parse("https://wpa.chat.zalo.me/").ok();
+
+    const MAX_HOPS: usize = 6;
+    let mut resp = None;
+    for hop in 0..=MAX_HOPS {
+        let attach_cookie = is_allowed_zalo_cookie_url(current_url.as_str());
+        let mut req = if attach_cookie {
+            let mut r = zalo_client.get(current_url.clone());
+            let jar_chat = chat_cookie_url
+                .as_ref()
+                .and_then(|u| cookie_jar.cookies(u))
+                .and_then(|v| v.to_str().ok().map(|s| s.to_string()));
+            let jar_wpa = wpa_cookie_url
+                .as_ref()
+                .and_then(|u| cookie_jar.cookies(u))
+                .and_then(|v| v.to_str().ok().map(|s| s.to_string()));
+            let jar_target = cookie_jar
+                .cookies(&current_url)
+                .and_then(|v| v.to_str().ok().map(|s| s.to_string()));
+            let (cookie_hdr, _) =
+                build_backup_cookie_header(&[jar_chat, jar_wpa, jar_target], zpw_sek);
+            if !cookie_hdr.is_empty() {
+                r = r.header(reqwest::header::COOKIE, cookie_hdr);
+            }
+            r
+        } else {
+            let pin_addrs = if validate_ssrf {
+                validate_public_url_dns(&current_url)
+                    .await
+                    .map_err(|e| format!("Từ chối địa chỉ tải tệp không an toàn: {}", e.into_string()))?
+            } else {
+                Vec::new()
+            };
+            let pin_domain = match current_url.host() {
+                Some(url::Host::Domain(domain)) if validate_ssrf && !pin_addrs.is_empty() => {
+                    Some((domain, pin_addrs.as_slice()))
+                }
+                _ => None,
+            };
+            build_attached_public_dl_client(pin_domain, validate_ssrf).get(current_url.clone())
+        };
+
+        // Disable transparent decompression so raw attachment bytes are never altered.
+        req = req.header(reqwest::header::ACCEPT_ENCODING, "identity");
+
+        let r = req
+            .send()
+            .await
+            .map_err(|e| format!("Không thể kết nối tải tệp: {e}"))?;
+
+        if attach_cookie {
+            let mut set_cookies = r.headers().get_all(reqwest::header::SET_COOKIE).iter();
+            cookie_jar.set_cookies(&mut set_cookies, &current_url);
+        }
+
+        let status = r.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if hop >= MAX_HOPS {
+                return Err("Quá nhiều chuyển hướng HTTP khi tải tệp.".to_string());
+            }
+            let loc = r
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Phản hồi chuyển hướng thiếu Location header.".to_string())?;
+            let next_url = current_url
+                .join(loc)
+                .map_err(|e| format!("URL chuyển hướng không hợp lệ: {e}"))?;
+            if !is_safe_http_url(next_url.as_str()) {
+                return Err("Từ chối chuyển hướng tới URL không an toàn.".to_string());
+            }
+            if current_url.scheme() == "https" && next_url.scheme() != "https" {
+                return Err("Từ chối hạ cấp kết nối từ HTTPS xuống HTTP.".to_string());
+            }
+            current_url = next_url;
+            continue;
+        }
+
+        if !status.is_success() {
+            return Err(format!("Tải tệp thất bại (HTTP {status})."));
+        }
+        resp = Some(r);
+        break;
+    }
+
+    let mut resp = resp.ok_or_else(|| "Quá nhiều chuyển hướng HTTP khi tải tệp.".to_string())?;
+    let cd_hdr = resp
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let ct_hdr = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let resolved_name = resolve_attachment_filename(
+        suggested_name,
+        cd_hdr.as_deref(),
+        current_url.as_str(),
+        ct_hdr.as_deref(),
+    );
+    let resolved_ext = filename_ext_lower(&resolved_name);
+
+    if is_html_content_type(ct_hdr.as_deref()) && !is_html_ext(resolved_ext.as_deref()) {
+        return Err(
+            "Máy chủ trả về trang HTML thay vì tệp đính kèm (liên kết có thể đã hết hạn)."
+                .to_string(),
+        );
+    }
+    if is_json_content_type(ct_hdr.as_deref()) && !is_json_ext(resolved_ext.as_deref()) {
+        return Err("Máy chủ trả về phản hồi JSON lỗi thay vì tệp đính kèm.".to_string());
+    }
+
+    let total_opt = resp.content_length();
+    if total_opt.is_some_and(|len| len > MAX_ATTACHED_FILE_BYTES) {
+        return Err("Kích thước tệp vượt giới hạn tối đa 1 GB.".to_string());
+    }
+
+    let (final_path, part_path, display_name, stage_dir_opt) = match dest_path {
+        Some(dest) => {
+            if let Some(parent) = dest.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Không tạo được thư mục lưu tệp: {e}"))?;
+                }
+            }
+            let mut part_os = dest.as_os_str().to_os_string();
+            part_os.push(".part");
+            let dname = dest
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| resolved_name.clone());
+            (dest, PathBuf::from(part_os), dname, None)
+        }
+        None => {
+            let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let stage_dir = std::env::temp_dir()
+                .join("LVZ-Downloads")
+                .join(format!("r{req_id}_{seq}"));
+            std::fs::create_dir_all(&stage_dir)
+                .map_err(|e| format!("Không tạo được thư mục tạm tải tệp: {e}"))?;
+            let final_staged = stage_dir.join(&resolved_name);
+            let part = stage_dir.join(format!("{resolved_name}.part"));
+            (final_staged, part, resolved_name.clone(), Some(stage_dir))
+        }
+    };
+
+    let _ = event_tx.send(AppEvent::FileDownloadProgress {
+        req_id,
+        filename: display_name.clone(),
+        downloaded: 0,
+        total: total_opt,
+    });
+    (repaint)();
+
+    struct PartCleanupGuard {
+        part_path: PathBuf,
+        stage_dir: Option<PathBuf>,
+        armed: bool,
+    }
+    impl Drop for PartCleanupGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(&self.part_path);
+                if let Some(ref dir) = self.stage_dir {
+                    let _ = std::fs::remove_dir(dir);
+                }
+            }
+        }
+    }
+    let mut cleanup = PartCleanupGuard {
+        part_path: part_path.clone(),
+        stage_dir: stage_dir_opt.clone(),
+        armed: true,
+    };
+
+    let mut writer: Option<BufWriter<std::fs::File>> = None;
+    let mut downloaded: u64 = 0;
+    let mut head_sniff: Vec<u8> = Vec::new();
+    let mut head_checked = false;
+    let mut last_emit_at = Instant::now();
+    let mut last_emit_bytes: u64 = 0;
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Kết nối tải tệp bị gián đoạn: {e}"))?
+    {
+        if chunk.is_empty() {
+            continue;
+        }
+        let next_total = downloaded.saturating_add(chunk.len() as u64);
+        if next_total > MAX_ATTACHED_FILE_BYTES {
+            drop(writer);
+            return Err("Kích thước tệp tải về vượt giới hạn tối đa 1 GB.".to_string());
+        }
+        if head_sniff.len() < 4096 {
+            let need = 4096 - head_sniff.len();
+            head_sniff.extend_from_slice(&chunk[..chunk.len().min(need)]);
+        }
+        if !head_checked && !head_sniff.is_empty() {
+            head_checked = true;
+            if !is_html_ext(resolved_ext.as_deref()) && looks_like_html_error(&head_sniff) {
+                drop(writer);
+                return Err(
+                    "Máy chủ trả về nội dung HTML lỗi thay vì tệp đính kèm.".to_string(),
+                );
+            }
+        }
+
+        if writer.is_none() {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_path)
+                .map_err(|e| format!("Không tạo được tệp tạm để tải: {e}"))?;
+            writer = Some(BufWriter::new(f));
+        }
+        if let Some(ref mut w) = writer {
+            w.write_all(&chunk)
+                .map_err(|e| format!("Lỗi ghi dữ liệu tệp xuống đĩa: {e}"))?;
+        }
+        downloaded = next_total;
+
+        if downloaded.saturating_sub(last_emit_bytes) >= ATTACHED_DL_PROGRESS_BYTES
+            || last_emit_at.elapsed() >= ATTACHED_DL_PROGRESS_INTERVAL
+        {
+            let _ = event_tx.send(AppEvent::FileDownloadProgress {
+                req_id,
+                filename: display_name.clone(),
+                downloaded,
+                total: total_opt,
+            });
+            (repaint)();
+            last_emit_bytes = downloaded;
+            last_emit_at = Instant::now();
+        }
+    }
+
+    let Some(mut w) = writer else {
+        return Err("Tệp tải về rỗng (0 byte).".to_string());
+    };
+    if downloaded == 0 {
+        drop(w);
+        return Err("Tệp tải về rỗng (0 byte).".to_string());
+    }
+    if !is_json_ext(resolved_ext.as_deref())
+        && downloaded <= 4096
+        && looks_like_zalo_json_error(&head_sniff)
+    {
+        drop(w);
+        return Err("Máy chủ Zalo trả về lỗi JSON thay vì tệp đính kèm.".to_string());
+    }
+
+    w.flush()
+        .map_err(|e| format!("Lỗi ghi hoàn tất tệp xuống đĩa: {e}"))?;
+    drop(w);
+
+    crate::win_native::move_downloaded_file(&part_path, &final_path)?;
+    cleanup.armed = false;
+
+    let _ = event_tx.send(AppEvent::FileDownloadProgress {
+        req_id,
+        filename: display_name.clone(),
+        downloaded,
+        total: Some(total_opt.unwrap_or(downloaded).max(downloaded)),
+    });
+    (repaint)();
+
+    if stage_dir_opt.is_some() {
+        Ok(AppEvent::FileDownloadReadyForSaveAs {
+            req_id,
+            staged_path: final_path,
+            filename: display_name,
+            bytes: downloaded,
+        })
+    } else {
+        Ok(AppEvent::FileDownloadCompleted {
+            req_id,
+            path: final_path,
+            filename: display_name,
+            bytes: downloaded,
+        })
+    }
+}
+
+fn handle_download_attached_file(
+    ctx: &WorkerCtx,
+    req_id: u64,
+    url: String,
+    suggested_name: String,
+    dest_path: Option<PathBuf>,
+) {
+    if ctx.is_pin_locked() {
+        ctx.emit(AppEvent::FileDownloadFailed {
+            req_id,
+            error: "Ứng dụng đang khóa PIN — vui lòng mở khóa trước khi tải tệp.".to_string(),
+        });
+        return;
+    }
+    if !is_safe_http_url(&url) {
+        ctx.emit(AppEvent::FileDownloadFailed {
+            req_id,
+            error: "Liên kết tệp đính kèm không hợp lệ hoặc không an toàn.".to_string(),
+        });
+        return;
+    }
+    let cookie_jar = Arc::clone(&ctx.cookie_jar);
+    let zpw_sek = ctx
+        .session
+        .as_ref()
+        .map(|s| s.zpw_sek.clone())
+        .unwrap_or_default();
+    let event_tx = ctx.event_tx.clone();
+    let repaint = Arc::clone(&ctx.repaint);
+
+    tokio::spawn(async move {
+        download_attached_file_core(
+            req_id,
+            url,
+            suggested_name,
+            dest_path,
+            cookie_jar,
+            zpw_sek,
+            event_tx,
+            repaint,
+            true,
+        )
+        .await;
+    });
+}
+
+fn handle_finalize_staged_download(
+    ctx: &WorkerCtx,
+    req_id: u64,
+    staged_path: PathBuf,
+    dest_path: PathBuf,
+) {
+    if ctx.is_pin_locked() {
+        ctx.emit(AppEvent::FileDownloadFailed {
+            req_id,
+            error: "Ứng dụng đang khóa PIN.".to_string(),
+        });
+        return;
+    }
+    let event_tx = ctx.event_tx.clone();
+    let repaint = Arc::clone(&ctx.repaint);
+    tokio::spawn(async move {
+        let res = tokio::task::spawn_blocking(move || -> Result<(PathBuf, String, u64), String> {
+            let bytes = std::fs::metadata(&staged_path)
+                .map_err(|e| format!("Không tìm thấy tệp tạm đã tải: {e}"))?
+                .len();
+            let stage_parent = staged_path.parent().map(Path::to_path_buf);
+            crate::win_native::move_downloaded_file(&staged_path, &dest_path)?;
+            if let Some(parent) = stage_parent {
+                let expected_root = std::env::temp_dir().join("LVZ-Downloads");
+                if parent.starts_with(&expected_root) {
+                    let _ = std::fs::remove_dir(&parent);
+                }
+            }
+            let filename = dest_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("download")
+                .to_string();
+            Ok((dest_path, filename, bytes))
+        })
+        .await;
+
+        match res {
+            Ok(Ok((path, filename, bytes))) => {
+                let _ = event_tx.send(AppEvent::FileDownloadCompleted {
+                    req_id,
+                    path,
+                    filename,
+                    bytes,
+                });
+            }
+            Ok(Err(error)) => {
+                let _ = event_tx.send(AppEvent::FileDownloadFailed { req_id, error });
+            }
+            Err(e) => {
+                let _ = event_tx.send(AppEvent::FileDownloadFailed {
+                    req_id,
+                    error: format!("Lỗi hoàn tất lưu tệp: {e}"),
+                });
+            }
+        }
+        (repaint)();
+    });
 }
 
 fn sanitize_ai_temp_filename(raw: &str, req_id: u64) -> String {
@@ -8287,7 +9113,14 @@ pub fn parse_mediastore_page(
             .unwrap_or("")
             .to_ascii_lowercase();
         let sub_type = item.get("subType").and_then(val_to_i64).unwrap_or(0);
-        let src_url = first_valid_url(item, &["hd_url", "src_url", "url", "href"]);
+        let src_url = if item_type == "file" {
+            first_valid_url(
+                item,
+                &["hd_url", "src_url", "file_url", "fileUrl", "url", "href"],
+            )
+        } else {
+            first_valid_url(item, &["hd_url", "src_url", "url", "href"])
+        };
         let is_photo_item =
             item_type == "photo" || item_type == "image" || (item_type == "media" && sub_type != 2);
         let exclude = if is_photo_item { "" } else { src_url.as_str() };
@@ -8312,22 +9145,28 @@ pub fn parse_mediastore_page(
 
         let (msg_type, content) = match item_type.as_str() {
             "file" => {
-                let fname = item
-                    .get("file_name")
-                    .or_else(|| item.get("fileName"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Tệp đính kèm");
-                let fsize = item
-                    .get("file_size")
-                    .or_else(|| item.get("fileSize"))
-                    .and_then(val_to_i64)
-                    .filter(|&v| v > 0)
+                let params_val = parse_nested_params(item);
+                let fname_opt = extract_file_message_name(item, params_val.as_ref());
+                let fsize = [Some(item), params_val.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|layer| {
+                        layer
+                            .get("file_size")
+                            .or_else(|| layer.get("fileSize"))
+                            .or_else(|| layer.get("total_size"))
+                            .or_else(|| layer.get("totalSize"))
+                            .or_else(|| layer.get("size"))
+                            .and_then(val_to_i64)
+                            .filter(|&v| v > 0)
+                    })
                     .map(|v| format_file_size(v as u64))
                     .unwrap_or_default();
-                let txt = if fsize.is_empty() {
-                    format!("[File] {fname}")
-                } else {
-                    format!("[File] {fname} ({fsize})")
+                let txt = match (fname_opt.as_deref(), fsize.is_empty()) {
+                    (Some(fname), false) => format!("[File] {fname} ({fsize})"),
+                    (Some(fname), true) => format!("[File] {fname}"),
+                    (None, false) => format!("[File đính kèm] ({fsize})"),
+                    (None, true) => "[File đính kèm]".to_string(),
                 };
                 ("share.file".to_string(), txt)
             }
@@ -13741,6 +14580,43 @@ fn extract_location_lat_lon(obj: &Value, params_val: Option<&Value>) -> Option<(
     None
 }
 
+fn extract_file_message_name(obj: &Value, params_val: Option<&Value>) -> Option<String> {
+    let mut first_any: Option<String> = None;
+    for layer in [Some(obj), params_val].into_iter().flatten() {
+        for key in ["fileName", "file_name", "title", "name", "description"] {
+            if let Some(s) = layer.get(key).and_then(|v| v.as_str()) {
+                let clean = s.trim();
+                if clean.is_empty() || is_generic_file_placeholder(clean) {
+                    continue;
+                }
+                if has_filename_extension(clean) {
+                    return Some(clean.to_string());
+                }
+                if first_any.is_none() {
+                    first_any = Some(clean.to_string());
+                }
+            }
+        }
+    }
+    if let Some(base) = first_any {
+        for layer in [Some(obj), params_val].into_iter().flatten() {
+            for ext_key in ["extension", "fileExt", "file_ext"] {
+                if let Some(ext) = layer.get(ext_key).and_then(|v| v.as_str()) {
+                    let clean_ext = ext.trim().trim_start_matches('.');
+                    if !clean_ext.is_empty()
+                        && clean_ext.len() <= 16
+                        && clean_ext.chars().all(|c| c.is_ascii_alphanumeric())
+                    {
+                        return Some(format!("{base}.{clean_ext}"));
+                    }
+                }
+            }
+        }
+        return Some(base);
+    }
+    None
+}
+
 fn parse_nested_params(obj: &Value) -> Option<Value> {
     parse_nested_json_opt(obj.get("params"))
 }
@@ -13821,10 +14697,27 @@ fn parse_rich_content(
     }
 
     let layers = [Some(&obj), params_val.as_ref()];
-    let mut file_url = first_valid_url_in(
-        &layers,
-        &["hdUrl", "oriUrl", "href", "normalUrl", "thumb", "thumbUrl"],
-    );
+    let mut file_url = if matches!(msg_type, "share.file" | "chat.file") {
+        first_valid_url_in(
+            &layers,
+            &[
+                "hdUrl",
+                "oriUrl",
+                "href",
+                "fileUrl",
+                "file_url",
+                "url",
+                "normalUrl",
+                "thumb",
+                "thumbUrl",
+            ],
+        )
+    } else {
+        first_valid_url_in(
+            &layers,
+            &["hdUrl", "oriUrl", "href", "normalUrl", "thumb", "thumbUrl"],
+        )
+    };
     let thumb_url = if is_photo_msg_type(msg_type) {
         first_valid_image_url_in(
             &layers,
@@ -13884,15 +14777,23 @@ fn parse_rich_content(
                 format!("[Tin nhắn thoại • {duration_str}]")
             }
         }
-        "share.file" => {
-            let fsize = params_val
-                .as_ref()
-                .and_then(|p| p.get("fileSize").or_else(|| p.get("size")))
-                .and_then(val_to_i64)
-                .filter(|&v| v > 0)
+        "share.file" | "chat.file" => {
+            let fname_opt = extract_file_message_name(&obj, params_val.as_ref());
+            let fsize = [Some(&obj), params_val.as_ref()]
+                .into_iter()
+                .flatten()
+                .find_map(|layer| {
+                    layer
+                        .get("fileSize")
+                        .or_else(|| layer.get("totalSize"))
+                        .or_else(|| layer.get("size"))
+                        .or_else(|| layer.get("file_size"))
+                        .and_then(val_to_i64)
+                        .filter(|&v| v > 0)
+                })
                 .map(|v| format_file_size(v as u64))
                 .unwrap_or_default();
-            match (title, fsize.is_empty()) {
+            match (fname_opt.as_deref(), fsize.is_empty()) {
                 (Some(t), false) => format!("[File] {t} ({fsize})"),
                 (Some(t), true) => format!("[File] {t}"),
                 (None, false) => format!("[File đính kèm] ({fsize})"),
@@ -17213,5 +18114,244 @@ mod tests {
             assert_eq!(guard.get_user_name("20000002").as_deref(), Some("Alice"));
             assert_eq!(guard.load_ai_messages(10).unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn content_disposition_and_attachment_filename_resolution_preserve_unicode_and_ext() {
+        // 1. RFC 5987 UTF-8 filename* with Vietnamese + precedence over fallback filename="..."
+        let hdr = r#"attachment; filename="fallback.bin"; filename*=UTF-8''B%C3%A1o%20c%C3%A1o%20th%C3%A1ng%2012%20%28b%E1%BA%A3n%20cu%E1%BB%91i%29.xlsx"#;
+        assert_eq!(
+            parse_content_disposition_filename(hdr).as_deref(),
+            Some("Báo cáo tháng 12 (bản cuối).xlsx")
+        );
+
+        // 2. Quoted filename="..." with semicolon inside quotes & Vietnamese UTF-8
+        assert_eq!(
+            parse_content_disposition_filename(r#"attachment; filename="Hợp đồng; mẫu 01.pdf"; size=12"#)
+                .as_deref(),
+            Some("Hợp đồng; mẫu 01.pdf")
+        );
+
+        // 3. Traversal and reserved names are neutralized while preserving extension
+        assert_eq!(
+            sanitize_attachment_filename("../../evil/CON.pdf"),
+            "_CON.pdf"
+        );
+        let long_name = format!("{}.docx", "x".repeat(220));
+        let clean_long = sanitize_attachment_filename(&long_name);
+        assert!(clean_long.ends_with(".docx"), "got {clean_long}");
+
+        // 4. resolve_attachment_filename never defaults extensionless files to .txt
+        assert_eq!(
+            resolve_attachment_filename("Makefile", None, "https://cdn.example/hash123", Some("application/octet-stream")),
+            "Makefile"
+        );
+        assert_eq!(
+            resolve_attachment_filename("README", None, "https://cdn.example/README", Some("text/plain")),
+            "README"
+        );
+        // Missing message name rescued by Content-Disposition or Content-Type
+        assert_eq!(
+            resolve_attachment_filename("", Some(r#"attachment; filename="Hóa đơn.pdf""#), "https://cdn.example/blob", Some("application/octet-stream")),
+            "Hóa đơn.pdf"
+        );
+        assert_eq!(
+            resolve_attachment_filename("", None, "https://cdn.example/blob_id", Some("application/pdf")),
+            "blob_id.pdf"
+        );
+
+        // 5. chat.file and nested params fileName/fileExt extraction
+        let chat_file_msg = json!({
+            "uidFrom": "20002",
+            "idTo": "10001",
+            "msgId": "9910",
+            "msgType": "chat.file",
+            "content": {
+                "title": "Hợp đồng",
+                "params": r#"{"fileName":"Hợp đồng lao động.docx","fileUrl":"https://file-stal-14.dlfl.vn/gr/abc","totalSize":4096}"#
+            }
+        });
+        let parsed = parse_ws_msg(&chat_file_msg, false, "10001").unwrap();
+        assert_eq!(parsed.msg_type, "chat.file");
+        assert_eq!(parsed.file_url, "https://file-stal-14.dlfl.vn/gr/abc");
+        assert_eq!(parsed.content, "[File] Hợp đồng lao động.docx (4.0 KB)");
+    }
+
+    #[test]
+    fn mock_tcp_download_preserves_exact_bytes_resolves_cd_and_rejects_errors() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tmp_root =
+                std::env::temp_dir().join(format!("lvz_dl_test_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&tmp_root).unwrap();
+
+            // Binary payload with NULs, high bytes, CRLF, and exact signature — must survive unmodified.
+            let exact_payload: Vec<u8> = vec![
+                0x25, 0x50, 0x44, 0x46, 0x2D, 0x31, 0x2E, 0x37, 0x0D, 0x0A, 0x00, 0xFF, 0xFE, 0x80,
+                0x99, 0x00, 0x42, 0x43, 0x0A,
+            ];
+            let payload_clone = exact_payload.clone();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+
+            let server = tokio::spawn(async move {
+                for _ in 0..5 {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let p = payload_clone.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 2048];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req_text = String::from_utf8_lossy(&buf[..n]);
+                        let path = req_text
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        if path == "/ok-direct" {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                                p.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&p).await;
+                        } else if path == "/ok-cd-stage" {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename*=UTF-8''T%C3%A0i%20li%E1%BB%87u%20g%E1%BB%91c.pdf\r\nConnection: close\r\n\r\n",
+                                p.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&p).await;
+                        } else if path == "/not-found" {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found")
+                                .await;
+                        } else if path == "/empty" {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else if path == "/html-err" {
+                            let body = b"<!DOCTYPE html><html><body>Expired link</body></html>";
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(body).await;
+                        }
+                    });
+                }
+            });
+
+            let jar = Arc::new(reqwest::cookie::Jar::default());
+            let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+            // Case 1: Direct save to dest_path preserves exact bytes and removes .part file.
+            let dest1 = tmp_root.join("Hợp đồng gốc.pdf");
+            let (tx1, mut rx1) = mpsc::unbounded_channel();
+            download_attached_file_core(
+                1,
+                format!("http://127.0.0.1:{port}/ok-direct"),
+                "Hợp đồng gốc.pdf".to_string(),
+                Some(dest1.clone()),
+                Arc::clone(&jar),
+                String::new(),
+                tx1,
+                Arc::clone(&repaint),
+                false,
+            )
+            .await;
+            let evs1 = drain_events(&mut rx1);
+            assert!(
+                evs1.iter().any(|e| matches!(
+                    e,
+                    AppEvent::FileDownloadCompleted { req_id: 1, path, bytes, .. }
+                        if path == &dest1 && *bytes == exact_payload.len() as u64
+                )),
+                "evs1={evs1:?}"
+            );
+            assert_eq!(std::fs::read(&dest1).unwrap(), exact_payload);
+            assert!(!tmp_root.join("Hợp đồng gốc.pdf.part").exists());
+
+            // Case 2: dest_path = None stages file with Content-Disposition UTF-8 filename.
+            let (tx2, mut rx2) = mpsc::unbounded_channel();
+            download_attached_file_core(
+                2,
+                format!("http://127.0.0.1:{port}/ok-cd-stage"),
+                String::new(),
+                None,
+                Arc::clone(&jar),
+                String::new(),
+                tx2,
+                Arc::clone(&repaint),
+                false,
+            )
+            .await;
+            let evs2 = drain_events(&mut rx2);
+            let staged_path = evs2
+                .iter()
+                .find_map(|e| match e {
+                    AppEvent::FileDownloadReadyForSaveAs {
+                        req_id: 2,
+                        staged_path,
+                        filename,
+                        bytes,
+                    } => {
+                        assert_eq!(filename, "Tài liệu gốc.pdf");
+                        assert_eq!(*bytes, exact_payload.len() as u64);
+                        Some(staged_path.clone())
+                    }
+                    _ => None,
+                })
+                .expect("must emit FileDownloadReadyForSaveAs");
+            assert_eq!(std::fs::read(&staged_path).unwrap(), exact_payload);
+            let moved_dst = tmp_root.join("Tài liệu gốc.pdf");
+            crate::win_native::move_downloaded_file(&staged_path, &moved_dst).unwrap();
+            assert_eq!(std::fs::read(&moved_dst).unwrap(), exact_payload);
+            if let Some(p) = staged_path.parent() {
+                let _ = std::fs::remove_dir(p);
+            }
+
+            // Case 3: Non-2xx (404), empty body (0 bytes), and HTML error page all fail without writing file.
+            for (rid, ep, dst_name) in [
+                (3u64, "/not-found", "err404.pdf"),
+                (4u64, "/empty", "empty.pdf"),
+                (5u64, "/html-err", "badhtml.pdf"),
+            ] {
+                let bad_dst = tmp_root.join(dst_name);
+                let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+                download_attached_file_core(
+                    rid,
+                    format!("http://127.0.0.1:{port}{ep}"),
+                    dst_name.to_string(),
+                    Some(bad_dst.clone()),
+                    Arc::clone(&jar),
+                    String::new(),
+                    tx_b,
+                    Arc::clone(&repaint),
+                    false,
+                )
+                .await;
+                let evs_b = drain_events(&mut rx_b);
+                assert!(
+                    evs_b
+                        .iter()
+                        .any(|e| matches!(e, AppEvent::FileDownloadFailed { req_id, .. } if *req_id == rid)),
+                    "expected failure for {ep}: {evs_b:?}"
+                );
+                assert!(!bad_dst.exists());
+                assert!(!tmp_root.join(format!("{dst_name}.part")).exists());
+            }
+
+            server.abort();
+            let _ = std::fs::remove_dir_all(&tmp_root);
+        });
     }
 }
