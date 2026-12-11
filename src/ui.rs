@@ -69,6 +69,7 @@ const MAX_SEEN_SENT_CACHE: usize = 500;
 const MAX_LOGS_CACHE: usize = 1_000;
 const MAX_EXPANDED_LINKS_CACHE: usize = 500;
 const MAX_HISTORY_NOTES_CACHE: usize = 64;
+const SEARCH_DEBOUNCE_MS: u64 = 280;
 const RECENT_EMOJIS_FILE: &str = "recent_emojis.txt";
 const DEFAULT_RECENT_EMOJIS: &[&str] = &["😂", "❤️", "👍", "😭", "😍", "🙏", "🎉", "🔥"];
 const ALL_ZALO_REACTIONS: &[(&str, i32, &str, &str)] = &[
@@ -823,6 +824,8 @@ pub struct ZaloNativeApp {
     chat_search_index: usize,
     chat_search_loading: bool,
     chat_search_req_id: u64,
+    chat_search_debounce_at: Option<Instant>,
+    chat_search_focus_once: bool,
     viewing_history_window_conv: Option<String>,
     jump_target_msg_id: Option<String>,
     jump_pending_load: bool,
@@ -836,6 +839,8 @@ pub struct ZaloNativeApp {
     global_search_hits: Vec<SearchHit>,
     global_search_loading: bool,
     global_search_req_id: u64,
+    global_search_debounce_at: Option<Instant>,
+    global_search_focus_once: bool,
     phone_lookup_input: String,
     phone_lookup_loading: bool,
     phone_lookup_result: Option<PhoneLookupUser>,
@@ -1039,6 +1044,8 @@ impl ZaloNativeApp {
             chat_search_index: 0,
             chat_search_loading: false,
             chat_search_req_id: 0,
+            chat_search_debounce_at: None,
+            chat_search_focus_once: false,
             viewing_history_window_conv: None,
             jump_target_msg_id: None,
             jump_pending_load: false,
@@ -1051,6 +1058,8 @@ impl ZaloNativeApp {
             global_search_hits: Vec::new(),
             global_search_loading: false,
             global_search_req_id: 0,
+            global_search_debounce_at: None,
+            global_search_focus_once: false,
             phone_lookup_input: String::new(),
             phone_lookup_loading: false,
             phone_lookup_result: None,
@@ -1233,6 +1242,8 @@ impl ZaloNativeApp {
             chat_search_index: 0,
             chat_search_loading: false,
             chat_search_req_id: 0,
+            chat_search_debounce_at: None,
+            chat_search_focus_once: false,
             viewing_history_window_conv: None,
             jump_target_msg_id: None,
             jump_pending_load: false,
@@ -1245,6 +1256,8 @@ impl ZaloNativeApp {
             global_search_hits: Vec::new(),
             global_search_loading: false,
             global_search_req_id: 0,
+            global_search_debounce_at: None,
+            global_search_focus_once: false,
             phone_lookup_input: String::new(),
             phone_lookup_loading: false,
             phone_lookup_result: None,
@@ -1628,6 +1641,11 @@ impl ZaloNativeApp {
         }
     }
 
+    fn open_chat_search(&mut self) {
+        self.show_chat_search = true;
+        self.chat_search_focus_once = true;
+    }
+
     fn close_chat_search(&mut self) {
         self.show_chat_search = false;
         self.chat_search_query.clear();
@@ -1636,6 +1654,19 @@ impl ZaloNativeApp {
         self.chat_search_index = 0;
         self.chat_search_loading = false;
         self.chat_search_req_id = self.chat_search_req_id.wrapping_add(1);
+        self.chat_search_debounce_at = None;
+        self.chat_search_focus_once = false;
+    }
+
+    fn open_global_search(&mut self) {
+        self.show_global_search = true;
+        self.global_search_focus_once = true;
+    }
+
+    fn close_global_search(&mut self) {
+        self.show_global_search = false;
+        self.global_search_debounce_at = None;
+        self.global_search_focus_once = false;
     }
 
     fn request_image_once(&mut self, url: &str, is_avatar: bool) {
@@ -3013,7 +3044,7 @@ impl ZaloNativeApp {
                     self.jump_pending_load = false;
                     self.load_around_req_id = self.load_around_req_id.wrapping_add(1);
                     self.highlighted_msg = None;
-                    self.show_global_search = false;
+                    self.close_global_search();
                     self.global_search_query.clear();
                     self.global_search_convs.clear();
                     self.global_search_hits.clear();
@@ -4145,7 +4176,11 @@ impl ZaloNativeApp {
                                             self.show_global_search,
                                             &t,
                                         ) {
-                                            self.show_global_search = !self.show_global_search;
+                                            if self.show_global_search {
+                                                self.close_global_search();
+                                            } else {
+                                                self.open_global_search();
+                                            }
                                         }
                                         ui.add_space(8.0);
                                         if paint_rail_icon_btn(
@@ -4344,7 +4379,7 @@ impl ZaloNativeApp {
             self.request_image_once(&u, true);
         }
         if open_global_search {
-            self.show_global_search = true;
+            self.open_global_search();
         }
         if open_ai_settings {
             self.ai_draft_settings = self.ai_settings.clone();
@@ -4515,7 +4550,7 @@ impl ZaloNativeApp {
                     if self.show_chat_search {
                         self.close_chat_search();
                     } else {
-                        self.show_chat_search = true;
+                        self.open_chat_search();
                     }
                 }
                 if header_actions.toggle_info {
@@ -4732,7 +4767,8 @@ impl ZaloNativeApp {
                 }
 
                 if self.show_chat_search {
-                    let mut trigger_search = false;
+                    let mut trigger_search_now = false;
+                    let mut schedule_search_debounce = false;
                     let mut step_delta: Option<isize> = None;
                     let mut jump_hit: Option<(usize, ChatMessage)> = None;
                     let mut open_search_lightbox: Option<(String, String, String)> = None;
@@ -4774,46 +4810,48 @@ impl ZaloNativeApp {
                                             {
                                                 close_search = true;
                                             }
-                                            if self.chat_search_loading {
-                                                ui.spinner();
-                                            } else if !self.chat_search_query.trim().is_empty()
-                                                || self.chat_search_kind.is_some()
-                                            {
-                                                if cur_hit_count > 0 {
-                                                    if paint_pill_button(
-                                                        ui,
-                                                        "▼",
-                                                        false,
-                                                        CornerRadius::same(9),
-                                                        &t,
-                                                    )
-                                                    .on_hover_text("Kết quả mới hơn")
-                                                    .clicked()
-                                                    {
-                                                        step_delta = Some(-1);
+                                            ui.scope(|ui| {
+                                                if self.chat_search_loading {
+                                                    ui.spinner();
+                                                } else if !self.chat_search_query.trim().is_empty()
+                                                    || self.chat_search_kind.is_some()
+                                                {
+                                                    if cur_hit_count > 0 {
+                                                        if paint_pill_button(
+                                                            ui,
+                                                            "▼",
+                                                            false,
+                                                            CornerRadius::same(9),
+                                                            &t,
+                                                        )
+                                                        .on_hover_text("Kết quả mới hơn")
+                                                        .clicked()
+                                                        {
+                                                            step_delta = Some(-1);
+                                                        }
+                                                        if paint_pill_button(
+                                                            ui,
+                                                            "▲",
+                                                            false,
+                                                            CornerRadius::same(9),
+                                                            &t,
+                                                        )
+                                                        .on_hover_text("Kết quả cũ hơn")
+                                                        .clicked()
+                                                        {
+                                                            step_delta = Some(1);
+                                                        }
                                                     }
-                                                    if paint_pill_button(
-                                                        ui,
-                                                        "▲",
-                                                        false,
-                                                        CornerRadius::same(9),
-                                                        &t,
-                                                    )
-                                                    .on_hover_text("Kết quả cũ hơn")
-                                                    .clicked()
-                                                    {
-                                                        step_delta = Some(1);
-                                                    }
+                                                    let shown_pos =
+                                                        if cur_hit_count == 0 { 0 } else { cur_idx + 1 };
+                                                    ui.label(
+                                                        RichText::new(format!("{shown_pos}/{cur_hit_count}"))
+                                                            .size(11.5)
+                                                            .strong()
+                                                            .color(t.accent),
+                                                    );
                                                 }
-                                                let shown_pos =
-                                                    if cur_hit_count == 0 { 0 } else { cur_idx + 1 };
-                                                ui.label(
-                                                    RichText::new(format!("{shown_pos}/{cur_hit_count}"))
-                                                        .size(11.5)
-                                                        .strong()
-                                                        .color(t.accent),
-                                                );
-                                            }
+                                            });
                                             ui.with_layout(
                                                 Layout::left_to_right(Align::Center),
                                                 |ui| {
@@ -4836,6 +4874,7 @@ impl ZaloNativeApp {
                                                                 egui::TextEdit::singleline(
                                                                     &mut self.chat_search_query,
                                                                 )
+                                                                .id(egui::Id::new("lvz_in_chat_search_input"))
                                                                 .frame(false)
                                                                 .hint_text("Tìm trong hội thoại...")
                                                                 .interactive(self.lightbox.is_none())
@@ -4843,15 +4882,27 @@ impl ZaloNativeApp {
                                                                     (pill_w - 22.0).max(52.0),
                                                                 );
                                                             let resp = ui.add(search_te);
-                                                            if resp.changed()
-                                                                || (resp.has_focus()
-                                                                    && ctx.input(|i| {
-                                                                        i.key_pressed(
-                                                                            egui::Key::Enter,
-                                                                        )
-                                                                    }))
+                                                            if self.chat_search_focus_once {
+                                                                self.chat_search_focus_once = false;
+                                                                resp.request_focus();
+                                                            }
+                                                            if (resp.has_focus() || resp.lost_focus())
+                                                                && ctx.input(|i| {
+                                                                    i.key_pressed(
+                                                                        egui::Key::Enter,
+                                                                    )
+                                                                })
                                                             {
-                                                                trigger_search = true;
+                                                                trigger_search_now = true;
+                                                                resp.request_focus();
+                                                            } else if resp.changed() {
+                                                                if self.chat_search_query.trim().is_empty()
+                                                                    && self.chat_search_kind.is_none()
+                                                                {
+                                                                    trigger_search_now = true;
+                                                                } else {
+                                                                    schedule_search_debounce = true;
+                                                                }
                                                             }
                                                         });
                                                 },
@@ -4876,7 +4927,7 @@ impl ZaloNativeApp {
                                             &t,
                                         );
                                         if self.chat_search_kind != prev_kind {
-                                            trigger_search = true;
+                                            trigger_search_now = true;
                                         }
                                         if self.chat_search_kind == Some(ConvMediaKind::PhotoVideo)
                                             && paint_pill_button(
@@ -5074,7 +5125,12 @@ impl ZaloNativeApp {
                             let items = self.chat_search_hits.clone();
                             self.open_image_lightbox(&items, &mid, &thumb_u, &file_u);
                         }
-                        if trigger_search {
+                        if advance_search_debounce(
+                            ctx,
+                            &mut self.chat_search_debounce_at,
+                            trigger_search_now,
+                            schedule_search_debounce,
+                        ) {
                             self.trigger_in_chat_search();
                         }
                         if let Some((idx, hit)) = jump_hit {
@@ -6041,6 +6097,7 @@ impl ZaloNativeApp {
                     }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.emoji_search)
+                            .id(egui::Id::new("lvz_emoji_search_input"))
                             .hint_text("Tìm emoji...")
                             .interactive(self.lightbox.is_none())
                             .desired_width(115.0),
@@ -7938,7 +7995,7 @@ impl ZaloNativeApp {
                                 });
                             }
                             if paint_pill_button(ui, "Tìm tin", false, act_r, &t).clicked() {
-                                self.show_chat_search = true;
+                                self.open_chat_search();
                             }
                             if paint_pill_button(ui, "Đồng bộ kho", false, act_r, &t).clicked() {
                                 sync_current_tab = true;
@@ -8012,6 +8069,7 @@ impl ZaloNativeApp {
                                 let w = ui.available_width().max(60.0);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.group_member_filter)
+                                        .id(egui::Id::new("lvz_group_member_filter_input"))
                                         .hint_text("Lọc thành viên...")
                                         .interactive(self.lightbox.is_none())
                                         .desired_width(w),
@@ -8498,7 +8556,8 @@ impl ZaloNativeApp {
     fn render_global_search_modal(&mut self, ctx: &egui::Context) {
         let t = self.theme.spec();
         let mut open = self.show_global_search;
-        let mut trigger_search = false;
+        let mut trigger_search_now = false;
+        let mut schedule_search_debounce = false;
         let mut lookup_phone = false;
         let mut jump_hit: Option<SearchHit> = None;
         let mut open_lightbox_global: Option<(String, String, String, String)> = None;
@@ -8539,22 +8598,39 @@ impl ZaloNativeApp {
                             .show(ui, |ui| {
                                 let te = ui.add(
                                     egui::TextEdit::singleline(&mut self.global_search_query)
+                                        .id(egui::Id::new("lvz_global_search_input"))
                                         .frame(false)
                                         .hint_text("Tìm hội thoại, tin nhắn, file, link trên toàn bộ lịch sử...")
                                         .interactive(self.lightbox.is_none())
                                         .desired_width((pill_w - 22.0).max(70.0)),
                                 );
-                                if te.changed()
-                                    || (te.has_focus()
-                                        && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+                                if self.global_search_focus_once {
+                                    self.global_search_focus_once = false;
+                                    te.request_focus();
+                                }
+                                if (te.has_focus() || te.lost_focus())
+                                    && ctx.input(|i| i.key_pressed(egui::Key::Enter))
                                 {
                                     trigger_search_input = true;
+                                    te.request_focus();
+                                } else if te.changed() {
+                                    let allow_empty = matches!(
+                                        self.global_search_scope,
+                                        GlobalSearchScope::Media
+                                            | GlobalSearchScope::Files
+                                            | GlobalSearchScope::Links
+                                    );
+                                    if self.global_search_query.trim().is_empty() && !allow_empty {
+                                        trigger_search_input = true;
+                                    } else {
+                                        schedule_search_debounce = true;
+                                    }
                                 }
                             });
                     },
                 );
                 if trigger_search_btn || trigger_search_input {
-                    trigger_search = true;
+                    trigger_search_now = true;
                 }
                 ui.add_space(8.0);
                 let prev_scope = self.global_search_scope;
@@ -8573,7 +8649,7 @@ impl ZaloNativeApp {
                     &t,
                 );
                 if self.global_search_scope != prev_scope {
-                    trigger_search = true;
+                    trigger_search_now = true;
                 }
                 ui.add_space(8.0);
                 let phone_cr = CornerRadius::same(if t.card_radius <= 4 { 4 } else { 12 });
@@ -8599,6 +8675,7 @@ impl ZaloNativeApp {
                                 .show(ui, |ui| {
                                     let pe = ui.add(
                                         egui::TextEdit::singleline(&mut self.phone_lookup_input)
+                                            .id(egui::Id::new("lvz_phone_lookup_input"))
                                             .frame(false)
                                             .hint_text("Ví dụ: 0912345678 hoặc +84...")
                                             .interactive(self.lightbox.is_none())
@@ -9032,7 +9109,9 @@ impl ZaloNativeApp {
                     });
             });
 
-        self.show_global_search = open;
+        if !open {
+            self.close_global_search();
+        }
         for u in queue_media {
             self.request_image_once(&u, false);
         }
@@ -9057,7 +9136,17 @@ impl ZaloNativeApp {
                 .collect();
             self.open_image_lightbox_scoped(&items, &conv_id, &msg_id, &thumb_u, &file_u);
         }
-        if trigger_search {
+        if open
+            && open_dm.is_none()
+            && open_conv_id.is_none()
+            && jump_hit.is_none()
+            && advance_search_debounce(
+                ctx,
+                &mut self.global_search_debounce_at,
+                trigger_search_now,
+                schedule_search_debounce,
+            )
+        {
             self.trigger_global_search();
         }
         if lookup_phone {
@@ -9069,7 +9158,7 @@ impl ZaloNativeApp {
             }
         }
         if let Some(u) = open_dm {
-            self.show_global_search = false;
+            self.close_global_search();
             let canon = canonical_conv_id(&u.uid, false);
             if !canon.is_empty() {
                 let _ = self.worker.tx.send(UiCommand::OpenDirectChatWithUser {
@@ -9081,11 +9170,11 @@ impl ZaloNativeApp {
             }
         }
         if let Some(cid) = open_conv_id {
-            self.show_global_search = false;
+            self.close_global_search();
             self.select_conversation(cid);
         }
         if let Some(hit) = jump_hit {
-            self.show_global_search = false;
+            self.close_global_search();
             if hit.msg.msg_id.is_empty() {
                 self.select_conversation(hit.conv_id);
             } else {
@@ -9124,6 +9213,7 @@ impl ZaloNativeApp {
                 ui.horizontal_wrapped(|ui| {
                     let se = ui.add(
                         egui::TextEdit::singleline(&mut mm.search_query)
+                            .id(egui::Id::new("lvz_map_search_input"))
                             .hint_text("Tìm địa điểm (Nominatim OSM)...")
                             .interactive(self.lightbox.is_none())
                             .desired_width((ui.available_width() - 230.0).clamp(110.0, 320.0)),
@@ -9444,6 +9534,7 @@ impl ZaloNativeApp {
                 ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut fm.filter)
+                        .id(egui::Id::new("lvz_forward_filter_input"))
                         .hint_text("Tìm hội thoại để chuyển tiếp...")
                         .interactive(self.lightbox.is_none())
                         .desired_width(ui.available_width()),
@@ -12036,6 +12127,7 @@ impl ZaloNativeApp {
             .show(ctx, |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut modal.filter)
+                        .id(egui::Id::new("lvz_ai_conv_filter_input"))
                         .hint_text("Tìm nhanh tên bạn bè / nhóm nhận...")
                         .desired_width(ui.available_width()),
                 );
@@ -13819,7 +13911,11 @@ impl ZaloNativeApp {
             if !blocking_modal
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
             {
-                self.show_global_search = !self.show_global_search;
+                if self.show_global_search {
+                    self.close_global_search();
+                } else {
+                    self.open_global_search();
+                }
             }
             if !self.any_modal_open()
                 && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
@@ -13827,7 +13923,7 @@ impl ZaloNativeApp {
                 if self.show_chat_search {
                     self.close_chat_search();
                 } else {
-                    self.show_chat_search = true;
+                    self.open_chat_search();
                 }
             }
             if !self.any_modal_open()
@@ -13883,7 +13979,7 @@ impl ZaloNativeApp {
             } else if self.group_call_modal.is_some() {
                 self.group_call_modal = None;
             } else if self.show_global_search {
-                self.show_global_search = false;
+                self.close_global_search();
             } else {
                 self.close_chat_search();
             }
@@ -13958,6 +14054,33 @@ impl eframe::App for ZaloNativeApp {
 
 fn modal_inner_max_size(ctx: &egui::Context, min_sz: Vec2) -> Vec2 {
     (ctx.screen_rect().size() - Vec2::new(36.0, 64.0)).max(min_sz)
+}
+
+fn advance_search_debounce(
+    ctx: &egui::Context,
+    debounce_at: &mut Option<Instant>,
+    trigger_now: bool,
+    schedule_debounce: bool,
+) -> bool {
+    if trigger_now {
+        *debounce_at = None;
+        return true;
+    }
+    let now = Instant::now();
+    if schedule_debounce {
+        let wait = Duration::from_millis(SEARCH_DEBOUNCE_MS);
+        *debounce_at = Some(now + wait);
+        ctx.request_repaint_after(wait + Duration::from_millis(20));
+        return false;
+    }
+    if let Some(due) = *debounce_at {
+        if now >= due {
+            *debounce_at = None;
+            return true;
+        }
+        ctx.request_repaint_after(due.saturating_duration_since(now) + Duration::from_millis(16));
+    }
+    false
 }
 
 fn default_pin_status_snapshot() -> PinStatusSnapshot {
@@ -15960,6 +16083,7 @@ fn render_conv_list_side_panel_with_ai(
                                         let edit_w = (pill_w - 22.0).max(56.0);
                                         ui.add(
                                             egui::TextEdit::singleline(search_query)
+                                                .id(egui::Id::new("lvz_sidebar_search_input"))
                                                 .frame(false)
                                                 .hint_text("Tìm hội thoại...")
                                                 .interactive(text_interactive)
@@ -20281,5 +20405,185 @@ mod tests {
         let texts = collect_painted_texts(last_out.as_ref().expect("overlay out"));
         assert!(texts.contains("Mở tệp"), "missing Mở tệp button: {texts}");
         assert!(texts.contains("Mở thư mục"), "missing Mở thư mục button: {texts}");
+    }
+
+    #[test]
+    fn search_inputs_keep_focus_across_loading_and_debounce() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        let (mut app, _ev_tx, mut cmd_rx) = ZaloNativeApp::new_for_test();
+        app.auth_phase = AuthPhase::Authenticated;
+        app.conversations.push(test_conv("u1", "1", false));
+        app.select_conversation("u1".to_string());
+        while cmd_rx.try_recv().is_ok() {}
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(980.0, 640.0));
+        let in_chat_id = egui::Id::new("lvz_in_chat_search_input");
+        let global_id = egui::Id::new("lvz_global_search_input");
+        let mut t = 0.05;
+
+        // 1. Opening in-chat search focuses the search input once.
+        app.open_chat_search();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                ..Default::default()
+            },
+            |ctx| app.render_app_frame(ctx),
+        );
+        t += 0.05;
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(in_chat_id),
+            "opening in-chat search must auto-focus input"
+        );
+
+        // 2. Typing 1 letter schedules debounce without firing immediate search or dropping focus.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events: vec![egui::Event::Text("a".to_string())],
+                ..Default::default()
+            },
+            |ctx| app.render_app_frame(ctx),
+        );
+        t += 0.05;
+        assert_eq!(app.chat_search_query, "a");
+        assert!(!app.chat_search_loading, "1st letter must be debounced");
+        assert!(app.chat_search_debounce_at.is_some());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(in_chat_id));
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            assert!(
+                !matches!(cmd, UiCommand::SearchInConversation { .. }),
+                "SearchInConversation must not fire before debounce expires: {cmd:?}"
+            );
+        }
+
+        // 3. When debounce expires, search starts (spinner visible) and focus stays on input.
+        app.chat_search_debounce_at = Some(Instant::now() - Duration::from_secs(1));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                ..Default::default()
+            },
+            |ctx| app.render_app_frame(ctx),
+        );
+        t += 0.05;
+        assert!(app.chat_search_loading);
+        assert!(app.chat_search_debounce_at.is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(in_chat_id));
+        let mut saw_in_chat = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let UiCommand::SearchInConversation { query, .. } = cmd {
+                assert_eq!(query, "a");
+                saw_in_chat = true;
+            }
+        }
+        assert!(saw_in_chat, "expected debounced SearchInConversation");
+
+        // 4. Typing while spinner is visible keeps focus and appends cleanly.
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events: vec![egui::Event::Text("b".to_string())],
+                ..Default::default()
+            },
+            |ctx| app.render_app_frame(ctx),
+        );
+        t += 0.05;
+        assert_eq!(app.chat_search_query, "ab");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(in_chat_id));
+
+        // 5. Rendering results (▼, ▲, 1/2 counter before input) preserves focus on next keystroke.
+        app.chat_search_loading = false;
+        app.chat_search_hits = vec![
+            test_msg("u1", "m1", "webchat", "abc hit 1", "", ""),
+            test_msg("u1", "m2", "webchat", "abc hit 2", "", ""),
+        ];
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                ..Default::default()
+            },
+            |ctx| app.render_app_frame(ctx),
+        );
+        t += 0.05;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events: vec![egui::Event::Text("c".to_string())],
+                ..Default::default()
+            },
+            |ctx| app.render_app_frame(ctx),
+        );
+        t += 0.05;
+        assert_eq!(app.chat_search_query, "abc");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(in_chat_id));
+
+        // 6. Global search modal auto-focuses, debounces 1st letter, and triggers immediately on Enter.
+        app.open_global_search();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                ..Default::default()
+            },
+            |ctx| app.render_app_frame(ctx),
+        );
+        t += 0.05;
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(global_id),
+            "opening global search must auto-focus input"
+        );
+
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events: vec![egui::Event::Text("h".to_string())],
+                ..Default::default()
+            },
+            |ctx| app.render_app_frame(ctx),
+        );
+        t += 0.05;
+        assert_eq!(app.global_search_query, "h");
+        assert!(!app.global_search_loading, "global search must debounce 1st letter");
+        assert!(app.global_search_debounce_at.is_some());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(global_id));
+
+        while cmd_rx.try_recv().is_ok() {}
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.render_app_frame(ctx),
+        );
+        assert!(app.global_search_loading, "Enter must trigger global search immediately");
+        assert!(app.global_search_debounce_at.is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(global_id));
+        let mut saw_global = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if let UiCommand::SearchGlobal { query, .. } = cmd {
+                assert_eq!(query, "h");
+                saw_global = true;
+            }
+        }
+        assert!(saw_global, "expected immediate SearchGlobal on Enter");
     }
 }
