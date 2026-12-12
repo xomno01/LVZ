@@ -1,6 +1,6 @@
 //! Verified Zalo 26.11.20.3672 cryptography and WebSocket binary framing.
 
-use crate::config::{API_TYPE, API_VERSION, PARAM_CIPHER_KEY, SIGNKEY_PREFIX, ws_enc};
+use crate::config::{API_VERSION, PARAM_CIPHER_KEY, SIGNKEY_PREFIX, ws_enc};
 use aes::{Aes128, Aes192, Aes256};
 use aes_gcm::{
     aead::{consts::U16, Aead, KeyInit, Payload},
@@ -96,6 +96,7 @@ pub fn random_hex(num_bytes: usize) -> String {
 
 #[derive(Debug, Clone)]
 pub struct ParamsEncryptor {
+    pub api_type: u32,
     pub zcid: String,
     pub zcid_ext: String,
     pub enc_ver: String,
@@ -103,9 +104,13 @@ pub struct ParamsEncryptor {
 }
 
 impl ParamsEncryptor {
-    pub fn new(imei: &str, first_launch_time_ms: i64) -> Result<Self, String> {
+    pub fn new_with_type(
+        api_type: u32,
+        imei: &str,
+        first_launch_time_ms: i64,
+    ) -> Result<Self, String> {
         let zcid_ext = random_hex(6);
-        Self::with_zcid_ext(API_TYPE, imei, first_launch_time_ms, &zcid_ext)
+        Self::with_zcid_ext(api_type, imei, first_launch_time_ms, &zcid_ext)
     }
 
     pub fn with_zcid_ext(
@@ -136,6 +141,7 @@ impl ParamsEncryptor {
         enk.extend(zcid_odd[..12].iter());
 
         Ok(Self {
+            api_type,
             zcid,
             zcid_ext: zcid_ext.to_string(),
             enc_ver: "v2".to_string(),
@@ -158,7 +164,7 @@ impl ParamsEncryptor {
         map.insert("zcid_ext".to_string(), self.zcid_ext.clone());
         map.insert("enc_ver".to_string(), self.enc_ver.clone());
         map.insert("params".to_string(), enc_b64);
-        map.insert("type".to_string(), API_TYPE.to_string());
+        map.insert("type".to_string(), self.api_type.to_string());
         map.insert("client_version".to_string(), API_VERSION.to_string());
 
         let signkey = get_sign_key(api_name, &map);
@@ -388,6 +394,16 @@ mod tests {
         let ct_b64 = B64.encode(ct);
         let recovered = enc.decrypt_resp(&ct_b64).expect("decrypt_resp");
         assert_eq!(recovered, fake_resp_json);
+
+        let pc_enc =
+            ParamsEncryptor::with_zcid_ext(24, "test-imei-1234", 1_700_000_000_000, "abc123")
+                .expect("PC ParamsEncryptor init");
+        let pc_signed = pc_enc
+            .build_signed_params("reqqr", payload)
+            .expect("pc build_signed_params");
+        assert_eq!(pc_signed.get("type").map(String::as_str), Some("24"));
+        assert_ne!(pc_enc.zcid, enc.zcid);
+        assert_ne!(pc_signed.get("signkey"), signed.get("signkey"));
     }
 
     #[test]

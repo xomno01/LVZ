@@ -10,7 +10,7 @@ use crate::map_view::{
 use crate::models::{
     AiAddonAssetInfo, AiAddonSettings, AiChatMode, AiFileAction, AiMessageRecord, AiModelItem,
     AppEvent, AuthPhase, ChatMessage, ConvMediaKind, Conversation, GlobalSearchScope,
-    GroupMemberItem, NotificationCategory, NotificationSettings, PhoneLookupUser,
+    GroupMemberItem, LoginClientMode, NotificationCategory, NotificationSettings, PhoneLookupUser,
     PinStatusSnapshot, PlaceHit, SearchHit, StickerItem, UiCommand, WsStatus, AI_CONV_ID,
 };
 use crate::pin_lock::{
@@ -54,6 +54,35 @@ fn now_wall_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn render_login_mode_pills(
+    ui: &mut egui::Ui,
+    current: LoginClientMode,
+    enabled: bool,
+    t: &ThemeSpec,
+) -> Option<LoginClientMode> {
+    let mut picked: Option<LoginClientMode> = None;
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
+            for mode in [LoginClientMode::Web, LoginClientMode::DesktopApp] {
+                if paint_pill_button(
+                    ui,
+                    mode.label(),
+                    current == mode,
+                    CornerRadius::same(9),
+                    t,
+                )
+                .clicked()
+                    && current != mode
+                {
+                    picked = Some(mode);
+                }
+            }
+        });
+    });
+    picked
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1123,6 +1152,8 @@ pub struct ZaloNativeApp {
     last_user_activity: Instant,
     pin_auto_lock_sent: bool,
     pin_cooldown_synced_at: Instant,
+    login_mode: LoginClientMode,
+    pending_login_mode_switch: Option<LoginClientMode>,
 
     ram: RamStats,
     last_ram_sample: Instant,
@@ -1353,6 +1384,8 @@ impl ZaloNativeApp {
             last_user_activity: Instant::now(),
             pin_auto_lock_sent: false,
             pin_cooldown_synced_at: Instant::now(),
+            login_mode: LoginClientMode::load_saved(),
+            pending_login_mode_switch: None,
             ram: sample_current_process_ram(),
             last_ram_sample: Instant::now(),
         };
@@ -1571,6 +1604,8 @@ impl ZaloNativeApp {
             last_user_activity: Instant::now(),
             pin_auto_lock_sent: false,
             pin_cooldown_synced_at: Instant::now(),
+            login_mode: LoginClientMode::Web,
+            pending_login_mode_switch: None,
             ram: RamStats {
                 private_mb: 48.0,
                 working_set_mb: 64.0,
@@ -1868,6 +1903,7 @@ impl ZaloNativeApp {
         self.conv_pin_unlock_input.clear();
         self.conv_pin_unlock_error = None;
         self.conv_pin_forgot_confirm = false;
+        self.pending_login_mode_switch = None;
         ctx.memory_mut(|m| m.close_popup());
     }
 
@@ -3459,6 +3495,10 @@ impl ZaloNativeApp {
                     self.conv_pin_qr_recovery_id = None;
                     self.conv_pin_modal = None;
                 }
+                AppEvent::LoginClientModeChanged(mode) => {
+                    self.login_mode = mode;
+                    self.pending_login_mode_switch = None;
+                }
                 AppEvent::WsStatusChanged(st) => {
                     self.ws_status = st;
                 }
@@ -3559,6 +3599,7 @@ impl ZaloNativeApp {
                     self.conv_pin_unlock_error = None;
                     self.conv_pin_forgot_confirm = false;
                     self.conv_pin_qr_recovery_id = None;
+                    self.pending_login_mode_switch = None;
                 }
             }
         }
@@ -4336,7 +4377,53 @@ impl ZaloNativeApp {
                                         .size(11.5)
                                         .color(t.text_muted),
                                 );
-                                ui.add_space(16.0);
+                                ui.add_space(10.0);
+                                let can_switch_mode = !matches!(
+                                    self.auth_phase,
+                                    AuthPhase::ScannedWaitingConfirm { .. }
+                                );
+                                Frame::new()
+                                    .fill(t.input_bg)
+                                    .stroke(Stroke::new(1.0_f32, t.border))
+                                    .corner_radius(CornerRadius::same(11))
+                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_width(276.0);
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(
+                                                RichText::new("Kiểu đăng nhập:")
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(t.text_muted),
+                                            );
+                                            ui.add_space(4.0);
+                                            if let Some(next_mode) = render_login_mode_pills(
+                                                ui,
+                                                self.login_mode,
+                                                can_switch_mode,
+                                                &t,
+                                            ) {
+                                                self.login_mode = next_mode;
+                                                self.qr_texture = None;
+                                                let _ = self.worker.tx.send(
+                                                    UiCommand::SetLoginClientMode {
+                                                        mode: next_mode,
+                                                        relogin: false,
+                                                    },
+                                                );
+                                            }
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(self.login_mode.hint())
+                                                        .size(10.5)
+                                                        .color(t.text_muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                    });
+                                ui.add_space(12.0);
 
                                 match &self.auth_phase {
                                     AuthPhase::Initializing | AuthPhase::RequestingQr => {
@@ -11593,170 +11680,296 @@ impl ZaloNativeApp {
         );
         let mut launch_target: Option<Option<String>> = None;
         let mut refresh_profiles = false;
+        let mut set_mode_cmd: Option<(LoginClientMode, bool)> = None;
+        let mut close_modal = false;
 
         let max_sz = modal_inner_max_size(ctx, Vec2::new(260.0, 180.0));
-        let def_w = 370.0_f32.min(max_sz.x);
+        let def_w = 390.0_f32.min(max_sz.x);
+        let def_h = 440.0_f32.min((max_sz.y - 20.0).max(200.0));
 
         egui::Window::new("Nhiều tài khoản LVZ (Multi-Account)")
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
-            .default_width(def_w)
+            .default_size(Vec2::new(def_w, def_h))
             .max_size(max_sz)
+            .constrain_to(ctx.screen_rect())
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "Profile hiện tại: [{}] {}",
-                            current_label,
-                            if self.logged_name.is_empty() {
-                                "(chưa đăng nhập)".to_string()
-                            } else {
-                                format!("— {}", self.logged_name)
-                            }
-                        ))
-                        .strong(),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("Mỗi profile có SQLite & session riêng (~47 MB RAM/cửa sổ), chạy song song không đụng nhau.")
-                            .size(11.5)
-                            .color(t.text_muted),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(10.0);
-
-                let cta_w = ui.available_width().clamp(200.0, 340.0);
-                if paint_gradient_cta_button(
-                    ui,
-                    &format!("+ Mở cửa sổ tài khoản mới ({next_auto})"),
-                    Vec2::new(cta_w, 34.0),
-                    CornerRadius::same(12),
-                    &t,
-                )
-                .clicked()
-                {
-                    let debounced = self
-                        .last_quick_launch
-                        .is_some_and(|ts| ts.elapsed() < Duration::from_millis(1500));
-                    if debounced {
-                        self.account_launch_error = Some(
-                            "Đang mở cửa sổ tài khoản mới, vui lòng đợi giây lát...".to_string(),
-                        );
-                    } else {
-                        self.last_quick_launch = Some(Instant::now());
-                        launch_target = Some(Some(next_auto.clone()));
-                    }
-                }
-
-                ui.add_space(10.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Hoặc tên profile:");
-                    let te = ui.add(
-                        egui::TextEdit::singleline(&mut self.new_profile_input)
-                            .interactive(self.lightbox.is_none())
-                            .desired_width(150.0)
-                            .hint_text("vd: acc2, work, shop"),
-                    );
-                    let submit_custom = ui.button("Mở").clicked()
-                        || (te.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)));
-                    if submit_custom {
-                        match validate_new_profile_input(
-                            &self.new_profile_input,
-                            self.active_profile.as_deref(),
-                        ) {
-                            Ok(clean) => {
-                                self.account_launch_error = None;
-                                launch_target = Some(Some(clean));
-                            }
-                            Err(msg) => {
-                                self.account_launch_error = Some(msg);
-                            }
-                        }
-                    }
-                });
-
-                ui.add_space(10.0);
-                ui.separator();
-                let _ = render_right_action_row(
-                    ui,
-                    22.0,
-                    |ui| {
-                        if ui.small_button("Làm mới").clicked() {
-                            refresh_profiles = true;
-                        }
-                    },
-                    |ui| {
+                ScrollArea::vertical()
+                    .id_salt("lvz-accounts-modal-scroll")
+                    .max_height((def_h - 16.0).max(160.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new("Các profile đã có trên máy:")
-                                    .strong()
-                                    .size(12.5),
+                                RichText::new(format!(
+                                    "Profile hiện tại: [{}] • {} {}",
+                                    current_label,
+                                    self.login_mode.short_label(),
+                                    if self.logged_name.is_empty() {
+                                        "(chưa đăng nhập)".to_string()
+                                    } else {
+                                        format!("— {}", self.logged_name)
+                                    }
+                                ))
+                                .strong(),
                             )
-                            .truncate(),
+                            .wrap(),
                         );
-                    },
-                );
-                ui.add_space(4.0);
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Mỗi profile có SQLite, session & kiểu đăng nhập riêng (~47 MB RAM/cửa sổ), chạy song song không đụng nhau.")
+                                    .size(11.5)
+                                    .color(t.text_muted),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
 
-                let default_launching = self
-                    .recently_launched_profiles
-                    .get("default")
-                    .is_some_and(|ts| ts.elapsed() < Duration::from_secs(5));
-                let _ = render_right_action_row(
-                    ui,
-                    22.0,
-                    |ui| {
-                        if self.active_profile.is_none() {
-                            ui.label(RichText::new("Đang mở").size(11.5).color(t.online_dot));
-                        } else if default_launching {
-                            ui.label(RichText::new("Đang mở...").size(11.5).color(t.text_muted));
-                        } else if ui.small_button("Mở").clicked() {
-                            launch_target = Some(None);
-                        }
-                    },
-                    |ui| {
-                        ui.add(egui::Label::new("• default (tài khoản chính)").truncate());
-                    },
-                );
+                        Frame::new()
+                            .fill(t.input_bg)
+                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .corner_radius(CornerRadius::same(11))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Kiểu đăng nhập của profile này:")
+                                        .size(12.0)
+                                        .strong()
+                                        .color(t.text_primary),
+                                );
+                                ui.add_space(5.0);
+                                let can_switch = !matches!(
+                                    self.auth_phase,
+                                    AuthPhase::ScannedWaitingConfirm { .. }
+                                );
+                                if let Some(target_mode) =
+                                    render_login_mode_pills(ui, self.login_mode, can_switch, &t)
+                                {
+                                    if self.auth_phase == AuthPhase::Authenticated {
+                                        self.pending_login_mode_switch = Some(target_mode);
+                                    } else {
+                                        self.pending_login_mode_switch = None;
+                                        self.login_mode = target_mode;
+                                        self.qr_texture = None;
+                                        set_mode_cmd = Some((target_mode, false));
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(self.login_mode.hint())
+                                            .size(11.0)
+                                            .color(t.text_muted),
+                                    )
+                                    .wrap(),
+                                );
 
-                for p in &saved_profiles {
-                    let key = p.to_ascii_lowercase();
-                    let is_current = current_label.eq_ignore_ascii_case(p);
-                    let is_launching = self
-                        .recently_launched_profiles
-                        .get(&key)
-                        .is_some_and(|ts| ts.elapsed() < Duration::from_secs(5));
-                    let _ = render_right_action_row(
-                        ui,
-                        22.0,
-                        |ui| {
-                            if is_current {
-                                ui.label(RichText::new("Đang mở").size(11.5).color(t.online_dot));
-                            } else if is_launching {
-                                ui.label(RichText::new("Đang mở...").size(11.5).color(t.text_muted));
-                            } else if ui.small_button("Mở").clicked() {
-                                launch_target = Some(Some(p.clone()));
+                                if let Some(target_mode) = self.pending_login_mode_switch {
+                                    ui.add_space(6.0);
+                                    Frame::new()
+                                        .fill(t.card_bg)
+                                        .stroke(Stroke::new(1.0_f32, t.warn_fg))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "Đổi sang {} sẽ giữ nguyên 100% tin nhắn & dữ liệu cục bộ, chỉ cần quét lại mã QR 1 lần cho phiên mới.",
+                                                        target_mode.label()
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(t.text_primary),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(6.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                if paint_pill_button(
+                                                    ui,
+                                                    "Đổi & quét QR lại",
+                                                    true,
+                                                    CornerRadius::same(8),
+                                                    &t,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.pending_login_mode_switch = None;
+                                                    self.qr_texture = None;
+                                                    close_modal = true;
+                                                    set_mode_cmd = Some((target_mode, true));
+                                                }
+                                                if paint_pill_button(
+                                                    ui,
+                                                    "Hủy",
+                                                    false,
+                                                    CornerRadius::same(8),
+                                                    &t,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.pending_login_mode_switch = None;
+                                                }
+                                            });
+                                        });
+                                }
+                            });
+
+                        ui.add_space(10.0);
+
+                        let cta_w = ui.available_width().clamp(200.0, 350.0);
+                        if paint_gradient_cta_button(
+                            ui,
+                            &format!("+ Mở cửa sổ tài khoản mới ({next_auto})"),
+                            Vec2::new(cta_w, 34.0),
+                            CornerRadius::same(12),
+                            &t,
+                        )
+                        .clicked()
+                        {
+                            let debounced = self
+                                .last_quick_launch
+                                .is_some_and(|ts| ts.elapsed() < Duration::from_millis(1500));
+                            if debounced {
+                                self.account_launch_error = Some(
+                                    "Đang mở cửa sổ tài khoản mới, vui lòng đợi giây lát...".to_string(),
+                                );
+                            } else {
+                                self.last_quick_launch = Some(Instant::now());
+                                launch_target = Some(Some(next_auto.clone()));
                             }
-                        },
-                        |ui| {
-                            ui.add(egui::Label::new(format!("• {p}")).truncate());
-                        },
-                    );
-                }
+                        }
 
-                if let Some(err) = &self.account_launch_error {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(err).size(11.5).color(t.error_fg));
-                }
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Hoặc tên profile:");
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut self.new_profile_input)
+                                    .interactive(self.lightbox.is_none())
+                                    .desired_width(150.0)
+                                    .hint_text("vd: acc2, work, shop"),
+                            );
+                            let submit_custom = ui.button("Mở").clicked()
+                                || (te.has_focus()
+                                    && ctx.input(|i| i.key_pressed(egui::Key::Enter)));
+                            if submit_custom {
+                                match validate_new_profile_input(
+                                    &self.new_profile_input,
+                                    self.active_profile.as_deref(),
+                                ) {
+                                    Ok(clean) => {
+                                        self.account_launch_error = None;
+                                        launch_target = Some(Some(clean));
+                                    }
+                                    Err(msg) => {
+                                        self.account_launch_error = Some(msg);
+                                    }
+                                }
+                            }
+                        });
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        let _ = render_right_action_row(
+                            ui,
+                            22.0,
+                            |ui| {
+                                if ui.small_button("Làm mới").clicked() {
+                                    refresh_profiles = true;
+                                }
+                            },
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new("Các profile đã có trên máy:")
+                                            .strong()
+                                            .size(12.5),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        ui.add_space(4.0);
+
+                        let default_launching = self
+                            .recently_launched_profiles
+                            .get("default")
+                            .is_some_and(|ts| ts.elapsed() < Duration::from_secs(5));
+                        let _ = render_right_action_row(
+                            ui,
+                            22.0,
+                            |ui| {
+                                if self.active_profile.is_none() {
+                                    ui.label(
+                                        RichText::new("Đang mở").size(11.5).color(t.online_dot),
+                                    );
+                                } else if default_launching {
+                                    ui.label(
+                                        RichText::new("Đang mở...").size(11.5).color(t.text_muted),
+                                    );
+                                } else if ui.small_button("Mở").clicked() {
+                                    launch_target = Some(None);
+                                }
+                            },
+                            |ui| {
+                                ui.add(egui::Label::new("• default (tài khoản chính)").truncate());
+                            },
+                        );
+
+                        for p in &saved_profiles {
+                            let key = p.to_ascii_lowercase();
+                            let is_current = current_label.eq_ignore_ascii_case(p);
+                            let is_launching = self
+                                .recently_launched_profiles
+                                .get(&key)
+                                .is_some_and(|ts| ts.elapsed() < Duration::from_secs(5));
+                            let _ = render_right_action_row(
+                                ui,
+                                22.0,
+                                |ui| {
+                                    if is_current {
+                                        ui.label(
+                                            RichText::new("Đang mở").size(11.5).color(t.online_dot),
+                                        );
+                                    } else if is_launching {
+                                        ui.label(
+                                            RichText::new("Đang mở...")
+                                                .size(11.5)
+                                                .color(t.text_muted),
+                                        );
+                                    } else if ui.small_button("Mở").clicked() {
+                                        launch_target = Some(Some(p.clone()));
+                                    }
+                                },
+                                |ui| {
+                                    ui.add(egui::Label::new(format!("• {p}")).truncate());
+                                },
+                            );
+                        }
+
+                        if let Some(err) = &self.account_launch_error {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(err).size(11.5).color(t.error_fg));
+                        }
+                    });
             });
 
+        if close_modal {
+            open = false;
+        }
+        if !open {
+            self.pending_login_mode_switch = None;
+        }
         self.show_accounts_modal = open;
+        if let Some((mode, relogin)) = set_mode_cmd {
+            let _ = self
+                .worker
+                .tx
+                .send(UiCommand::SetLoginClientMode { mode, relogin });
+        }
         if refresh_profiles {
             self.refresh_accounts_modal_cache();
         }
@@ -23428,5 +23641,79 @@ mod tests {
         app.drain_events(&ctx);
         assert!(!app.has_conv_pin(&c0));
         assert!(app.has_conv_pin(&c1));
+    }
+
+    #[test]
+    fn login_mode_selector_renders_on_login_and_accounts_modal_and_dispatches_commands() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        let (mut app, ev_tx, _cmd_rx) = ZaloNativeApp::new_for_test();
+        assert_eq!(app.login_mode, LoginClientMode::Web);
+
+        // 1. Login screen shows Zalo Web (30) & Zalo PC App (24) cleanly across viewports
+        for (w, h) in [(640.0_f32, 480.0_f32), (1280.0_f32, 800.0_f32)] {
+            let lctx = egui::Context::default();
+            install_system_fonts(&lctx, false, false);
+            let mut lout = None;
+            for frame in 0..2 {
+                lout = Some(lctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                        time: Some(frame as f64 * 0.05),
+                        ..Default::default()
+                    },
+                    |ctx| app.render_login_screen(ctx),
+                ));
+            }
+            let texts = collect_painted_texts(lout.as_ref().expect("login screen out"));
+            assert!(texts.contains("Zalo Web (30)"));
+            assert!(texts.contains("Zalo PC App (24)"));
+        }
+
+        // 2. Accounts modal renders cleanly inside 640x480 & 1280x800 (both normal & pending confirmation)
+        app.auth_phase = AuthPhase::Authenticated;
+        app.show_accounts_modal = true;
+        for pending in [None, Some(LoginClientMode::DesktopApp)] {
+            app.pending_login_mode_switch = pending;
+            for (w, h) in [(640.0_f32, 480.0_f32), (1280.0_f32, 800.0_f32)] {
+                let mctx = egui::Context::default();
+                install_system_fonts(&mctx, false, false);
+                let mut mout = None;
+                for frame in 0..3 {
+                    mout = Some(mctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                            time: Some(frame as f64 * 0.05),
+                            ..Default::default()
+                        },
+                        |ctx| app.render_accounts_modal(ctx),
+                    ));
+                }
+                let win_id = egui::Id::new("Nhiều tài khoản LVZ (Multi-Account)");
+                let rect = mctx
+                    .memory(|m| m.area_rect(win_id))
+                    .expect("accounts modal rect");
+                assert!(
+                    rect.left() >= -1.0
+                        && rect.right() <= w + 1.0
+                        && rect.top() >= -1.0
+                        && rect.bottom() <= h + 1.0,
+                    "Accounts modal exceeded {w}x{h}: {rect:?}"
+                );
+                let texts = collect_painted_texts(mout.as_ref().expect("accounts modal out"));
+                assert!(texts.contains("Zalo Web (30)"));
+                assert!(texts.contains("Zalo PC App (24)"));
+                if pending.is_some() {
+                    assert!(texts.contains("Đổi & quét QR lại"));
+                }
+            }
+        }
+
+        // 3. AppEvent::LoginClientModeChanged updates mode and clears pending switch confirmation
+        app.pending_login_mode_switch = Some(LoginClientMode::DesktopApp);
+        let _ = ev_tx.send(AppEvent::LoginClientModeChanged(LoginClientMode::DesktopApp));
+        app.drain_events(&ctx);
+        assert_eq!(app.login_mode, LoginClientMode::DesktopApp);
+        assert_eq!(app.pending_login_mode_switch, None);
     }
 }

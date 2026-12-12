@@ -4,7 +4,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+pub use crate::config::LoginClientMode;
 pub use crate::pin_lock::PinStatusSnapshot;
+
+fn default_session_api_type() -> u32 {
+    crate::config::API_TYPE
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfo {
@@ -19,9 +24,19 @@ pub struct SessionInfo {
     pub zpw_enk: String,
     pub zpw_ws: Vec<String>,
     pub service_map: HashMap<String, Vec<String>>,
+    #[serde(default = "default_session_api_type")]
+    pub api_type: u32,
 }
 
 impl SessionInfo {
+    pub fn api_type(&self) -> u32 {
+        if self.api_type == 0 {
+            crate::config::API_TYPE
+        } else {
+            self.api_type
+        }
+    }
+
     pub fn domain_for(&self, key: &str, fallback: &str) -> String {
         self.service_map
             .get(key)
@@ -686,6 +701,10 @@ pub enum UiCommand {
         conv_id: String,
     },
     CancelForgotPinQrRecovery,
+    SetLoginClientMode {
+        mode: LoginClientMode,
+        relogin: bool,
+    },
     Shutdown,
     Logout,
 }
@@ -943,6 +962,7 @@ pub enum AppEvent {
     ConvPinQrRecovered {
         conv_id: String,
     },
+    LoginClientModeChanged(LoginClientMode),
     WsStatusChanged(WsStatus),
     LoggedOut,
 }

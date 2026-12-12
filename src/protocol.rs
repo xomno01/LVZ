@@ -21,7 +21,7 @@ use crate::call_bridge::{
 };
 use crate::config::{
     ws_cmd::{self, NONE_IDS_QUEUES},
-    ws_sub, API_TYPE, API_VERSION, AUTH_DOMAIN, DEFAULT_CHAT_DOMAIN, DEFAULT_CONVERSATION_DOMAIN,
+    ws_sub, API_VERSION, AUTH_DOMAIN, DEFAULT_CHAT_DOMAIN, DEFAULT_CONVERSATION_DOMAIN,
     DEFAULT_FILE_DOMAIN, DEFAULT_FRIEND_DOMAIN, DEFAULT_GROUP_CLOUD_DOMAIN, DEFAULT_GROUP_DOMAIN,
     DEFAULT_LABEL_DOMAIN, DEFAULT_MEDIA_STORE_DOMAIN, DEFAULT_MEDIA_STORE_SEND2ME_DOMAIN,
     DEFAULT_PROFILE_DOMAIN, DEFAULT_REACTION_DOMAIN, DEFAULT_STICKER_DOMAIN,
@@ -38,8 +38,9 @@ use crate::mobile_sync::{
 };
 use crate::models::{
     AiAddonAssetInfo, AiAddonSettings, AiChatMode, AiFileAction, AiMessageRecord, AppEvent,
-    AuthPhase, ChatMessage, ConvMediaKind, Conversation, GroupMemberItem, NotificationCategory,
-    PhoneLookupUser, PinStatusSnapshot, QrData, SessionInfo, StickerItem, UiCommand, WsStatus,
+    AuthPhase, ChatMessage, ConvMediaKind, Conversation, GroupMemberItem, LoginClientMode,
+    NotificationCategory, PhoneLookupUser, PinStatusSnapshot, QrData, SessionInfo, StickerItem,
+    UiCommand, WsStatus,
 };
 use crate::pin_lock::{
     format_timeout_label, preset_index_for_secs, protect_pin_record_b64, remaining_cooldown_secs,
@@ -110,19 +111,19 @@ pub fn normalize_ts_ms(raw: i64) -> i64 {
     }
 }
 
-pub fn build_ws_url(base_ws: &str, ts_ms: i64) -> String {
+pub fn build_ws_url_with_type(base_ws: &str, ts_ms: i64, api_type: u32) -> String {
     if let Ok(mut u) = url::Url::parse(base_ws) {
         if u.path().is_empty() {
             u.set_path("/");
         }
         u.query_pairs_mut()
             .append_pair("zpw_ver", &API_VERSION.to_string())
-            .append_pair("zpw_type", &API_TYPE.to_string())
+            .append_pair("zpw_type", &api_type.to_string())
             .append_pair("t", &ts_ms.to_string());
         return u.to_string();
     }
     let sep = if base_ws.contains('?') { "&" } else { "?" };
-    format!("{base_ws}{sep}zpw_ver={API_VERSION}&zpw_type={API_TYPE}&t={ts_ms}")
+    format!("{base_ws}{sep}zpw_ver={API_VERSION}&zpw_type={api_type}&t={ts_ms}")
 }
 
 /// Pure-Rust RFC 7578 `multipart/form-data` builder (zero external multipart crate needed).
@@ -1758,6 +1759,7 @@ struct WorkerCtx {
     pin_recovery_expected_uid: String,
     conv_pin_recovery_target: Option<String>,
     pin_locked: Arc<AtomicBool>,
+    login_mode: LoginClientMode,
 }
 
 struct AtomicResetGuard(Arc<AtomicBool>);
@@ -2276,7 +2278,7 @@ async fn attempt_saved_session_login(
         .and_then(|st| st.load_conversations().ok())
         .unwrap_or_default();
 
-    match fetch_login_info(&ctx.http, &ctx.imei, sek).await {
+    match fetch_login_info(&ctx.http, &ctx.imei, sek, ctx.login_mode.api_type()).await {
         Ok(mut session) => {
             if let Ok(st) = ctx.storage.lock() {
                 if let Some(saved_name) = st.get_kv("display_name").filter(|s| !s.is_empty()) {
@@ -2874,6 +2876,80 @@ fn verify_and_apply_qr_recovery_session(ctx: &mut WorkerCtx, session: &SessionIn
     }
 }
 
+fn prepare_login_mode_relogin_state(ctx: &mut WorkerCtx, mode: LoginClientMode) {
+    ctx.login_mode = mode;
+    ctx.session_epoch.fetch_add(1, Ordering::AcqRel);
+    ctx.session = None;
+    ctx.in_offline_retry = false;
+    if let Ok(mut active) = ctx.active_conv_id.lock() {
+        *active = None;
+    }
+    if let Ok(st) = ctx.storage.lock() {
+        let _ = st.set_kv("zpw_sek", "");
+    }
+    ctx.emit(AppEvent::CallStatusChanged {
+        available: ctx.call_bridge.is_available(),
+        in_call: false,
+        summary: String::new(),
+    });
+    ctx.emit(AppEvent::WsStatusChanged(WsStatus::Disconnected));
+    ctx.emit(AppEvent::MobileSyncProgress {
+        active: false,
+        message: String::new(),
+    });
+    ctx.emit(AppEvent::LoginClientModeChanged(mode));
+    ctx.emit(AppEvent::ToastNotice {
+        message: format!(
+            "Đã chuyển sang chế độ {} — vui lòng quét lại mã QR (100% tin nhắn & dữ liệu được giữ nguyên).",
+            mode.label()
+        ),
+        is_error: false,
+    });
+}
+
+async fn handle_set_login_client_mode(
+    ctx: &mut WorkerCtx,
+    internal_tx: &mpsc::UnboundedSender<InternalMsg>,
+    mode: LoginClientMode,
+    relogin: bool,
+) {
+    mode.save();
+    let changed = ctx.login_mode != mode;
+    ctx.login_mode = mode;
+    ctx.log(format!(
+        "[AUTH] Login mode set to {} (zpw_type={})",
+        mode.label(),
+        mode.api_type()
+    ));
+
+    if ctx.is_pin_locked() || ctx.pin_recovery_qr_pending {
+        ctx.emit(AppEvent::LoginClientModeChanged(mode));
+        return;
+    }
+
+    if ctx.session.is_some() {
+        if relogin && changed {
+            handle_end_call(ctx, internal_tx, true).await;
+            ctx.active_call.clear();
+            ctx.cancel_qr();
+            ctx.cancel_ws();
+            ctx.cancel_active_mobile_sync_flag();
+            ctx.call_bridge.shutdown_async().await;
+            prepare_login_mode_relogin_state(ctx, mode);
+            start_qr_flow(ctx, internal_tx).await;
+        } else {
+            ctx.emit(AppEvent::LoginClientModeChanged(mode));
+        }
+    } else {
+        ctx.emit(AppEvent::LoginClientModeChanged(mode));
+        if changed || ctx.qr_cancel.is_some() {
+            ctx.in_offline_retry = false;
+            ctx.cancel_qr();
+            start_qr_flow(ctx, internal_tx).await;
+        }
+    }
+}
+
 async fn worker_main(
     mut cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
@@ -2994,8 +3070,10 @@ async fn worker_main(
         pin_recovery_expected_uid: String::new(),
         conv_pin_recovery_target: None,
         pin_locked,
+        login_mode: LoginClientMode::load_saved(),
     };
 
+    ctx.emit(AppEvent::LoginClientModeChanged(ctx.login_mode));
     ctx.emit(AppEvent::PinStateChanged(boot_pin_snapshot));
     if ctx.pin_corrupt_locked {
         ctx.log("[PIN] Fail-closed: corrupt/tampered DPAPI PIN record detected on boot");
@@ -3012,8 +3090,10 @@ async fn worker_main(
     });
 
     ctx.log(format!(
-        "[BOOT] LVZ initialized (imei={}, call_available={})",
+        "[BOOT] LVZ initialized (imei={}, login_mode={} type={}, call_available={})",
         ctx.imei,
+        ctx.login_mode.id(),
+        ctx.login_mode.api_type(),
         ctx.call_bridge.is_available()
     ));
     ctx.emit(AppEvent::CallStatusChanged {
@@ -3805,6 +3885,9 @@ async fn worker_main(
                     UiCommand::CancelForgotPinQrRecovery => {
                         handle_cancel_forgot_pin_qr_recovery(&mut ctx);
                     }
+                    UiCommand::SetLoginClientMode { mode, relogin } => {
+                        handle_set_login_client_mode(&mut ctx, &internal_tx, mode, relogin).await;
+                    }
                     UiCommand::Shutdown => {
                         handle_end_call(&mut ctx, &internal_tx, true).await;
                         ctx.active_call.clear();
@@ -3901,7 +3984,7 @@ async fn worker_main(
                     InternalMsg::QrConfirmed { zpw_sek, .. } => {
                         ctx.in_offline_retry = false;
                         ctx.log("[QR] Confirmed on mobile, calling getLoginInfo...");
-                        match fetch_login_info(&ctx.http, &ctx.imei, &zpw_sek).await {
+                        match fetch_login_info(&ctx.http, &ctx.imei, &zpw_sek, ctx.login_mode.api_type()).await {
                             Ok(session) => {
                                 if ctx.pin_recovery_qr_pending {
                                     if verify_and_apply_qr_recovery_session(&mut ctx, &session) {
@@ -6021,7 +6104,7 @@ async fn send_voicecall_http_once(
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
         .query(&[
             ("zpw_ver", API_VERSION.to_string()),
-            ("zpw_type", API_TYPE.to_string()),
+            ("zpw_type", session.api_type().to_string()),
             ("params", enc.to_string()),
         ])
         .timeout(Duration::from_secs(15))
@@ -6922,9 +7005,13 @@ async fn start_qr_flow(ctx: &mut WorkerCtx, internal_tx: &mpsc::UnboundedSender<
     ctx.cancel_qr();
     ctx.rebuild_zalo_http();
     ctx.emit(AppEvent::AuthPhaseChanged(AuthPhase::RequestingQr));
-    ctx.log("[QR] Requesting https://wpa.chat.zalo.me/api/login/reqqr ...");
+    let api_type = ctx.login_mode.api_type();
+    ctx.log(format!(
+        "[QR] Requesting https://wpa.chat.zalo.me/api/login/reqqr (mode={}, zpw_type={api_type}) ...",
+        ctx.login_mode.id()
+    ));
 
-    let qr = match request_qr(&ctx.http, &ctx.imei).await {
+    let qr = match request_qr(&ctx.http, &ctx.imei, api_type).await {
         Ok(qr) => {
             ctx.log(format!(
                 "[QR] Received QR payload: has_b64={}, has_cnt={}, timeout={}s, retry={}",
@@ -7184,8 +7271,12 @@ fn parse_qr_data(d: &Value) -> QrData {
     }
 }
 
-async fn request_qr(http: &reqwest::Client, imei: &str) -> Result<QrData, String> {
-    let enc = ParamsEncryptor::new(imei, now_ms())?;
+async fn request_qr(
+    http: &reqwest::Client,
+    imei: &str,
+    api_type: u32,
+) -> Result<QrData, String> {
+    let enc = ParamsEncryptor::new_with_type(api_type, imei, now_ms())?;
     let payload = json!({
         "language": "vi",
         "client_time": now_secs(),
@@ -7289,8 +7380,9 @@ async fn fetch_login_info(
     http: &reqwest::Client,
     imei: &str,
     zpw_sek: &str,
+    api_type: u32,
 ) -> Result<SessionInfo, LoginError> {
-    let enc = ParamsEncryptor::new(imei, now_ms()).map_err(LoginError::Transient)?;
+    let enc = ParamsEncryptor::new_with_type(api_type, imei, now_ms()).map_err(LoginError::Transient)?;
     let payload = json!({
         "imei": imei,
         "computer_name": computer_name(),
@@ -7436,6 +7528,7 @@ async fn fetch_login_info(
         zpw_enk,
         zpw_ws,
         service_map,
+        api_type,
     })
 }
 
@@ -8443,7 +8536,7 @@ async fn fetch_self_profile(
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
         .query(&[
             ("zpw_ver", API_VERSION.to_string()),
-            ("zpw_type", API_TYPE.to_string()),
+            ("zpw_type", session.api_type().to_string()),
             ("os", "0".to_string()),
             ("params", enc),
         ])
@@ -8507,7 +8600,7 @@ async fn fetch_pinned_conversations(
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
         .query(&[
             ("zpw_ver", API_VERSION.to_string()),
-            ("zpw_type", API_TYPE.to_string()),
+            ("zpw_type", session.api_type().to_string()),
             ("params", enc),
         ])
         .send()
@@ -8603,7 +8696,7 @@ async fn fetch_unread_marks(
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
         .query(&[
             ("zpw_ver", API_VERSION.to_string()),
-            ("zpw_type", API_TYPE.to_string()),
+            ("zpw_type", session.api_type().to_string()),
             ("params", enc),
         ])
         .send()
@@ -8829,7 +8922,7 @@ async fn fetch_last_seen(
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
         .query(&[
             ("zpw_ver", API_VERSION.to_string()),
-            ("zpw_type", API_TYPE.to_string()),
+            ("zpw_type", session.api_type().to_string()),
             ("params", enc),
         ])
         .send()
@@ -8877,7 +8970,7 @@ async fn fetch_archived_chats(
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
         .query(&[
             ("zpw_ver", API_VERSION.to_string()),
-            ("zpw_type", API_TYPE.to_string()),
+            ("zpw_type", session.api_type().to_string()),
             ("params", enc),
         ])
         .send()
@@ -8971,7 +9064,7 @@ async fn fetch_last_messages_preview(
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
         .query(&[
             ("zpw_ver", API_VERSION.to_string()),
-            ("zpw_type", API_TYPE.to_string()),
+            ("zpw_type", session.api_type().to_string()),
             ("params", enc),
         ])
         .send()
@@ -9050,7 +9143,7 @@ async fn fetch_cloud_history(
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
         .query(&[
             ("zpw_ver", API_VERSION.to_string()),
-            ("zpw_type", API_TYPE.to_string()),
+            ("zpw_type", session.api_type().to_string()),
             ("params", enc),
         ])
         .send()
@@ -9286,7 +9379,7 @@ async fn fetch_group_mediastore_preview(
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
         .query(&[
             ("zpw_ver", API_VERSION.to_string()),
-            ("zpw_type", API_TYPE.to_string()),
+            ("zpw_type", session.api_type().to_string()),
             ("params", enc),
         ])
         .send()
@@ -9370,7 +9463,7 @@ async fn fetch_mediastore_list_pages(
                 .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
                 .query(&[
                     ("zpw_ver", API_VERSION.to_string()),
-                    ("zpw_type", API_TYPE.to_string()),
+                    ("zpw_type", session.api_type().to_string()),
                     ("params", enc),
                 ])
                 .send()
@@ -9513,7 +9606,7 @@ async fn resolve_unknown_profiles(deps: &WorkerDeps, session: &SessionInfo, uids
     };
 
     let domain = session.domain_for("profile", DEFAULT_PROFILE_DOMAIN);
-    let url = format!("{domain}/api/social/friend/getprofiles/v2?zpw_ver={API_VERSION}&zpw_type={API_TYPE}");
+    let url = format!("{domain}/api/social/friend/getprofiles/v2?zpw_ver={API_VERSION}&zpw_type={}", session.api_type());
 
     for chunk in filtered.chunks(50) {
         if !deps.is_current_session() {
@@ -9653,7 +9746,7 @@ async fn fetch_group_info_json(
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
         .query(&[
             ("zpw_ver", API_VERSION.to_string()),
-            ("zpw_type", API_TYPE.to_string()),
+            ("zpw_type", session.api_type().to_string()),
             ("params", enc),
         ])
         .send()
@@ -9989,7 +10082,7 @@ async fn resolve_stickers_detail(
                                 )
                                 .query(&[
                                     ("zpw_ver", API_VERSION.to_string()),
-                                    ("zpw_type", API_TYPE.to_string()),
+                                    ("zpw_type", session.api_type().to_string()),
                                     ("params", enc),
                                 ])
                                 .send()
@@ -10076,7 +10169,7 @@ async fn handle_load_sticker_pack(deps: WorkerDeps, session: SessionInfo, cate_i
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
         .query(&[
             ("zpw_ver", API_VERSION.to_string()),
-            ("zpw_type", API_TYPE.to_string()),
+            ("zpw_type", session.api_type().to_string()),
             ("params", enc),
         ])
         .send()
@@ -10182,7 +10275,7 @@ async fn fetch_friends(
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
         .query(&[
             ("zpw_ver", API_VERSION.to_string()),
-            ("zpw_type", API_TYPE.to_string()),
+            ("zpw_type", session.api_type().to_string()),
             ("params", enc),
         ])
         .send()
@@ -10253,7 +10346,7 @@ async fn fetch_groups(
     session: &SessionInfo,
 ) -> Result<Vec<Conversation>, String> {
     let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
-    let url = format!("{domain}/api/group/getlg/v4?zpw_ver={API_VERSION}&zpw_type={API_TYPE}");
+    let url = format!("{domain}/api/group/getlg/v4?zpw_ver={API_VERSION}&zpw_type={}", session.api_type());
 
     let resp = http
         .get(&url)
@@ -10306,7 +10399,7 @@ async fn fetch_groups(
         let enc = session_encode_aes(&session.zpw_enk, &inner.to_string())?;
         let enc_q = utf8_percent_encode(&enc, NON_ALPHANUMERIC).to_string();
         let mg_url =
-            format!("{domain}/api/group/getmg-v2?zpw_ver={API_VERSION}&zpw_type={API_TYPE}");
+            format!("{domain}/api/group/getmg-v2?zpw_ver={API_VERSION}&zpw_type={}", session.api_type());
 
         let resp2 = match http
             .post(&mg_url)
@@ -10534,7 +10627,7 @@ async fn handle_send_location(
         let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
         let grid = peer_id.trim_start_matches('g');
         (
-            format!("{domain}/api/group/sendlink?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            format!("{domain}/api/group/sendlink?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "grid": grid,
                 "msg": title,
@@ -10555,7 +10648,7 @@ async fn handle_send_location(
     } else {
         let domain = session.domain_for("chat", DEFAULT_CHAT_DOMAIN);
         (
-            format!("{domain}/api/message/link?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            format!("{domain}/api/message/link?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "toId": peer_id,
                 "msg": title,
@@ -10662,7 +10755,7 @@ async fn handle_send_message(
         let (link_url, link_payload) = if is_group {
             let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
             (
-                format!("{domain}/api/group/sendlink?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+                format!("{domain}/api/group/sendlink?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
                 json!({
                     "grid": peer_id,
                     "msg": text,
@@ -10683,7 +10776,7 @@ async fn handle_send_message(
         } else {
             let domain = session.domain_for("chat", DEFAULT_CHAT_DOMAIN);
             (
-                format!("{domain}/api/message/link?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+                format!("{domain}/api/message/link?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
                 json!({
                     "toId": peer_id,
                     "msg": text,
@@ -10761,7 +10854,7 @@ async fn handle_send_message(
     let (url, payload) = if is_group {
         let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
         (
-            format!("{domain}/api/group/sendmsg?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            format!("{domain}/api/group/sendmsg?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "message": text,
                 "clientId": client_id,
@@ -10773,7 +10866,7 @@ async fn handle_send_message(
     } else {
         let domain = session.domain_for("chat", DEFAULT_CHAT_DOMAIN);
         (
-            format!("{domain}/api/message/sms?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            format!("{domain}/api/message/sms?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "message": text,
                 "clientId": client_id,
@@ -10896,7 +10989,8 @@ async fn handle_send_photo(
     };
     let enc_q = utf8_percent_encode(&enc, NON_ALPHANUMERIC).to_string();
     let url = format!(
-        "{domain}{path}?zpw_ver={API_VERSION}&zpw_type={API_TYPE}&params={enc_q}&type={msg_type_num}"
+        "{domain}{path}?zpw_ver={API_VERSION}&zpw_type={}&params={enc_q}&type={msg_type_num}",
+        session.api_type()
     );
 
     let mime = mime_for_filename(&filename);
@@ -11395,7 +11489,8 @@ async fn handle_send_file_bytes(
         };
         let enc_q = utf8_percent_encode(&enc, NON_ALPHANUMERIC).to_string();
         let chunk_url = format!(
-            "{domain}{upload_ep}?zpw_ver={API_VERSION}&zpw_type={API_TYPE}&params={enc_q}&type={msg_type_num}"
+            "{domain}{upload_ep}?zpw_ver={API_VERSION}&zpw_type={}&params={enc_q}&type={msg_type_num}",
+            session.api_type()
         );
         last_chunk_url = chunk_url.clone();
         last_chunk_range = (start, end);
@@ -11491,7 +11586,7 @@ async fn handle_send_file_bytes(
         );
     }
 
-    let msg_url = format!("{domain}{msg_ep}?zpw_ver={API_VERSION}&zpw_type={API_TYPE}");
+    let msg_url = format!("{domain}{msg_ep}?zpw_ver={API_VERSION}&zpw_type={}", session.api_type());
     let msg_payload = build_asyncfile_msg_params(
         &peer_id,
         is_group,
@@ -11749,7 +11844,7 @@ async fn handle_toggle_pin_conversation(
     pin: bool,
 ) {
     let domain = session.domain_for("conversation", DEFAULT_CONVERSATION_DOMAIN);
-    let url = format!("{domain}/api/pinconvers/updatev2?zpw_ver={API_VERSION}&zpw_type={API_TYPE}");
+    let url = format!("{domain}/api/pinconvers/updatev2?zpw_ver={API_VERSION}&zpw_type={}", session.api_type());
     let payload = build_pin_conversation_payload(&peer_id, is_group, pin);
     match post_form_encrypted_checked(&deps.http, &session, &url, &payload).await {
         Ok(_) => {
@@ -11857,7 +11952,7 @@ async fn handle_toggle_mark_unread(
         &session.imei,
     );
     let domain = session.domain_for("conversation", DEFAULT_CONVERSATION_DOMAIN);
-    let url = format!("{domain}{ep}?zpw_ver={API_VERSION}&zpw_type={API_TYPE}");
+    let url = format!("{domain}{ep}?zpw_ver={API_VERSION}&zpw_type={}", session.api_type());
     match post_form_encrypted_checked(&deps.http, &session, &url, &payload).await {
         Ok(_) => {
             if !deps.is_current_session() {
@@ -11969,7 +12064,7 @@ async fn handle_delete_message_only_me(
         } else {
             session.domain_for("chat", DEFAULT_CHAT_DOMAIN)
         };
-        let url = format!("{domain}{ep}?zpw_ver={API_VERSION}&zpw_type={API_TYPE}");
+        let url = format!("{domain}{ep}?zpw_ver={API_VERSION}&zpw_type={}", session.api_type());
         if let Err(e) = post_form_encrypted_checked(&deps.http, &session, &url, &payload).await {
             deps.log(format!("[DELETE] Failed ({conv_id}): {e}"));
             deps.emit_if_current(AppEvent::ToastNotice {
@@ -12367,7 +12462,7 @@ async fn handle_lookup_user_by_phone(
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
         .query(&[
             ("zpw_ver", API_VERSION.to_string()),
-            ("zpw_type", API_TYPE.to_string()),
+            ("zpw_type", session.api_type().to_string()),
             ("params", enc),
         ])
         .send()
@@ -12534,7 +12629,7 @@ async fn handle_send_quote(
     let (url, payload) = if is_group {
         let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
         (
-            format!("{domain}/api/group/quote?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            format!("{domain}/api/group/quote?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "grid": peer_id,
                 "message": text,
@@ -12552,7 +12647,7 @@ async fn handle_send_quote(
     } else {
         let domain = session.domain_for("chat", DEFAULT_CHAT_DOMAIN);
         (
-            format!("{domain}/api/message/quote?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            format!("{domain}/api/message/quote?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "toid": peer_id,
                 "message": text,
@@ -12670,7 +12765,7 @@ async fn handle_send_reaction(
 
     let (url, payload) = if is_group {
         (
-            format!("{domain}/api/group/reaction?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            format!("{domain}/api/group/reaction?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "react_list": [react_item],
                 "grid": peer_id,
@@ -12679,7 +12774,7 @@ async fn handle_send_reaction(
         )
     } else {
         (
-            format!("{domain}/api/message/reaction?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            format!("{domain}/api/message/reaction?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "react_list": [react_item],
                 "toid": peer_id,
@@ -12731,7 +12826,7 @@ async fn handle_undo_message(
     let (url, payload) = if is_group {
         let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
         (
-            format!("{domain}/api/group/undomsg?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            format!("{domain}/api/group/undomsg?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "msgId": msg_id,
                 "grid": peer_id,
@@ -12744,7 +12839,7 @@ async fn handle_undo_message(
     } else {
         let domain = session.domain_for("chat", DEFAULT_CHAT_DOMAIN);
         (
-            format!("{domain}/api/message/undo?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            format!("{domain}/api/message/undo?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "msgId": msg_id,
                 "toid": peer_id,
@@ -12791,13 +12886,13 @@ async fn send_typing_req(
     let (url, payload) = if is_group {
         let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
         (
-            format!("{domain}/api/group/typing?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            format!("{domain}/api/group/typing?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({ "grid": peer_id, "imei": session.imei }),
         )
     } else {
         let domain = session.domain_for("chat", DEFAULT_CHAT_DOMAIN);
         (
-            format!("{domain}/api/message/typing?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            format!("{domain}/api/message/typing?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({ "toid": peer_id, "destType": 3, "imei": session.imei }),
         )
     };
@@ -12820,7 +12915,7 @@ async fn send_seen_req(
     }
     if is_group {
         let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
-        let url = format!("{domain}/api/group/delivered?zpw_ver={API_VERSION}&zpw_type={API_TYPE}");
+        let url = format!("{domain}/api/group/delivered?zpw_ver={API_VERSION}&zpw_type={}", session.api_type());
         if let Ok(mid_num) = msg_id.parse::<i64>() {
             let payload = json!({
                 "msg_ids": [mid_num],
@@ -12831,7 +12926,7 @@ async fn send_seen_req(
         }
     } else {
         let domain = session.domain_for("chat", DEFAULT_CHAT_DOMAIN);
-        let url = format!("{domain}/api/message/seenv2?zpw_ver={API_VERSION}&zpw_type={API_TYPE}");
+        let url = format!("{domain}/api/message/seenv2?zpw_ver={API_VERSION}&zpw_type={}", session.api_type());
         let msg_infos = json!({
             "data": [{
                 "cMsgId": if cli_msg_id.is_empty() { msg_id } else { cli_msg_id },
@@ -12880,7 +12975,7 @@ async fn handle_send_sticker(
     let (url, payload) = if is_group {
         let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
         (
-            format!("{domain}/api/group/sticker?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            format!("{domain}/api/group/sticker?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "grid": peer_id,
                 "stickerId": sticker_id,
@@ -12894,7 +12989,7 @@ async fn handle_send_sticker(
     } else {
         let domain = session.domain_for("chat", DEFAULT_CHAT_DOMAIN);
         (
-            format!("{domain}/api/message/sticker?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"),
+            format!("{domain}/api/message/sticker?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "toid": peer_id,
                 "stickerId": sticker_id,
@@ -13149,7 +13244,7 @@ async fn run_ws_loop(
         }
 
         let base_ws = &session.zpw_ws[attempt % session.zpw_ws.len()];
-        let ws_url = build_ws_url(base_ws, now_ms());
+        let ws_url = build_ws_url_with_type(base_ws, now_ms(), session.api_type());
 
         emit(AppEvent::WsStatusChanged(WsStatus::Connecting));
         emit_log(&event_tx, &repaint, format!("[WS] Connecting to {ws_url}"));
@@ -15157,7 +15252,8 @@ async fn fetch_znoise_single_request(
     let enc = session_encode_aes(&session.zpw_enk, &payload_str).map_err(ZNoiseErr::Fatal)?;
     let form_body = format!("params={}", utf8_percent_encode(&enc, NON_ALPHANUMERIC));
     let url = format!(
-        "https://zwid.api.zalo.me/api/znoise?zpw_ver={API_VERSION}&zpw_type={API_TYPE}"
+        "https://zwid.api.zalo.me/api/znoise?zpw_ver={API_VERSION}&zpw_type={}",
+        session.api_type()
     );
 
     let resp = http
@@ -15364,7 +15460,7 @@ async fn start_mobile_sync(
         .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
         .query(&[
             ("zpw_ver", API_VERSION.to_string()),
-            ("zpw_type", API_TYPE.to_string()),
+            ("zpw_type", session.api_type().to_string()),
             ("params", enc),
         ])
         .send()
@@ -15459,7 +15555,7 @@ async fn cancel_mobile_sync(ctx: &mut WorkerCtx, session: &SessionInfo) {
             .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
             .query(&[
                 ("zpw_ver", API_VERSION.to_string()),
-                ("zpw_type", API_TYPE.to_string()),
+                ("zpw_type", session.api_type().to_string()),
                 ("params", enc),
             ])
             .send()
@@ -15489,7 +15585,7 @@ async fn delete_snapshot_mobile_msg(
             .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
             .query(&[
                 ("zpw_ver", API_VERSION.to_string()),
-                ("zpw_type", API_TYPE.to_string()),
+                ("zpw_type", session.api_type().to_string()),
                 ("params", enc),
             ])
             .send()
@@ -16179,24 +16275,30 @@ fn handle_mobile_sync_backup_ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::API_TYPE;
     use image::RgbaImage;
 
     #[test]
     fn ws_url_always_includes_zpw_ver_and_type() {
-        let u0 = build_ws_url("wss://ws3-msg.chat.zalo.me", 1700000000123);
+        let u0 = build_ws_url_with_type("wss://ws3-msg.chat.zalo.me", 1700000000123, API_TYPE);
         assert_eq!(
             u0,
             "wss://ws3-msg.chat.zalo.me/?zpw_ver=698&zpw_type=30&t=1700000000123"
         );
-        let u1 = build_ws_url("wss://msg1-wpa.chat.zalo.me/ws", 1700000000123);
+        let u1 = build_ws_url_with_type("wss://msg1-wpa.chat.zalo.me/ws", 1700000000123, API_TYPE);
         assert_eq!(
             u1,
             "wss://msg1-wpa.chat.zalo.me/ws?zpw_ver=698&zpw_type=30&t=1700000000123"
         );
-        let u2 = build_ws_url("wss://msg1-wpa.chat.zalo.me/ws?n=1", 999);
+        let u2 = build_ws_url_with_type("wss://msg1-wpa.chat.zalo.me/ws?n=1", 999, API_TYPE);
         assert_eq!(
             u2,
             "wss://msg1-wpa.chat.zalo.me/ws?n=1&zpw_ver=698&zpw_type=30&t=999"
+        );
+        let u3 = build_ws_url_with_type("wss://msg1-wpa.chat.zalo.me/ws", 999, 24);
+        assert_eq!(
+            u3,
+            "wss://msg1-wpa.chat.zalo.me/ws?zpw_ver=698&zpw_type=24&t=999"
         );
     }
 
@@ -16782,6 +16884,7 @@ mod tests {
             zpw_enk: enk.clone(),
             zpw_ws: Vec::new(),
             service_map: HashMap::new(),
+            api_type: API_TYPE,
         };
 
         let ok_inner = json!({
@@ -17525,6 +17628,7 @@ mod tests {
             zpw_enk: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
             zpw_ws: Vec::new(),
             service_map: HashMap::new(),
+            api_type: API_TYPE,
         };
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
@@ -17915,6 +18019,7 @@ mod tests {
             pin_recovery_expected_uid: String::new(),
             conv_pin_recovery_target: None,
             pin_locked: Arc::new(AtomicBool::new(pin_locked_now)),
+            login_mode: LoginClientMode::Web,
         };
         (ctx, event_rx)
     }
@@ -18152,6 +18257,7 @@ mod tests {
             zpw_enk: String::new(),
             zpw_ws: Vec::new(),
             service_map: HashMap::new(),
+            api_type: API_TYPE,
         };
         assert!(!verify_and_apply_qr_recovery_session(&mut ctx, &wrong_sess));
         assert!(ctx.is_pin_locked());
@@ -18443,5 +18549,65 @@ mod tests {
             server.abort();
             let _ = std::fs::remove_dir_all(&tmp_root);
         });
+    }
+
+    #[test]
+    fn switch_login_mode_relogin_clears_only_sek_and_preserves_all_local_data() {
+        let mut st = Storage::open_in_memory().unwrap();
+        st.set_kv("uid", "10000001").unwrap();
+        st.set_kv("zpw_sek", "old-web-sek").unwrap();
+        st.upsert_user_profiles(&[(
+            "20000002".to_string(),
+            "Alice".to_string(),
+            String::new(),
+        )])
+        .unwrap();
+        st.update_conversation_preview(
+            "u20000002",
+            "20000002",
+            "Alice",
+            false,
+            "Hi",
+            1_700_000_000_000,
+            0,
+        )
+        .unwrap();
+        st.insert_message(&ChatMessage {
+            msg_id: "m1".to_string(),
+            cli_msg_id: "c1".to_string(),
+            conv_id: "u20000002".to_string(),
+            sender_id: "20000002".to_string(),
+            sender_name: "Alice".to_string(),
+            content: "Secret local history".to_string(),
+            thumb_url: String::new(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1_700_000_000_000,
+            is_self: false,
+            msg_type: "webchat".to_string(),
+        })
+        .unwrap();
+        let rec = setup_or_change_pin("24680", 300, "10000001".to_string()).unwrap();
+        st.set_pin_record_raw(&protect_pin_record_b64(&rec).unwrap())
+            .unwrap();
+
+        let (mut ctx, mut rx) = build_test_worker_ctx(st);
+        assert_eq!(ctx.login_mode, LoginClientMode::Web);
+        prepare_login_mode_relogin_state(&mut ctx, LoginClientMode::DesktopApp);
+
+        assert_eq!(ctx.login_mode, LoginClientMode::DesktopApp);
+        assert!(ctx.session.is_none());
+        let evs = drain_events(&mut rx);
+        assert!(evs
+            .iter()
+            .any(|ev| matches!(ev, AppEvent::LoginClientModeChanged(LoginClientMode::DesktopApp))));
+
+        let guard = ctx.storage.lock().unwrap();
+        assert_eq!(guard.get_kv("zpw_sek").as_deref(), Some(""));
+        assert_eq!(guard.total_message_count(), 1);
+        assert_eq!(guard.load_conversations().unwrap().len(), 1);
+        assert_eq!(guard.get_user_name("20000002").as_deref(), Some("Alice"));
+        assert!(guard.get_pin_record_raw().is_some());
     }
 }

@@ -8,7 +8,88 @@ pub const ZALO_BUILD_PROVENANCE: &str = "Zalo-26.11.20.3672";
 
 /// Verified desktop API version & type (`main.js` / `default-login-main-startup-shared-worker`).
 pub const API_VERSION: u32 = 698;
-pub const API_TYPE: u32 = 30;
+pub const API_TYPE_WEB: u32 = 30;
+pub const API_TYPE_PC_WIN: u32 = 24;
+pub const API_TYPE: u32 = API_TYPE_WEB;
+
+const LOGIN_MODE_FILE_NAME: &str = "login_mode.txt";
+
+/// Selectable Zalo protocol client identity per profile:
+/// - `Web` (`zpw_type=30`): matches Zalo Web / default shared-worker (`API_TYPE_WEB`).
+/// - `DesktopApp` (`zpw_type=24`): matches Zalo PC Windows desktop app (`WIN_CLIENT_TYPE = 24`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoginClientMode {
+    #[default]
+    Web,
+    DesktopApp,
+}
+
+impl LoginClientMode {
+    pub const fn api_type(self) -> u32 {
+        match self {
+            LoginClientMode::Web => API_TYPE_WEB,
+            LoginClientMode::DesktopApp => API_TYPE_PC_WIN,
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            LoginClientMode::Web => "web",
+            LoginClientMode::DesktopApp => "app",
+        }
+    }
+
+    pub fn from_id(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "app" | "pc" | "desktop" | "desktop_app" | "24" => LoginClientMode::DesktopApp,
+            _ => LoginClientMode::Web,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            LoginClientMode::Web => "Zalo Web (30)",
+            LoginClientMode::DesktopApp => "Zalo PC App (24)",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            LoginClientMode::Web => "Web (30)",
+            LoginClientMode::DesktopApp => "App PC (24)",
+        }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            LoginClientMode::Web => {
+                "Chạy song song được với app Zalo PC chính chủ (thay phiên Zalo Web trình duyệt)."
+            }
+            LoginClientMode::DesktopApp => {
+                "Hiện thiết bị Zalo PC Windows trên điện thoại, không đá Zalo Web (sẽ đá app Zalo PC chính chủ nếu mở cùng lúc)."
+            }
+        }
+    }
+
+    pub fn load_from_dir(dir: &std::path::Path) -> Self {
+        std::fs::read_to_string(dir.join(LOGIN_MODE_FILE_NAME))
+            .map(|s| Self::from_id(&s))
+            .unwrap_or(LoginClientMode::Web)
+    }
+
+    pub fn save_to_dir(self, dir: &std::path::Path) {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(dir.join(LOGIN_MODE_FILE_NAME), self.id());
+    }
+
+    pub fn load_saved() -> Self {
+        Self::load_from_dir(&crate::storage::Storage::data_dir())
+    }
+
+    pub fn save(self) {
+        self.save_to_dir(&crate::storage::Storage::data_dir());
+    }
+}
 
 /// Primary auth/login domain and service fallbacks.
 pub const AUTH_DOMAIN: &str = "https://wpa.chat.zalo.me";
@@ -41,7 +122,7 @@ pub const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.11.20 Chrome/150.0.0.0 Safari/537.36";
 
 pub const LVZ_PUBLIC_USER_AGENT: &str =
-    "LVZ/0.16.0 (Native Windows Desktop Client; +https://github.com/xomno01/LVZ)";
+    "LVZ/0.16.1 (Native Windows Desktop Client; +https://github.com/xomno01/LVZ)";
 
 /// Verified WebSocket command IDs (`L.k` in `default-login-main-startup-shared-worker`).
 pub mod ws_cmd {
@@ -90,4 +171,39 @@ pub mod ws_enc {
     pub const BASE64_INFLATE: u8 = 1;
     pub const AES_GCM_INFLATE: u8 = 2;
     pub const AES_GCM_PLAIN: u8 = 3;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LoginClientMode, API_TYPE_PC_WIN, API_TYPE_WEB};
+
+    #[test]
+    fn login_client_mode_roundtrip_and_persistence() {
+        assert_eq!(LoginClientMode::default(), LoginClientMode::Web);
+        assert_eq!(LoginClientMode::Web.api_type(), API_TYPE_WEB);
+        assert_eq!(LoginClientMode::DesktopApp.api_type(), API_TYPE_PC_WIN);
+
+        assert_eq!(LoginClientMode::from_id("app"), LoginClientMode::DesktopApp);
+        assert_eq!(LoginClientMode::from_id("24"), LoginClientMode::DesktopApp);
+        assert_eq!(LoginClientMode::from_id("PC"), LoginClientMode::DesktopApp);
+        assert_eq!(LoginClientMode::from_id("web"), LoginClientMode::Web);
+        assert_eq!(LoginClientMode::from_id("unknown"), LoginClientMode::Web);
+
+        let dir = std::env::temp_dir().join(format!(
+            "lvz_login_mode_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        assert_eq!(LoginClientMode::load_from_dir(&dir), LoginClientMode::Web);
+        LoginClientMode::DesktopApp.save_to_dir(&dir);
+        assert_eq!(
+            LoginClientMode::load_from_dir(&dir),
+            LoginClientMode::DesktopApp
+        );
+        LoginClientMode::Web.save_to_dir(&dir);
+        assert_eq!(LoginClientMode::load_from_dir(&dir), LoginClientMode::Web);
+    }
 }

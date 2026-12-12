@@ -1585,6 +1585,7 @@ mod tests {
             zpw_enk: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
             zpw_ws: Vec::new(),
             service_map: HashMap::new(),
+            api_type: crate::config::API_TYPE,
         }
     }
 
