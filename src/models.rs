@@ -682,6 +682,9 @@ pub enum UiCommand {
         pin: String,
     },
     StartForgotPinQrRecovery,
+    StartConvPinQrRecovery {
+        conv_id: String,
+    },
     CancelForgotPinQrRecovery,
     Shutdown,
     Logout,
@@ -936,6 +939,9 @@ pub enum AppEvent {
     PinVerifyFailed {
         error: String,
         state: PinStatusSnapshot,
+    },
+    ConvPinQrRecovered {
+        conv_id: String,
     },
     WsStatusChanged(WsStatus),
     LoggedOut,

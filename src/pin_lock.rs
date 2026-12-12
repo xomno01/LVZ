@@ -8,7 +8,9 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::path::Path;
 use std::ptr;
 
 #[allow(dead_code)]
@@ -21,6 +23,7 @@ pub const DEFAULT_AUTO_LOCK_SECS: u32 = 300;
 pub const PBKDF2_ITERATIONS: u64 = 200_000;
 
 const PIN_RECORD_VERSION: u32 = 1;
+const CONV_PINS_FILE_NAME: &str = "conv_pins.dat";
 const PIN_DIGIT_LEN: usize = 5;
 const SALT_LEN_BYTES: usize = 16;
 const HASH_LEN_BYTES: usize = 32;
@@ -286,12 +289,7 @@ pub fn unprotect_pin_record_b64(raw: &str) -> Result<Option<PinStoredRecord>, St
     Ok(Some(rec))
 }
 
-#[allow(dead_code)]
-pub fn setup_or_change_pin(
-    new_pin: &str,
-    auto_lock_secs: u32,
-    locked_uid: String,
-) -> Result<PinStoredRecord, String> {
+fn derive_salted_pin_hash(new_pin: &str) -> Result<(String, String), String> {
     validate_5_digit_pin(new_pin)?;
     let mut salt = [0u8; SALT_LEN_BYTES];
     OsRng
@@ -302,6 +300,45 @@ pub fn setup_or_change_pin(
     let hash_b64 = B64.encode(hash);
     zeroize_bytes(&mut salt);
     zeroize_bytes(&mut hash);
+    Ok((salt_b64, hash_b64))
+}
+
+fn verify_salted_pin_digest(
+    salt_b64: &str,
+    hash_b64: &str,
+    iterations: u64,
+    candidate: &str,
+) -> Result<bool, String> {
+    validate_5_digit_pin(candidate)?;
+
+    let salt = B64
+        .decode(salt_b64.trim())
+        .map_err(|e| format!("Salt PIN Base64 không hợp lệ: {e}"))?;
+    if salt.is_empty() {
+        return Err("Salt PIN không được rỗng.".to_string());
+    }
+    let mut stored_hash = B64
+        .decode(hash_b64.trim())
+        .map_err(|e| format!("Hash PIN Base64 không hợp lệ: {e}"))?;
+    if stored_hash.len() != HASH_LEN_BYTES {
+        zeroize_bytes(&mut stored_hash);
+        return Err("Độ dài hash PIN lưu trữ không hợp lệ.".to_string());
+    }
+
+    let mut derived = pbkdf2_hmac_sha256(candidate.as_bytes(), &salt, iterations)?;
+    let matched = constant_time_eq(&derived, &stored_hash);
+    zeroize_bytes(&mut derived);
+    zeroize_bytes(&mut stored_hash);
+    Ok(matched)
+}
+
+#[allow(dead_code)]
+pub fn setup_or_change_pin(
+    new_pin: &str,
+    auto_lock_secs: u32,
+    locked_uid: String,
+) -> Result<PinStoredRecord, String> {
+    let (salt_b64, hash_b64) = derive_salted_pin_hash(new_pin)?;
 
     Ok(PinStoredRecord {
         version: PIN_RECORD_VERSION,
@@ -328,17 +365,21 @@ fn cooldown_secs_for_attempts(failed_attempts: u32) -> u32 {
     }
 }
 
-#[allow(dead_code)]
-pub fn remaining_cooldown_secs(rec: &PinStoredRecord, now_wall_ms: i64) -> u32 {
-    if rec.cooldown_until_ms <= 0 || now_wall_ms >= rec.cooldown_until_ms {
+fn cooldown_secs_until(cooldown_until_ms: i64, now_wall_ms: i64) -> u32 {
+    if cooldown_until_ms <= 0 || now_wall_ms >= cooldown_until_ms {
         return 0;
     }
-    let delta_ms = i128::from(rec.cooldown_until_ms) - i128::from(now_wall_ms);
+    let delta_ms = i128::from(cooldown_until_ms) - i128::from(now_wall_ms);
     if delta_ms <= 0 {
         return 0;
     }
     let secs = (delta_ms as u128).div_ceil(1_000);
     secs.min(u128::from(MAX_COOLDOWN_SECS)) as u32
+}
+
+#[allow(dead_code)]
+pub fn remaining_cooldown_secs(rec: &PinStoredRecord, now_wall_ms: i64) -> u32 {
+    cooldown_secs_until(rec.cooldown_until_ms, now_wall_ms)
 }
 
 #[allow(dead_code)]
@@ -369,26 +410,7 @@ pub fn verify_pin_attempt(
         ));
     }
 
-    validate_5_digit_pin(candidate)?;
-
-    let salt = B64
-        .decode(rec.salt_b64.trim())
-        .map_err(|e| format!("Salt PIN Base64 không hợp lệ: {e}"))?;
-    if salt.is_empty() {
-        return Err("Salt PIN không được rỗng.".to_string());
-    }
-    let mut stored_hash = B64
-        .decode(rec.hash_b64.trim())
-        .map_err(|e| format!("Hash PIN Base64 không hợp lệ: {e}"))?;
-    if stored_hash.len() != HASH_LEN_BYTES {
-        zeroize_bytes(&mut stored_hash);
-        return Err("Độ dài hash PIN lưu trữ không hợp lệ.".to_string());
-    }
-
-    let mut derived = pbkdf2_hmac_sha256(candidate.as_bytes(), &salt, rec.iterations)?;
-    let matched = constant_time_eq(&derived, &stored_hash);
-    zeroize_bytes(&mut derived);
-    zeroize_bytes(&mut stored_hash);
+    let matched = verify_salted_pin_digest(&rec.salt_b64, &rec.hash_b64, rec.iterations, candidate)?;
 
     if matched {
         rec.failed_attempts = 0;
@@ -404,6 +426,267 @@ pub fn verify_pin_attempt(
             now_wall_ms.saturating_add(i64::from(penalty_secs) * 1_000)
         };
         Ok(false)
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Per-conversation 5-digit PIN entry (hashed with 200k PBKDF2-HMAC-SHA256 iterations).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConvPinEntry {
+    pub salt_b64: String,
+    pub hash_b64: String,
+    pub iterations: u64,
+    pub failed_attempts: u32,
+    pub cooldown_until_ms: i64,
+    #[serde(default = "default_true")]
+    pub auto_relock_on_switch: bool,
+}
+
+/// Persistent Win32 DPAPI-sealed store mapping `conv_id -> ConvPinEntry`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConvPinStore {
+    pub version: u32,
+    pub entries: BTreeMap<String, ConvPinEntry>,
+    #[serde(skip)]
+    pub load_error: Option<String>,
+}
+
+impl Default for ConvPinStore {
+    fn default() -> Self {
+        Self {
+            version: PIN_RECORD_VERSION,
+            entries: BTreeMap::new(),
+            load_error: None,
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl ConvPinStore {
+    pub fn has_pin(&self, conv_id: &str) -> bool {
+        let cid = conv_id.trim();
+        !cid.is_empty() && self.entries.contains_key(cid)
+    }
+
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn protected_conv_ids(&self) -> Vec<String> {
+        self.entries.keys().cloned().collect()
+    }
+
+    pub fn auto_relock_on_switch(&self, conv_id: &str) -> bool {
+        let cid = conv_id.trim();
+        self.entries
+            .get(cid)
+            .map(|e| e.auto_relock_on_switch)
+            .unwrap_or(true)
+    }
+
+    pub fn set_auto_relock_on_switch(&mut self, conv_id: &str, enabled: bool) -> bool {
+        let cid = conv_id.trim();
+        if let Some(entry) = self.entries.get_mut(cid) {
+            entry.auto_relock_on_switch = enabled;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remaining_cooldown_secs(&self, conv_id: &str, now_wall_ms: i64) -> u32 {
+        let cid = conv_id.trim();
+        self.entries
+            .get(cid)
+            .map(|e| cooldown_secs_until(e.cooldown_until_ms, now_wall_ms))
+            .unwrap_or(0)
+    }
+
+    pub fn setup_pin(
+        &mut self,
+        conv_id: &str,
+        new_pin: &str,
+        auto_relock_on_switch: bool,
+    ) -> Result<(), String> {
+        let cid = conv_id.trim();
+        if cid.is_empty() {
+            return Err("ID cuộc trò chuyện không hợp lệ.".to_string());
+        }
+        let (salt_b64, hash_b64) = derive_salted_pin_hash(new_pin)?;
+        self.entries.insert(
+            cid.to_string(),
+            ConvPinEntry {
+                salt_b64,
+                hash_b64,
+                iterations: PBKDF2_ITERATIONS,
+                failed_attempts: 0,
+                cooldown_until_ms: 0,
+                auto_relock_on_switch,
+            },
+        );
+        self.load_error = None;
+        Ok(())
+    }
+
+    pub fn verify_pin(
+        &mut self,
+        conv_id: &str,
+        candidate: &str,
+        now_wall_ms: i64,
+    ) -> Result<bool, String> {
+        let cid = conv_id.trim();
+        let entry = self
+            .entries
+            .get_mut(cid)
+            .ok_or_else(|| "Cuộc trò chuyện này chưa cài mã PIN.".to_string())?;
+
+        let remain = cooldown_secs_until(entry.cooldown_until_ms, now_wall_ms);
+        if remain > 0 {
+            let max_until = now_wall_ms.saturating_add(MAX_COOLDOWN_MS);
+            if entry.cooldown_until_ms > max_until {
+                entry.cooldown_until_ms = max_until;
+            }
+            return Err(format!(
+                "Bạn đã nhập sai PIN quá nhiều lần. Vui lòng thử lại sau {remain} giây."
+            ));
+        }
+
+        let matched =
+            verify_salted_pin_digest(&entry.salt_b64, &entry.hash_b64, entry.iterations, candidate)?;
+
+        if matched {
+            entry.failed_attempts = 0;
+            entry.cooldown_until_ms = 0;
+            Ok(true)
+        } else {
+            entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+            let penalty_secs = cooldown_secs_for_attempts(entry.failed_attempts);
+            entry.cooldown_until_ms = if penalty_secs == 0 {
+                0
+            } else {
+                now_wall_ms.saturating_add(i64::from(penalty_secs) * 1_000)
+            };
+            Ok(false)
+        }
+    }
+
+    pub fn change_pin(
+        &mut self,
+        conv_id: &str,
+        current_pin: &str,
+        new_pin: &str,
+        now_wall_ms: i64,
+    ) -> Result<(), String> {
+        if !self.verify_pin(conv_id, current_pin, now_wall_ms)? {
+            return Err("Mã PIN hiện tại của cuộc trò chuyện không đúng.".to_string());
+        }
+        let cid = conv_id.trim();
+        let auto_relock = self.auto_relock_on_switch(cid);
+        self.setup_pin(cid, new_pin, auto_relock)
+    }
+
+    pub fn remove_pin(
+        &mut self,
+        conv_id: &str,
+        current_pin: &str,
+        now_wall_ms: i64,
+    ) -> Result<(), String> {
+        if !self.verify_pin(conv_id, current_pin, now_wall_ms)? {
+            return Err("Mã PIN hiện tại của cuộc trò chuyện không đúng.".to_string());
+        }
+        let cid = conv_id.trim();
+        self.entries.remove(cid);
+        Ok(())
+    }
+
+    pub fn force_remove_pin(&mut self, conv_id: &str) -> bool {
+        let cid = conv_id.trim();
+        self.entries.remove(cid).is_some()
+    }
+
+    pub fn load_from_dir(dir: &Path) -> Self {
+        let path = dir.join(CONV_PINS_FILE_NAME);
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(e) => {
+                return Self {
+                    load_error: Some(format!("Không đọc được dữ liệu PIN hội thoại: {e}")),
+                    ..Self::default()
+                };
+            }
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Self::default();
+        }
+        let blob = match B64.decode(trimmed) {
+            Ok(b) => b,
+            Err(e) => {
+                return Self {
+                    load_error: Some(format!("Giải mã Base64 PIN hội thoại lỗi: {e}")),
+                    ..Self::default()
+                };
+            }
+        };
+        let mut plain = match dpapi_unprotect(&blob) {
+            Ok(p) => p,
+            Err(e) => {
+                return Self {
+                    load_error: Some(format!("Giải mã DPAPI PIN hội thoại lỗi: {e}")),
+                    ..Self::default()
+                };
+            }
+        };
+        let parsed = serde_json::from_slice::<Self>(&plain);
+        zeroize_bytes(&mut plain);
+        match parsed {
+            Ok(mut store) => {
+                if store.version != PIN_RECORD_VERSION {
+                    return Self {
+                        load_error: Some(format!(
+                            "Phiên bản dữ liệu PIN hội thoại không hỗ trợ: {}.",
+                            store.version
+                        )),
+                        ..Self::default()
+                    };
+                }
+                store.load_error = None;
+                store
+            }
+            Err(e) => Self {
+                load_error: Some(format!("Phân tích JSON PIN hội thoại lỗi: {e}")),
+                ..Self::default()
+            },
+        }
+    }
+
+    pub fn save_to_dir(&self, dir: &Path) -> Result<(), String> {
+        let mut json_bytes = serde_json::to_vec(self)
+            .map_err(|e| format!("Tuần tự hóa PIN hội thoại thất bại: {e}"))?;
+        let protected_res = dpapi_protect(&json_bytes);
+        zeroize_bytes(&mut json_bytes);
+        let protected =
+            protected_res.map_err(|e| format!("Mã hóa DPAPI PIN hội thoại thất bại: {e}"))?;
+        let encoded = B64.encode(protected);
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("Không thể tạo thư mục lưu PIN hội thoại: {e}"))?;
+        std::fs::write(dir.join(CONV_PINS_FILE_NAME), encoded)
+            .map_err(|e| format!("Không thể ghi tệp PIN hội thoại: {e}"))?;
+        Ok(())
+    }
+
+    pub fn load_saved() -> Self {
+        Self::load_from_dir(&crate::storage::Storage::data_dir())
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to_dir(&crate::storage::Storage::data_dir())
     }
 }
 
@@ -445,8 +728,8 @@ mod tests {
     use super::{
         constant_time_eq, format_timeout_label, pbkdf2_hmac_sha256, preset_index_for_secs,
         protect_pin_record_b64, remaining_cooldown_secs, setup_or_change_pin, to_status_snapshot,
-        unprotect_pin_record_b64, validate_5_digit_pin, verify_pin_attempt, PinStoredRecord,
-        AUTO_LOCK_PRESET_SECS, DEFAULT_AUTO_LOCK_SECS, PBKDF2_ITERATIONS,
+        unprotect_pin_record_b64, validate_5_digit_pin, verify_pin_attempt, ConvPinStore,
+        PinStoredRecord, AUTO_LOCK_PRESET_SECS, DEFAULT_AUTO_LOCK_SECS, PBKDF2_ITERATIONS,
     };
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 
@@ -700,5 +983,74 @@ mod tests {
         assert!(!disabled_snap.enabled);
         assert!(!disabled_snap.locked);
         assert_eq!(disabled_snap.cooldown_remaining_secs, 0);
+    }
+
+    #[test]
+    fn conv_pin_store_setup_verify_change_remove_cooldown_and_dpapi_roundtrip() {
+        let mut store = ConvPinStore::default();
+        assert!(!store.has_pin("u1"));
+        assert_eq!(store.count(), 0);
+        assert!(store.setup_pin("", "12345", true).is_err());
+        assert!(store.setup_pin("u1", "1234", true).is_err());
+
+        // Setup 2 independent conversations with different PINs & auto-relock policies
+        store.setup_pin("u1", "13579", true).expect("setup u1");
+        store.setup_pin("g2", "24680", false).expect("setup g2");
+        assert!(store.has_pin("u1"));
+        assert!(store.has_pin("g2"));
+        assert_eq!(store.count(), 2);
+        assert!(store.auto_relock_on_switch("u1"));
+        assert!(!store.auto_relock_on_switch("g2"));
+
+        // Verify independence & cooldown escalation on u1 only
+        let now_ms: i64 = 1_700_000_000_000;
+        assert!(!store.verify_pin("u1", "24680", now_ms).expect("mismatch"));
+        assert!(store.verify_pin("g2", "24680", now_ms).expect("match g2"));
+        assert!(!store.verify_pin("u1", "00000", now_ms + 100).unwrap());
+        assert!(!store.verify_pin("u1", "00000", now_ms + 200).unwrap());
+        assert!(!store.verify_pin("u1", "00000", now_ms + 300).unwrap());
+        assert_eq!(store.remaining_cooldown_secs("u1", now_ms + 300), 15);
+        assert!(store.verify_pin("u1", "13579", now_ms + 1_000).is_err());
+        assert!(store.verify_pin("g2", "24680", now_ms + 1_000).expect("g2 unaffected"));
+        assert!(store.verify_pin("u1", "13579", now_ms + 15_300).expect("unlock u1"));
+        assert_eq!(store.remaining_cooldown_secs("u1", now_ms + 15_300), 0);
+
+        // Change PIN on u1
+        assert!(store.change_pin("u1", "99999", "55555", now_ms + 20_000).is_err());
+        store
+            .change_pin("u1", "13579", "55555", now_ms + 20_000)
+            .expect("change pin");
+        assert!(store.verify_pin("u1", "55555", now_ms + 20_100).expect("new pin"));
+
+        // DPAPI persistence roundtrip + tamper detection
+        let dir = std::env::temp_dir().join(format!(
+            "lvz_conv_pin_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        store.save_to_dir(&dir).expect("save conv pins");
+        let reloaded = ConvPinStore::load_from_dir(&dir);
+        assert!(reloaded.load_error.is_none());
+        assert_eq!(reloaded.count(), 2);
+        assert!(!reloaded.auto_relock_on_switch("g2"));
+
+        // Remove u1 with current PIN + force_remove_pin g2
+        let mut store2 = reloaded;
+        assert!(store2.remove_pin("u1", "13579", now_ms + 30_000).is_err());
+        store2
+            .remove_pin("u1", "55555", now_ms + 30_000)
+            .expect("remove u1");
+        assert!(!store2.has_pin("u1"));
+        assert!(store2.force_remove_pin("g2"));
+        assert_eq!(store2.count(), 0);
+
+        // Tampered blob yields non-panicking load_error
+        std::fs::write(dir.join("conv_pins.dat"), "corrupted-dpapi-data").expect("write corrupt");
+        let bad = ConvPinStore::load_from_dir(&dir);
+        assert!(bad.load_error.is_some());
+        assert_eq!(bad.count(), 0);
     }
 }

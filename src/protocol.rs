@@ -1756,6 +1756,7 @@ struct WorkerCtx {
     pin_corrupt_locked: bool,
     pin_recovery_qr_pending: bool,
     pin_recovery_expected_uid: String,
+    conv_pin_recovery_target: Option<String>,
     pin_locked: Arc<AtomicBool>,
 }
 
@@ -2765,6 +2766,27 @@ async fn handle_start_forgot_pin_qr_recovery(
         ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
         return;
     }
+    ctx.conv_pin_recovery_target = None;
+    handle_end_call(ctx, internal_tx, true).await;
+    ctx.active_call.clear();
+    ctx.in_offline_retry = false;
+    ctx.cancel_qr();
+    ctx.cancel_ws();
+    ctx.call_bridge.shutdown_async().await;
+    prepare_forgot_pin_qr_recovery_state(ctx);
+    start_qr_flow(ctx, internal_tx).await;
+}
+
+async fn handle_start_conv_pin_qr_recovery(
+    ctx: &mut WorkerCtx,
+    internal_tx: &mpsc::UnboundedSender<InternalMsg>,
+    conv_id: String,
+) {
+    let cid = conv_id.trim().to_string();
+    if cid.is_empty() {
+        return;
+    }
+    ctx.conv_pin_recovery_target = Some(cid);
     handle_end_call(ctx, internal_tx, true).await;
     ctx.active_call.clear();
     ctx.in_offline_retry = false;
@@ -2800,6 +2822,7 @@ fn prepare_forgot_pin_qr_recovery_state(ctx: &mut WorkerCtx) {
 
 fn handle_cancel_forgot_pin_qr_recovery(ctx: &mut WorkerCtx) {
     ctx.pin_recovery_qr_pending = false;
+    ctx.conv_pin_recovery_target = None;
     ctx.cancel_qr();
     ctx.sync_pin_locked_flag();
     ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
@@ -2810,6 +2833,7 @@ fn verify_and_apply_qr_recovery_session(ctx: &mut WorkerCtx, session: &SessionIn
     let next_uid = canonical_conv_id(&session.uid, false);
     if !expected.is_empty() && next_uid != expected {
         ctx.pin_recovery_qr_pending = false;
+        ctx.conv_pin_recovery_target = None;
         ctx.cancel_qr();
         let msg = "Tài khoản Zalo vừa quét QR không khớp với tài khoản đã khóa trước đó. Để bảo vệ toàn bộ lịch sử tin nhắn cục bộ, LVZ từ chối mở khóa. Hãy quét đúng QR của tài khoản cũ hoặc bấm Đăng xuất hẳn để đổi tài khoản mới.".to_string();
         ctx.log(format!(
@@ -2821,6 +2845,17 @@ fn verify_and_apply_qr_recovery_session(ctx: &mut WorkerCtx, session: &SessionIn
             is_error: true,
         });
         false
+    } else if let Some(conv_id) = ctx.conv_pin_recovery_target.take() {
+        ctx.pin_recovery_qr_pending = false;
+        ctx.pin_recovery_expected_uid.clear();
+        ctx.sync_pin_locked_flag();
+        ctx.emit(AppEvent::ConvPinQrRecovered { conv_id });
+        ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
+        ctx.emit(AppEvent::ToastNotice {
+            message: "Đã xác minh QR đúng tài khoản và gỡ khóa PIN cuộc trò chuyện — 100% tin nhắn được giữ nguyên!".to_string(),
+            is_error: false,
+        });
+        true
     } else {
         if let Err(e) = ctx.clear_persisted_pin_record() {
             ctx.log(format!("[PIN] clear_pin_record during QR recovery failed: {e}"));
@@ -2957,6 +2992,7 @@ async fn worker_main(
         pin_corrupt_locked,
         pin_recovery_qr_pending: false,
         pin_recovery_expected_uid: String::new(),
+        conv_pin_recovery_target: None,
         pin_locked,
     };
 
@@ -3763,6 +3799,9 @@ async fn worker_main(
                     UiCommand::StartForgotPinQrRecovery => {
                         handle_start_forgot_pin_qr_recovery(&mut ctx, &internal_tx).await;
                     }
+                    UiCommand::StartConvPinQrRecovery { conv_id } => {
+                        handle_start_conv_pin_qr_recovery(&mut ctx, &internal_tx, conv_id).await;
+                    }
                     UiCommand::CancelForgotPinQrRecovery => {
                         handle_cancel_forgot_pin_qr_recovery(&mut ctx);
                     }
@@ -3798,6 +3837,7 @@ async fn worker_main(
                         ctx.pin_corrupt_locked = false;
                         ctx.pin_recovery_qr_pending = false;
                         ctx.pin_recovery_expected_uid.clear();
+                        ctx.conv_pin_recovery_target = None;
                         ctx.sync_pin_locked_flag();
                         ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(None)));
                         ctx.emit(AppEvent::CallStatusChanged {
@@ -3880,6 +3920,7 @@ async fn worker_main(
                                 ctx.log(format!("[AUTH] getLoginInfo failed: {err_str}"));
                                 if ctx.pin_recovery_qr_pending {
                                     ctx.pin_recovery_qr_pending = false;
+                                    ctx.conv_pin_recovery_target = None;
                                     let err_msg = format!("Xác minh QR thất bại: {err_str}");
                                     ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(Some(err_msg.clone()))));
                                     ctx.emit(AppEvent::ToastNotice {
@@ -3896,6 +3937,7 @@ async fn worker_main(
                         ctx.log(format!("[QR] Flow stopped: {reason}"));
                         if ctx.pin_recovery_qr_pending {
                             ctx.pin_recovery_qr_pending = false;
+                            ctx.conv_pin_recovery_target = None;
                             let err_msg = format!("Mã QR khôi phục đã dừng hoặc hết hạn: {reason}");
                             ctx.emit(AppEvent::PinStateChanged(ctx.pin_snapshot(Some(err_msg))));
                         } else {
@@ -17871,6 +17913,7 @@ mod tests {
             pin_corrupt_locked,
             pin_recovery_qr_pending: false,
             pin_recovery_expected_uid: String::new(),
+            conv_pin_recovery_target: None,
             pin_locked: Arc::new(AtomicBool::new(pin_locked_now)),
         };
         (ctx, event_rx)
@@ -18147,6 +18190,20 @@ mod tests {
             assert_eq!(guard.get_user_name("20000002").as_deref(), Some("Alice"));
             assert_eq!(guard.load_ai_messages(10).unwrap().len(), 1);
         }
+
+        // 4. Per-conversation QR recovery emits ConvPinQrRecovered for matching UID and preserves App PIN if configured.
+        let app_rec = setup_or_change_pin("11111", 300, "10000001".to_string()).unwrap();
+        ctx.pin_record = Some(app_rec);
+        ctx.conv_pin_recovery_target = Some("u20000002".to_string());
+        prepare_forgot_pin_qr_recovery_state(&mut ctx);
+        let _ = drain_events(&mut rx);
+        assert!(verify_and_apply_qr_recovery_session(&mut ctx, &right_sess));
+        assert!(ctx.pin_record.is_some());
+        let conv_evs = drain_events(&mut rx);
+        assert!(conv_evs.iter().any(|ev| matches!(
+            ev,
+            AppEvent::ConvPinQrRecovered { conv_id } if conv_id == "u20000002"
+        )));
     }
 
     #[test]
