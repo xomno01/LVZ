@@ -38,8 +38,8 @@ use crate::mobile_sync::{
 };
 use crate::models::{
     AiAddonAssetInfo, AiAddonSettings, AiChatMode, AiFileAction, AiMessageRecord, AppEvent,
-    AuthPhase, ChatMessage, ConvMediaKind, Conversation, GroupMemberItem, PhoneLookupUser,
-    PinStatusSnapshot, QrData, SessionInfo, StickerItem, UiCommand, WsStatus,
+    AuthPhase, ChatMessage, ConvMediaKind, Conversation, GroupMemberItem, NotificationCategory,
+    PhoneLookupUser, PinStatusSnapshot, QrData, SessionInfo, StickerItem, UiCommand, WsStatus,
 };
 use crate::pin_lock::{
     format_timeout_label, preset_index_for_secs, protect_pin_record_b64, remaining_cooldown_secs,
@@ -1643,7 +1643,7 @@ fn redact_notify_user_if_locked(locked: bool, title: String, body: String) -> (S
 
 fn redact_event_if_locked(locked: bool, mut ev: AppEvent) -> AppEvent {
     if locked {
-        if let AppEvent::NotifyUser { title, body } = &mut ev {
+        if let AppEvent::NotifyUser { title, body, .. } = &mut ev {
             let (redacted_title, redacted_body) =
                 redact_notify_user_if_locked(true, std::mem::take(title), std::mem::take(body));
             *title = redacted_title;
@@ -5726,7 +5726,21 @@ fn handle_incoming_voip_control(ctx: &mut WorkerCtx, ctrl: &Value) {
             });
         } else {
             ctx.active_call.on_incoming_voip_control(&wire_msg);
+            let call_conv_id = if is_group {
+                inner
+                    .get("groupId")
+                    .or_else(|| inner.get("grid"))
+                    .map(val_to_str)
+                    .map(|g| canonical_conv_id(&g, true))
+                    .unwrap_or_default()
+            } else if !caller_uid.is_empty() {
+                canonical_conv_id(&caller_uid, false)
+            } else {
+                String::new()
+            };
             ctx.emit(AppEvent::NotifyUser {
+                conv_id: call_conv_id,
+                category: NotificationCategory::IncomingCall,
                 title: "Cuộc gọi Zalo đến".to_string(),
                 body,
             });
@@ -14104,7 +14118,7 @@ fn process_incoming_push(
     let had_extracted = !extracted.is_empty();
     meta.had_updates = had_extracted || !seen_updates.is_empty();
 
-    let mut notifications: Vec<(String, String)> = Vec::new();
+    let mut notifications: Vec<(String, bool, String, String)> = Vec::new();
 
     if meta.had_updates {
         match storage.lock() {
@@ -14207,7 +14221,12 @@ fn process_incoming_push(
                                             };
                                         }
                                     }
-                                    notifications.push((notify_title, preview_text));
+                                    notifications.push((
+                                        msg.conv_id.clone(),
+                                        is_group,
+                                        notify_title,
+                                        preview_text,
+                                    ));
                                 }
                             }
                         }
@@ -14256,9 +14275,19 @@ fn process_incoming_push(
 
     if is_current() {
         let locked_now = pin_locked.load(Ordering::Acquire);
-        for (title, body) in notifications {
+        for (conv_id, is_group, title, body) in notifications {
             let (title, body) = redact_notify_user_if_locked(locked_now, title, body);
-            let _ = event_tx.send(AppEvent::NotifyUser { title, body });
+            let category = if is_group {
+                NotificationCategory::GroupMessage
+            } else {
+                NotificationCategory::DirectMessage
+            };
+            let _ = event_tx.send(AppEvent::NotifyUser {
+                conv_id,
+                category,
+                title,
+                body,
+            });
         }
         if meta.persisted_ok {
             for msg in extracted {
@@ -17880,13 +17909,15 @@ mod tests {
         let (mut ctx, mut rx) = build_test_worker_ctx(st);
         assert!(ctx.is_pin_locked());
         ctx.emit(AppEvent::NotifyUser {
+            conv_id: "100".to_string(),
+            category: NotificationCategory::DirectMessage,
             title: "Alice".to_string(),
             body: "OTP của bạn là 999888".to_string(),
         });
         let evs = drain_events(&mut rx);
         assert!(matches!(
             evs.as_slice(),
-            [AppEvent::NotifyUser { title, body }]
+            [AppEvent::NotifyUser { title, body, .. }]
                 if title == "LVZ (Đang khóa)"
                     && body == "Có tin nhắn mới — mở khóa PIN để xem chi tiết."
         ));
@@ -17906,13 +17937,15 @@ mod tests {
         assert!(!ctx.is_pin_locked());
         let _ = drain_events(&mut rx);
         ctx.emit(AppEvent::NotifyUser {
+            conv_id: "100".to_string(),
+            category: NotificationCategory::DirectMessage,
             title: "Alice".to_string(),
             body: "Xin chào".to_string(),
         });
         let unlocked_evs = drain_events(&mut rx);
         assert!(matches!(
             unlocked_evs.as_slice(),
-            [AppEvent::NotifyUser { title, body }] if title == "Alice" && body == "Xin chào"
+            [AppEvent::NotifyUser { title, body, .. }] if title == "Alice" && body == "Xin chào"
         ));
 
         handle_update_pin_auto_lock(&mut ctx, 120);

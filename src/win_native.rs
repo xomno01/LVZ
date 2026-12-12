@@ -9,17 +9,18 @@
 //! - Win32 DPAPI (`CryptProtectData` / `CryptUnprotectData`)
 
 use image::{ImageFormat, RgbaImage};
+use std::collections::VecDeque;
 use std::ffi::{c_void, OsString};
 use std::io::Cursor;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, HWND,
-    LPARAM, LRESULT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
+    LPARAM, LRESULT, POINT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM,
 };
 use windows_sys::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -45,14 +46,17 @@ use windows_sys::Win32::UI::Shell::{
     NOTIFYICONDATAW, SIGDN_FILESYSPATH,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, FlashWindowEx, GetSystemMetrics,
-    GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, LoadIconW, LoadImageW, MessageBoxW, PostMessageW, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, FLASHWINFO,
-    FLASHW_TIMERNOFG, FLASHW_TRAY, GWLP_USERDATA, GWL_EXSTYLE, GW_OWNER, HICON, IDI_APPLICATION,
-    IMAGE_ICON, LR_SHARED, MB_ICONERROR, MB_OK, SM_CXSMICON, SM_CYSMICON, SW_RESTORE, WM_APP,
-    WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPED,
+    AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, EnumWindows, FlashWindowEx, GetCursorPos, GetSystemMetrics, GetWindow,
+    GetWindowLongPtrW, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, LoadIconW, LoadImageW, MessageBoxW, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenuEx,
+    FLASHWINFO, FLASHW_TIMERNOFG, FLASHW_TRAY, GWLP_USERDATA, GWL_EXSTYLE, GW_OWNER, HICON,
+    HMENU, IDI_APPLICATION, IMAGE_ICON, LR_SHARED, MB_ICONERROR, MB_OK, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, SM_CXSMICON, SM_CYSMICON, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
+    WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
 #[link(name = "user32")]
@@ -197,6 +201,11 @@ impl Drop for CallJobObject {
 
 const TRAY_ICON_ID: u32 = 1001;
 const WM_TRAYICON: u32 = WM_APP + 1;
+const TRAY_CMD_OPEN: u32 = 1;
+const TRAY_CMD_TOGGLE_NOTIFY: u32 = 2;
+const TRAY_CMD_OPEN_NOTIFY_SETTINGS: u32 = 3;
+const TRAY_CMD_EXIT: u32 = 4;
+const MAX_TRAY_ACTIONS: usize = 16;
 // Verified from Windows SDK 10.0.26100.0 `shellapi.h`: NIN_KEYSELECT = NIN_SELECT | NINF_KEY (1).
 const NIN_KEYSELECT_VAL: u32 = NIN_SELECT | 1;
 // Verified from Windows SDK 10.0.26100.0 `winerror.h`: HRESULT_FROM_WIN32(ERROR_CANCELLED = 1223).
@@ -537,11 +546,61 @@ impl Drop for ProfileInstanceGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    ToggleNotifications,
+    OpenNotificationSettings,
+}
+
+fn is_tray_activate_event(event: u32) -> bool {
+    matches!(
+        event,
+        WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK | NIN_SELECT | NIN_KEYSELECT_VAL
+    )
+}
+
+fn is_tray_context_menu_event(event: u32) -> bool {
+    matches!(event, WM_RBUTTONUP | WM_CONTEXTMENU)
+}
+
 struct TrayWindowState {
     tray_added: AtomicBool,
+    notifications_enabled: AtomicBool,
     hicon_raw: usize,
     taskbar_created_msg: u32,
     tip_utf16: [u16; 128],
+    pending_actions: Mutex<VecDeque<TrayAction>>,
+}
+
+impl TrayWindowState {
+    fn push_action(&self, action: TrayAction) {
+        if let Ok(mut q) = self.pending_actions.lock() {
+            if q.len() >= MAX_TRAY_ACTIONS {
+                q.pop_front();
+            }
+            q.push_back(action);
+        }
+    }
+
+    fn drain_actions(&self) -> Vec<TrayAction> {
+        self.pending_actions
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+}
+
+struct PopupMenuGuard(HMENU);
+
+impl Drop for PopupMenuGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                DestroyMenu(self.0);
+            }
+            self.0 = null_mut();
+        }
+    }
 }
 
 unsafe fn add_tray_icon_raw(hwnd: HWND, state: &TrayWindowState) -> bool {
@@ -567,9 +626,84 @@ fn restore_and_focus_self_window() {
         unsafe {
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
+            } else if IsWindowVisible(hwnd) == 0 {
+                ShowWindow(hwnd, SW_SHOW);
             }
+            BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
         }
+    }
+}
+
+unsafe fn show_tray_context_menu(hwnd: HWND, state: &TrayWindowState) {
+    let hmenu = CreatePopupMenu();
+    if hmenu.is_null() {
+        return;
+    }
+    let _menu_guard = PopupMenuGuard(hmenu);
+
+    let open_label = to_wide_null("Mở LVZ");
+    let notify_label = to_wide_null("Thông báo Windows");
+    let settings_label = to_wide_null("Cài đặt thông báo...");
+    let exit_label = to_wide_null("Thoát LVZ");
+
+    let notify_flags = MF_STRING
+        | if state.notifications_enabled.load(Ordering::Acquire) {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+
+    AppendMenuW(hmenu, MF_STRING, TRAY_CMD_OPEN as usize, open_label.as_ptr());
+    AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+    AppendMenuW(hmenu, notify_flags, TRAY_CMD_TOGGLE_NOTIFY as usize, notify_label.as_ptr());
+    AppendMenuW(
+        hmenu,
+        MF_STRING,
+        TRAY_CMD_OPEN_NOTIFY_SETTINGS as usize,
+        settings_label.as_ptr(),
+    );
+    AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+    AppendMenuW(hmenu, MF_STRING, TRAY_CMD_EXIT as usize, exit_label.as_ptr());
+
+    let mut pt = POINT { x: 0, y: 0 };
+    if GetCursorPos(&mut pt) == 0 {
+        return;
+    }
+
+    // Per MSDN TrackPopupMenuEx requirements, the hidden owner window must be foregrounded
+    // and followed by WM_NULL so the menu dismisses properly when clicking outside.
+    SetForegroundWindow(hwnd);
+    let selected = TrackPopupMenuEx(
+        hmenu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+        pt.x,
+        pt.y,
+        hwnd,
+        null(),
+    ) as u32;
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+
+    match selected {
+        TRAY_CMD_OPEN => {
+            restore_and_focus_self_window();
+        }
+        TRAY_CMD_TOGGLE_NOTIFY => {
+            let cur = state.notifications_enabled.load(Ordering::Acquire);
+            state.notifications_enabled.store(!cur, Ordering::Release);
+            state.push_action(TrayAction::ToggleNotifications);
+        }
+        TRAY_CMD_OPEN_NOTIFY_SETTINGS => {
+            state.push_action(TrayAction::OpenNotificationSettings);
+            restore_and_focus_self_window();
+        }
+        TRAY_CMD_EXIT => {
+            let main_hwnd = find_self_window_hwnd();
+            if !main_hwnd.is_null() {
+                PostMessageW(main_hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -596,15 +730,12 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         if msg == WM_TRAYICON {
             let event = (lparam as u32) & 0xFFFF;
-            if matches!(
-                event,
-                WM_LBUTTONUP
-                    | WM_LBUTTONDBLCLK
-                    | NIN_BALLOONUSERCLICK
-                    | NIN_SELECT
-                    | NIN_KEYSELECT_VAL
-            ) {
+            if is_tray_activate_event(event) {
                 restore_and_focus_self_window();
+                return 0;
+            }
+            if is_tray_context_menu_event(event) {
+                show_tray_context_menu(hwnd, state);
                 return 0;
             }
         }
@@ -683,9 +814,11 @@ impl WinNotifier {
 
             let state = Arc::new(TrayWindowState {
                 tray_added: AtomicBool::new(false),
+                notifications_enabled: AtomicBool::new(true),
                 hicon_raw: hicon as usize,
                 taskbar_created_msg,
                 tip_utf16,
+                pending_actions: Mutex::new(VecDeque::new()),
             });
             if !hwnd.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(Arc::clone(&state)) as isize);
@@ -710,7 +843,28 @@ impl WinNotifier {
         }
     }
 
+    pub fn set_notifications_enabled(&self, enabled: bool) {
+        self.state
+            .notifications_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    pub fn drain_actions(&self) -> Vec<TrayAction> {
+        self.state.drain_actions()
+    }
+
+    #[allow(dead_code)]
     pub fn notify(&mut self, title: &str, body: &str, play_sound: bool) {
+        self.notify_with_options(title, body, play_sound, true);
+    }
+
+    pub fn notify_with_options(
+        &mut self,
+        title: &str,
+        body: &str,
+        play_sound: bool,
+        flash_taskbar: bool,
+    ) {
         self.ensure_tray_icon();
         if self.hwnd.is_null() || !self.state.tray_added.load(Ordering::Acquire) {
             if play_sound {
@@ -718,7 +872,9 @@ impl WinNotifier {
                     MessageBeep(0x00000040);
                 }
             }
-            flash_app_window();
+            if flash_taskbar {
+                flash_app_window();
+            }
             return;
         }
         unsafe {
@@ -745,7 +901,9 @@ impl WinNotifier {
                 MessageBeep(0x00000040);
             }
         }
-        flash_app_window();
+        if flash_taskbar {
+            flash_app_window();
+        }
     }
 }
 
@@ -778,23 +936,35 @@ impl Drop for WinNotifier {
 
 struct FindHwndCtx {
     pid: u32,
+    tray_hwnd: usize,
     best: HWND,
     fallback: HWND,
+    hidden_fallback: HWND,
 }
 
 unsafe extern "system" fn enum_find_self_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = &mut *(lparam as *mut FindHwndCtx);
+    if hwnd as usize == ctx.tray_hwnd {
+        return 1;
+    }
     let mut win_pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, &mut win_pid);
-    if win_pid == ctx.pid && IsWindowVisible(hwnd) != 0 {
-        if ctx.fallback.is_null() {
-            ctx.fallback = hwnd;
-        }
+    if win_pid == ctx.pid {
         let is_unowned = GetWindow(hwnd, GW_OWNER).is_null();
         let is_tool = (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW) != 0;
-        if is_unowned && !is_tool {
-            ctx.best = hwnd;
-            return 0;
+        if IsWindowVisible(hwnd) != 0 {
+            if ctx.fallback.is_null() {
+                ctx.fallback = hwnd;
+            }
+            if is_unowned && !is_tool {
+                ctx.best = hwnd;
+                return 0;
+            }
+        } else if ctx.hidden_fallback.is_null() && is_unowned && !is_tool {
+            let mut title_buf = [0u16; 16];
+            if GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) > 0 {
+                ctx.hidden_fallback = hwnd;
+            }
         }
     }
     1
@@ -804,8 +974,10 @@ pub fn find_self_window_hwnd() -> HWND {
     unsafe {
         let mut ctx = FindHwndCtx {
             pid: GetCurrentProcessId(),
+            tray_hwnd: ACTIVE_TRAY_HWND.load(Ordering::Acquire),
             best: null_mut(),
             fallback: null_mut(),
+            hidden_fallback: null_mut(),
         };
         EnumWindows(
             Some(enum_find_self_window),
@@ -813,8 +985,10 @@ pub fn find_self_window_hwnd() -> HWND {
         );
         if !ctx.best.is_null() {
             ctx.best
-        } else {
+        } else if !ctx.fallback.is_null() {
             ctx.fallback
+        } else {
+            ctx.hidden_fallback
         }
     }
 }
@@ -1649,10 +1823,18 @@ pub fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>, String> {
 mod tests {
     use super::{
         build_explorer_select_target, build_legacy_filter_utf16, build_save_dialog_filters,
-        dpapi_protect, dpapi_unprotect, extract_safe_dialog_ext, move_downloaded_file,
-        profile_mutex_name, sanitize_filter_pairs, sanitize_save_png_filename,
-        sanitize_windows_filename, utf16_fixed, window_title_matches_profile, CallJobObject,
-        DialogFlightGuard, ProfileInstanceGuard,
+        dpapi_protect, dpapi_unprotect, extract_safe_dialog_ext, is_tray_activate_event,
+        is_tray_context_menu_event, move_downloaded_file, profile_mutex_name,
+        sanitize_filter_pairs, sanitize_save_png_filename, sanitize_windows_filename, utf16_fixed,
+        window_title_matches_profile, CallJobObject, DialogFlightGuard, ProfileInstanceGuard,
+        TrayAction, TrayWindowState, MAX_TRAY_ACTIONS, NIN_KEYSELECT_VAL,
+    };
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    use windows_sys::Win32::UI::Shell::{NIN_BALLOONUSERCLICK, NIN_SELECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
     };
 
     #[test]
@@ -1894,5 +2076,36 @@ mod tests {
         assert!(!params.contains(r"\\?\"), "must strip UNC verbatim prefix: {params}");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tray_events_and_action_queue_behave_correctly() {
+        assert!(is_tray_activate_event(WM_LBUTTONUP));
+        assert!(is_tray_activate_event(WM_LBUTTONDBLCLK));
+        assert!(is_tray_activate_event(NIN_BALLOONUSERCLICK));
+        assert!(is_tray_activate_event(NIN_SELECT));
+        assert!(is_tray_activate_event(NIN_KEYSELECT_VAL));
+        assert!(!is_tray_activate_event(WM_RBUTTONUP));
+
+        assert!(is_tray_context_menu_event(WM_RBUTTONUP));
+        assert!(is_tray_context_menu_event(WM_CONTEXTMENU));
+        assert!(!is_tray_context_menu_event(WM_LBUTTONUP));
+
+        let state = TrayWindowState {
+            tray_added: AtomicBool::new(true),
+            notifications_enabled: AtomicBool::new(true),
+            hicon_raw: 0,
+            taskbar_created_msg: 0,
+            tip_utf16: [0; 128],
+            pending_actions: Mutex::new(VecDeque::new()),
+        };
+        for _ in 0..20 {
+            state.push_action(TrayAction::ToggleNotifications);
+        }
+        state.push_action(TrayAction::OpenNotificationSettings);
+        let drained = state.drain_actions();
+        assert_eq!(drained.len(), MAX_TRAY_ACTIONS);
+        assert_eq!(drained.last().copied(), Some(TrayAction::OpenNotificationSettings));
+        assert!(state.drain_actions().is_empty());
     }
 }

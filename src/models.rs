@@ -1,8 +1,8 @@
 //! Core data models and UI <-> Worker channel messages.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 
 pub use crate::pin_lock::PinStatusSnapshot;
 
@@ -253,6 +253,145 @@ impl Default for AiAddonSettings {
             custom_addon_path: String::new(),
             installed_version: String::new(),
         }
+    }
+}
+
+const NOTIFICATION_SETTINGS_FILE: &str = "notification_settings.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationCategory {
+    DirectMessage,
+    GroupMessage,
+    IncomingCall,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub direct_messages: bool,
+    #[serde(default = "default_true")]
+    pub group_messages: bool,
+    #[serde(default = "default_true")]
+    pub incoming_calls: bool,
+    #[serde(default = "default_true")]
+    pub play_sound: bool,
+    #[serde(default = "default_true")]
+    pub flash_taskbar: bool,
+    #[serde(default = "default_true")]
+    pub show_preview: bool,
+    pub mute_active_focused_conv: bool,
+    pub muted_conv_ids: BTreeSet<String>,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            direct_messages: true,
+            group_messages: true,
+            incoming_calls: true,
+            play_sound: true,
+            flash_taskbar: true,
+            show_preview: true,
+            mute_active_focused_conv: false,
+            muted_conv_ids: BTreeSet::new(),
+        }
+    }
+}
+
+impl NotificationSettings {
+    pub fn is_conv_muted(&self, conv_id: &str) -> bool {
+        let key = conv_id.trim();
+        !key.is_empty() && self.muted_conv_ids.contains(key)
+    }
+
+    pub fn toggle_conv_muted(&mut self, conv_id: &str) -> bool {
+        let key = conv_id.trim();
+        if key.is_empty() {
+            return false;
+        }
+        if self.muted_conv_ids.contains(key) {
+            self.muted_conv_ids.remove(key);
+            false
+        } else {
+            self.muted_conv_ids.insert(key.to_string());
+            true
+        }
+    }
+
+    pub fn should_notify(
+        &self,
+        category: NotificationCategory,
+        conv_id: Option<&str>,
+        active_conv_id: Option<&str>,
+        window_focused: bool,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let cat_enabled = match category {
+            NotificationCategory::DirectMessage => self.direct_messages,
+            NotificationCategory::GroupMessage => self.group_messages,
+            NotificationCategory::IncomingCall => self.incoming_calls,
+        };
+        if !cat_enabled {
+            return false;
+        }
+        if matches!(
+            category,
+            NotificationCategory::DirectMessage | NotificationCategory::GroupMessage
+        ) {
+            if let Some(cid) = conv_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if self.muted_conv_ids.contains(cid) {
+                    return false;
+                }
+                if self.mute_active_focused_conv
+                    && window_focused
+                    && active_conv_id.map(str::trim) == Some(cid)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn load_from_dir(dir: &Path) -> Self {
+        std::fs::read_to_string(dir.join(NOTIFICATION_SETTINGS_FILE))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_to_dir(&self, dir: &Path) {
+        let _ = std::fs::create_dir_all(dir);
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let target = dir.join(NOTIFICATION_SETTINGS_FILE);
+            let tmp = dir.join(format!("{NOTIFICATION_SETTINGS_FILE}.tmp"));
+            if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+                if std::fs::rename(&tmp, &target).is_err() {
+                    let _ = std::fs::write(&target, json.as_bytes());
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = std::fs::write(&target, json.as_bytes());
+            }
+        }
+    }
+
+    pub fn load_saved() -> Self {
+        Self::load_from_dir(&crate::storage::Storage::data_dir())
+    }
+
+    pub fn save(&self) {
+        self.save_to_dir(&crate::storage::Storage::data_dir());
     }
 }
 
@@ -586,6 +725,8 @@ pub enum AppEvent {
     MessageSent(ChatMessage),
     MessageUpdated(ChatMessage),
     NotifyUser {
+        conv_id: String,
+        category: NotificationCategory,
         title: String,
         body: String,
     },
@@ -798,4 +939,62 @@ pub enum AppEvent {
     },
     WsStatusChanged(WsStatus),
     LoggedOut,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_settings_filtering_and_roundtrip_persistence() {
+        let mut s = NotificationSettings::default();
+        assert!(s.should_notify(NotificationCategory::DirectMessage, Some("u1"), None, false));
+        assert!(s.should_notify(NotificationCategory::GroupMessage, Some("g1"), None, false));
+        assert!(s.should_notify(NotificationCategory::IncomingCall, Some("u1"), None, false));
+
+        // Category switches
+        s.group_messages = false;
+        assert!(!s.should_notify(NotificationCategory::GroupMessage, Some("g1"), None, false));
+        assert!(s.should_notify(NotificationCategory::DirectMessage, Some("u1"), None, false));
+        s.group_messages = true;
+
+        s.incoming_calls = false;
+        assert!(!s.should_notify(NotificationCategory::IncomingCall, Some("u1"), None, false));
+        s.incoming_calls = true;
+
+        // Per-conversation mute
+        assert!(s.toggle_conv_muted("g_noisy"));
+        assert!(s.is_conv_muted("g_noisy"));
+        assert!(!s.should_notify(NotificationCategory::GroupMessage, Some("g_noisy"), None, false));
+        assert!(s.should_notify(NotificationCategory::IncomingCall, Some("g_noisy"), None, false));
+        assert!(!s.toggle_conv_muted("g_noisy"));
+        assert!(!s.is_conv_muted("g_noisy"));
+
+        // Mute active focused conversation
+        s.mute_active_focused_conv = true;
+        assert!(!s.should_notify(NotificationCategory::DirectMessage, Some("u1"), Some("u1"), true));
+        assert!(s.should_notify(NotificationCategory::DirectMessage, Some("u1"), Some("u1"), false));
+        assert!(s.should_notify(NotificationCategory::DirectMessage, Some("u2"), Some("u1"), true));
+
+        // Master switch disables everything
+        s.enabled = false;
+        assert!(!s.should_notify(NotificationCategory::DirectMessage, Some("u2"), None, false));
+        assert!(!s.should_notify(NotificationCategory::IncomingCall, Some("u2"), None, false));
+
+        // Roundtrip persistence (preserving old files missing new fields via #[serde(default)])
+        let tmp = std::env::temp_dir().join(format!("lvz_notify_cfg_{}", uuid::Uuid::new_v4()));
+        s.enabled = true;
+        s.direct_messages = false;
+        s.show_preview = false;
+        s.toggle_conv_muted("u_quiet");
+        s.save_to_dir(&tmp);
+        let loaded = NotificationSettings::load_from_dir(&tmp);
+        assert_eq!(loaded, s);
+
+        // Corrupt JSON gracefully falls back to default
+        std::fs::write(tmp.join(NOTIFICATION_SETTINGS_FILE), b"{not-valid-json").unwrap();
+        assert_eq!(NotificationSettings::load_from_dir(&tmp), NotificationSettings::default());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

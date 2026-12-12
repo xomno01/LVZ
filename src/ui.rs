@@ -10,8 +10,8 @@ use crate::map_view::{
 use crate::models::{
     AiAddonAssetInfo, AiAddonSettings, AiChatMode, AiFileAction, AiMessageRecord, AiModelItem,
     AppEvent, AuthPhase, ChatMessage, ConvMediaKind, Conversation, GlobalSearchScope,
-    GroupMemberItem, PhoneLookupUser, PinStatusSnapshot, PlaceHit, SearchHit, StickerItem,
-    UiCommand, WsStatus, AI_CONV_ID,
+    GroupMemberItem, NotificationCategory, NotificationSettings, PhoneLookupUser,
+    PinStatusSnapshot, PlaceHit, SearchHit, StickerItem, UiCommand, WsStatus, AI_CONV_ID,
 };
 use crate::pin_lock::{
     format_timeout_label, preset_index_for_secs, validate_5_digit_pin, AUTO_LOCK_PRESET_SECS,
@@ -41,7 +41,7 @@ use crate::win_native::{
     copy_image_rgba_to_clipboard, open_local_file_with_shell, pick_ai_addon_exe_file,
     pick_ai_document_or_image_file, pick_any_file, pick_photo_file, pick_save_download_path,
     reveal_file_in_explorer, sanitize_windows_filename, save_file_copy_dialog,
-    save_image_png_dialog, WinNotifier,
+    save_image_png_dialog, TrayAction, WinNotifier,
 };
 use chrono::{Datelike, Local, TimeZone};
 use egui::{
@@ -49,7 +49,7 @@ use egui::{
     Layout, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind,
     TextureHandle, TextureOptions, Vec2,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -761,7 +761,9 @@ pub struct ZaloNativeApp {
     save_dialog_in_flight: Arc<AtomicBool>,
 
     notifier: Option<WinNotifier>,
-    notifications_enabled: bool,
+    notification_settings: NotificationSettings,
+    show_notification_modal: bool,
+    notify_conv_filter: String,
     was_window_focused: bool,
     last_window_title: String,
 
@@ -973,6 +975,9 @@ impl ZaloNativeApp {
         });
         let worker = spawn_worker(event_tx, repaint);
 
+        let notification_settings = NotificationSettings::load_saved();
+        let notifier = WinNotifier::new();
+        notifier.set_notifications_enabled(notification_settings.enabled);
         let active_profile = Storage::active_profile();
         let cached_profiles = Storage::list_profiles();
         let recent_empty = HashMap::new();
@@ -985,8 +990,10 @@ impl ZaloNativeApp {
             picker_rx,
             open_dialog_in_flight: Arc::new(AtomicBool::new(false)),
             save_dialog_in_flight: Arc::new(AtomicBool::new(false)),
-            notifier: Some(WinNotifier::new()),
-            notifications_enabled: true,
+            notifier: Some(notifier),
+            notification_settings,
+            show_notification_modal: false,
+            notify_conv_filter: String::new(),
             was_window_focused: true,
             last_window_title: String::new(),
             active_profile,
@@ -1184,7 +1191,12 @@ impl ZaloNativeApp {
             open_dialog_in_flight: Arc::new(AtomicBool::new(false)),
             save_dialog_in_flight: Arc::new(AtomicBool::new(false)),
             notifier: None,
-            notifications_enabled: false,
+            notification_settings: NotificationSettings {
+                enabled: false,
+                ..NotificationSettings::default()
+            },
+            show_notification_modal: false,
+            notify_conv_filter: String::new(),
             was_window_focused: true,
             last_window_title: String::new(),
             active_profile: None,
@@ -1366,6 +1378,68 @@ impl ZaloNativeApp {
         (app, event_tx, cmd_rx)
     }
 
+    fn save_notification_settings(&self) {
+        if let Some(notifier) = &self.notifier {
+            notifier.set_notifications_enabled(self.notification_settings.enabled);
+            self.notification_settings.save();
+        }
+    }
+
+    fn resolve_notify_payload(
+        &self,
+        category: NotificationCategory,
+        conv_id: &str,
+        title: String,
+        body: String,
+    ) -> Option<(String, String)> {
+        let cid = if conv_id.trim().is_empty() {
+            None
+        } else {
+            Some(conv_id.trim())
+        };
+        if !self.notification_settings.should_notify(
+            category,
+            cid,
+            self.selected_conv_id.as_deref(),
+            self.was_window_focused,
+        ) {
+            return None;
+        }
+        if self.is_pin_locked() {
+            return Some((
+                "LVZ (Đang khóa)".to_string(),
+                "Có tin nhắn mới — mở khóa PIN để xem chi tiết.".to_string(),
+            ));
+        }
+        if !self.notification_settings.show_preview {
+            let hidden = match category {
+                NotificationCategory::IncomingCall => "Bạn có cuộc gọi Zalo đến",
+                NotificationCategory::GroupMessage => "Có tin nhắn nhóm mới",
+                NotificationCategory::DirectMessage => "Có tin nhắn mới",
+            };
+            return Some(("LVZ".to_string(), hidden.to_string()));
+        }
+        Some((title, body))
+    }
+
+    fn apply_tray_actions(&mut self, ctx: &egui::Context, actions: &[TrayAction]) {
+        for action in actions {
+            match action {
+                TrayAction::ToggleNotifications => {
+                    self.notification_settings.enabled = !self.notification_settings.enabled;
+                    self.save_notification_settings();
+                    ctx.request_repaint();
+                }
+                TrayAction::OpenNotificationSettings => {
+                    if !self.is_pin_locked() && self.auth_phase == AuthPhase::Authenticated {
+                        self.show_notification_modal = true;
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+    }
+
     fn set_theme(&mut self, ctx: &egui::Context, preset: ThemePreset) {
         self.theme = preset;
         preset.save();
@@ -1391,6 +1465,7 @@ impl ZaloNativeApp {
             || self.show_global_search
             || self.show_accounts_modal
             || self.show_theme_modal
+            || self.show_notification_modal
             || self.show_update_modal
             || self.show_ai_modal
             || self.show_pin_modal
@@ -1429,6 +1504,7 @@ impl ZaloNativeApp {
         self.show_sticker_picker = false;
         self.open_reaction_menu_id = None;
         self.open_more_menu_id = None;
+        self.show_notification_modal = false;
         self.show_pin_modal = false;
         self.clear_pin_setup_inputs();
         self.pin_unlock_input.clear();
@@ -2161,19 +2237,22 @@ impl ZaloNativeApp {
                         self.invalidate_conv_media_for_msg(&conv_id, &invalidate_kinds);
                     }
                 }
-                AppEvent::NotifyUser { title, body } => {
-                    let is_locked = self.is_pin_locked();
-                    if self.notifications_enabled {
+                AppEvent::NotifyUser {
+                    conv_id,
+                    category,
+                    title,
+                    body,
+                } => {
+                    if let Some((final_title, final_body)) =
+                        self.resolve_notify_payload(category, &conv_id, title, body)
+                    {
                         if let Some(notifier) = &mut self.notifier {
-                            if is_locked {
-                                notifier.notify(
-                                    "LVZ (Đang khóa)",
-                                    "Có tin nhắn mới — mở khóa PIN để xem chi tiết.",
-                                    true,
-                                );
-                            } else {
-                                notifier.notify(&title, &body, true);
-                            }
+                            notifier.notify_with_options(
+                                &final_title,
+                                &final_body,
+                                self.notification_settings.play_sound,
+                                self.notification_settings.flash_taskbar,
+                            );
                         }
                     }
                 }
@@ -3076,6 +3155,8 @@ impl ZaloNativeApp {
                     self.expanded_links_order.clear();
                     self.logs.clear();
                     self.fonts_dirty = false;
+                    self.show_notification_modal = false;
+                    self.notify_conv_filter.clear();
                     self.show_pin_modal = false;
                     self.clear_pin_setup_inputs();
                     self.pin_unlock_input.clear();
@@ -4273,19 +4354,25 @@ impl ZaloNativeApp {
                                             }
                                         }
                                         ui.add_space(8.0);
+                                        let muted_cnt =
+                                            self.notification_settings.muted_conv_ids.len();
+                                        let notify_tip = if !self.notification_settings.enabled {
+                                            "Thông báo Windows: ĐANG TẮT (bấm để bật/tắt từng thông báo)".to_string()
+                                        } else if muted_cnt > 0 {
+                                            format!("Thông báo Windows: ĐANG BẬT ({muted_cnt} hội thoại tắt) — bấm để cài đặt")
+                                        } else {
+                                            "Thông báo Windows: ĐANG BẬT — bấm để bật/tắt từng thông báo".to_string()
+                                        };
                                         if paint_rail_icon_btn(
                                             ui,
-                                            RailIcon::Bell(self.notifications_enabled),
-                                            if self.notifications_enabled {
-                                                "Thông báo Windows: ĐANG BẬT (bấm để tắt)"
-                                            } else {
-                                                "Thông báo Windows: ĐANG TẮT (bấm để bật)"
-                                            },
-                                            self.notifications_enabled,
+                                            RailIcon::Bell(self.notification_settings.enabled),
+                                            &notify_tip,
+                                            self.show_notification_modal
+                                                || self.notification_settings.enabled,
                                             &t,
                                         ) {
-                                            self.notifications_enabled =
-                                                !self.notifications_enabled;
+                                            self.show_notification_modal =
+                                                !self.show_notification_modal;
                                         }
                                         ui.add_space(8.0);
                                         if paint_rail_icon_btn(
@@ -4361,6 +4448,7 @@ impl ZaloNativeApp {
             open_ai_settings,
             toggle_pin,
             toggle_unread,
+            toggle_mute,
             open_info,
         } = render_conv_list_side_panel_with_ai(
             ctx,
@@ -4370,6 +4458,7 @@ impl ZaloNativeApp {
             self.selected_conv_id.as_deref(),
             &self.avatar_textures,
             &self.failed_images,
+            &self.notification_settings.muted_conv_ids,
             self.lightbox.is_none(),
             Some(&ai_card),
             t,
@@ -4404,6 +4493,10 @@ impl ZaloNativeApp {
                     mark_unread: unread,
                 });
             }
+        }
+        if let Some(cid) = toggle_mute {
+            self.notification_settings.toggle_conv_muted(&cid);
+            self.save_notification_settings();
         }
         if let Some(cid) = open_info {
             if self.selected_conv_id.as_deref() != Some(cid.as_str()) {
@@ -4539,10 +4632,11 @@ impl ZaloNativeApp {
                 }
                 if header_actions.test_notify {
                     if let Some(notifier) = &mut self.notifier {
-                        notifier.notify(
+                        notifier.notify_with_options(
                             "LVZ — Thông báo",
-                            "Thông báo Windows + âm báo đang hoạt động bình thường!",
-                            true,
+                            "Thông báo Windows đang hoạt động bình thường!",
+                            self.notification_settings.play_sound,
+                            self.notification_settings.flash_taskbar,
                         );
                     }
                 }
@@ -7973,6 +8067,24 @@ impl ZaloNativeApp {
                                     is_group: conv.is_group,
                                     pin: !conv.is_pinned,
                                 });
+                            }
+                            let conv_muted = self.notification_settings.is_conv_muted(&conv.id);
+                            if paint_pill_button(
+                                ui,
+                                if conv_muted { "Bật TB" } else { "Tắt TB" },
+                                conv_muted,
+                                act_r,
+                                &t,
+                            )
+                            .on_hover_text(if conv_muted {
+                                "Thông báo tin nhắn hội thoại này đang TẮT — bấm để bật lại"
+                            } else {
+                                "Bấm để tắt thông báo tin nhắn của riêng hội thoại này"
+                            })
+                            .clicked()
+                            {
+                                self.notification_settings.toggle_conv_muted(&conv.id);
+                                self.save_notification_settings();
                             }
                             if paint_pill_button(
                                 ui,
@@ -13434,6 +13546,314 @@ impl ZaloNativeApp {
         }
     }
 
+    fn render_notification_settings_modal(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_notification_modal;
+        let t = self.theme.spec();
+        let max_sz = modal_inner_max_size(ctx, Vec2::new(280.0, 220.0));
+        let modal_w = 500.0_f32.min((max_sz.x - 12.0).max(260.0));
+        let modal_h = 520.0_f32.min((max_sz.y - 24.0).max(200.0));
+
+        let mut close_clicked = false;
+        let mut send_test_notify = false;
+        let mut changed = false;
+
+        egui::Window::new("Cài đặt thông báo")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_size(Vec2::new(modal_w, modal_h))
+            .max_size(max_sz)
+            .constrain_to(ctx.screen_rect())
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width((modal_w - 20.0).max(220.0));
+                ScrollArea::vertical()
+                    .id_salt("lvz-notify-settings-scroll")
+                    .max_height((modal_h - 46.0).max(150.0))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        // Section 1: Per-type notification toggles
+                        Frame::new()
+                            .fill(t.input_bg)
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if self.notification_settings.enabled {
+                                    t.online_dot
+                                } else {
+                                    t.border
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Bật/tắt từng loại thông báo")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(t.text_primary),
+                                );
+                                ui.add_space(6.0);
+                                if ui
+                                    .checkbox(
+                                        &mut self.notification_settings.enabled,
+                                        "Bật thông báo Windows",
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.add_space(4.0);
+                                ui.add_enabled_ui(self.notification_settings.enabled, |ui| {
+                                    if ui
+                                        .checkbox(
+                                            &mut self.notification_settings.direct_messages,
+                                            "Tin nhắn 1-1",
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut self.notification_settings.group_messages,
+                                            "Tin nhắn nhóm",
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut self.notification_settings.incoming_calls,
+                                            "Cuộc gọi đến",
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut self.notification_settings.play_sound,
+                                            "Âm thanh thông báo",
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut self.notification_settings.flash_taskbar,
+                                            "Nhấp nháy biểu tượng Taskbar",
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut self.notification_settings.show_preview,
+                                            "Hiển thị nội dung xem trước tin nhắn",
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    if ui
+                                        .checkbox(
+                                            &mut self
+                                                .notification_settings
+                                                .mute_active_focused_conv,
+                                            "Không báo khi đang mở & xem đúng hội thoại",
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if paint_pill_button(
+                                        ui,
+                                        "Gửi thông báo thử",
+                                        false,
+                                        CornerRadius::same(10),
+                                        &t,
+                                    )
+                                    .clicked()
+                                    {
+                                        send_test_notify = true;
+                                    }
+                                    ui.label(
+                                        RichText::new("Mẹo: Chuột phải biểu tượng LVZ ở Taskbar/khay hệ thống để Mở / Tắt nhanh / Thoát.")
+                                            .size(11.0)
+                                            .color(t.text_muted),
+                                    );
+                                });
+                            });
+
+                        ui.add_space(10.0);
+
+                        // Section 2: Per-conversation notification toggles
+                        Frame::new()
+                            .fill(t.input_bg)
+                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Thông báo theo từng hội thoại")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(t.text_primary),
+                                    );
+                                    let muted_cnt =
+                                        self.notification_settings.muted_conv_ids.len();
+                                    ui.label(
+                                        RichText::new(format!("({muted_cnt} đang tắt)"))
+                                            .size(11.5)
+                                            .color(if muted_cnt > 0 {
+                                                t.accent
+                                            } else {
+                                                t.text_muted
+                                            }),
+                                    );
+                                    if muted_cnt > 0
+                                        && paint_pill_button(
+                                            ui,
+                                            "Bật lại tất cả",
+                                            false,
+                                            CornerRadius::same(9),
+                                            &t,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.notification_settings.muted_conv_ids.clear();
+                                        changed = true;
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.notify_conv_filter)
+                                        .id(egui::Id::new("lvz_notify_conv_filter_input"))
+                                        .hint_text("Tìm nhanh hội thoại để bật/tắt thông báo...")
+                                        .desired_width(ui.available_width()),
+                                );
+                                ui.add_space(6.0);
+
+                                let q = self.notify_conv_filter.trim().to_lowercase();
+                                let mut row_convs: Vec<(String, String, bool)> = self
+                                    .conversations
+                                    .iter()
+                                    .filter(|c| c.id != AI_CONV_ID)
+                                    .filter(|c| {
+                                        q.is_empty() || c.name.to_lowercase().contains(&q)
+                                    })
+                                    .map(|c| (c.id.clone(), c.name.clone(), c.is_group))
+                                    .collect();
+                                row_convs.sort_by(|a, b| {
+                                    let ma = self.notification_settings.is_conv_muted(&a.0);
+                                    let mb = self.notification_settings.is_conv_muted(&b.0);
+                                    mb.cmp(&ma).then_with(|| a.1.cmp(&b.1))
+                                });
+
+                                if row_convs.is_empty() {
+                                    ui.label(
+                                        RichText::new("Chưa có hội thoại nào khớp.")
+                                            .size(11.5)
+                                            .color(t.text_muted),
+                                    );
+                                } else {
+                                    ScrollArea::vertical()
+                                        .id_salt("lvz-notify-conv-list")
+                                        .max_height(180.0)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            for (cid, name, is_group) in row_convs {
+                                                let is_muted = self
+                                                    .notification_settings
+                                                    .is_conv_muted(&cid);
+                                                let tag = if is_group { "[Nhóm]" } else { "[1-1]" };
+                                                ui.horizontal(|ui| {
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            if paint_pill_button(
+                                                                ui,
+                                                                if is_muted {
+                                                                    "Đang tắt"
+                                                                } else {
+                                                                    "Đang bật"
+                                                                },
+                                                                !is_muted,
+                                                                CornerRadius::same(9),
+                                                                &t,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                self.notification_settings
+                                                                    .toggle_conv_muted(&cid);
+                                                                changed = true;
+                                                            }
+                                                            ui.with_layout(
+                                                                Layout::left_to_right(Align::Center),
+                                                                |ui| {
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            RichText::new(format!(
+                                                                                "{tag} {name}"
+                                                                            ))
+                                                                            .size(12.0)
+                                                                            .color(if is_muted {
+                                                                                t.text_muted
+                                                                            } else {
+                                                                                t.text_primary
+                                                                            }),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                },
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                                ui.add_space(3.0);
+                                            }
+                                        });
+                                }
+                            });
+                    });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if paint_pill_button(ui, "Đóng", false, CornerRadius::same(10), &t).clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+
+        self.show_notification_modal = open && !close_clicked;
+        if changed {
+            self.save_notification_settings();
+        }
+        if send_test_notify {
+            if let Some(notifier) = &mut self.notifier {
+                notifier.notify_with_options(
+                    "LVZ — Thông báo thử",
+                    "Cài đặt thông báo Windows đang hoạt động bình thường!",
+                    self.notification_settings.play_sound,
+                    self.notification_settings.flash_taskbar,
+                );
+            } else {
+                self.toast = Some((
+                    "Thông báo thử chỉ chạy trên bản Windows GUI.".to_string(),
+                    false,
+                    Instant::now(),
+                ));
+            }
+        }
+    }
+
     fn render_pin_settings_modal(&mut self, ctx: &egui::Context) {
         let mut open = self.show_pin_modal;
         let t = self.theme.spec();
@@ -13794,6 +14214,14 @@ impl ZaloNativeApp {
     fn render_app_frame(&mut self, ctx: &egui::Context) {
         self.drain_picker_results();
         self.drain_events(ctx);
+        let tray_actions = self
+            .notifier
+            .as_ref()
+            .map(WinNotifier::drain_actions)
+            .unwrap_or_default();
+        if !tray_actions.is_empty() {
+            self.apply_tray_actions(ctx, &tray_actions);
+        }
 
         // Track active IME composition state (e.g. Vietnamese Telex/VNI) and real user activity for idle auto-lock.
         let mut had_user_activity = false;
@@ -13885,6 +14313,7 @@ impl ZaloNativeApp {
             || self.ai_send_modal.is_some()
             || self.show_accounts_modal
             || self.show_theme_modal
+            || self.show_notification_modal
             || self.show_update_modal
             || self.show_ai_modal
             || self.show_pin_modal;
@@ -13947,6 +14376,7 @@ impl ZaloNativeApp {
             || self.show_ai_modal
             || self.show_pin_modal
             || self.show_theme_modal
+            || self.show_notification_modal
             || self.show_accounts_modal
             || self.ai_send_modal.is_some()
             || self.map_modal.is_some()
@@ -13969,6 +14399,8 @@ impl ZaloNativeApp {
                 self.show_update_modal = false;
             } else if self.show_theme_modal {
                 self.show_theme_modal = false;
+            } else if self.show_notification_modal {
+                self.show_notification_modal = false;
             } else if self.show_accounts_modal {
                 self.show_accounts_modal = false;
             } else if self.map_modal.is_some() {
@@ -14020,6 +14452,9 @@ impl ZaloNativeApp {
         }
         if self.show_theme_modal {
             self.render_theme_modal(ctx);
+        }
+        if self.show_notification_modal {
+            self.render_notification_settings_modal(ctx);
         }
         if self.show_update_modal {
             self.render_update_modal(ctx);
@@ -15597,6 +16032,7 @@ struct ConvListRenderOutput {
     open_ai_settings: bool,
     toggle_pin: Option<(String, bool)>,
     toggle_unread: Option<(String, bool)>,
+    toggle_mute: Option<String>,
     open_info: Option<String>,
 }
 
@@ -16002,6 +16438,7 @@ fn render_conv_list_side_panel_ex(
         selected_conv_id,
         avatar_textures,
         failed_images,
+        &BTreeSet::new(),
         text_interactive,
         None,
         t,
@@ -16017,6 +16454,7 @@ fn render_conv_list_side_panel_with_ai(
     selected_conv_id: Option<&str>,
     avatar_textures: &HashMap<String, TextureHandle>,
     failed_images: &HashSet<String>,
+    muted_conv_ids: &BTreeSet<String>,
     text_interactive: bool,
     ai_card: Option<&AiSidebarCardState>,
     t: ThemeSpec,
@@ -16027,6 +16465,7 @@ fn render_conv_list_side_panel_with_ai(
     let mut open_ai_settings = false;
     let mut toggle_pin: Option<(String, bool)> = None;
     let mut toggle_unread: Option<(String, bool)> = None;
+    let mut toggle_mute: Option<String> = None;
     let mut open_info: Option<String> = None;
 
     let screen_w = ctx.screen_rect().width();
@@ -16201,6 +16640,26 @@ fn render_conv_list_side_panel_with_ai(
                                                         ui.with_layout(
                                                             Layout::left_to_right(Align::Center),
                                                             |ui| {
+                                                                if muted_conv_ids.contains(&c.id) {
+                                                                    Frame::new()
+                                                                        .fill(t.quote_bg)
+                                                                        .corner_radius(
+                                                                            CornerRadius::same(6),
+                                                                        )
+                                                                        .inner_margin(
+                                                                            Margin::symmetric(5, 1),
+                                                                        )
+                                                                        .show(ui, |ui| {
+                                                                            ui.label(
+                                                                                RichText::new(
+                                                                                    "Tắt TB",
+                                                                                )
+                                                                                .size(9.5)
+                                                                                .strong()
+                                                                                .color(t.text_muted),
+                                                                            );
+                                                                        });
+                                                                }
                                                                 if c.is_pinned {
                                                                     Frame::new()
                                                                         .fill(t.quote_bg)
@@ -16401,6 +16860,17 @@ fn render_conv_list_side_panel_with_ai(
                                 toggle_unread = Some((c.id.clone(), c.unread_count == 0));
                                 ui.close_menu();
                             }
+                            if ui
+                                .button(if muted_conv_ids.contains(&c.id) {
+                                    "Bật thông báo hội thoại"
+                                } else {
+                                    "Tắt thông báo hội thoại"
+                                })
+                                .clicked()
+                            {
+                                toggle_mute = Some(c.id.clone());
+                                ui.close_menu();
+                            }
                             if ui.button("Kho ảnh, file & thông tin").clicked() {
                                 open_info = Some(c.id.clone());
                                 ui.close_menu();
@@ -16427,6 +16897,7 @@ fn render_conv_list_side_panel_with_ai(
         open_ai_settings,
         toggle_pin,
         toggle_unread,
+        toggle_mute,
         open_info,
     }
 }
@@ -20017,6 +20488,7 @@ mod tests {
                         busy: false,
                         model_label: "gpt-6.1-sol".to_string(),
                     };
+                    let empty_muted = BTreeSet::new();
                     let _ = render_conv_list_side_panel_with_ai(
                         ctx,
                         &mut app.search_query,
@@ -20025,6 +20497,7 @@ mod tests {
                         app.selected_conv_id.as_deref(),
                         &app.avatar_textures,
                         &app.failed_images,
+                        &empty_muted,
                         true,
                         Some(&ai_card),
                         t,
@@ -20585,5 +21058,117 @@ mod tests {
             }
         }
         assert!(saw_global, "expected immediate SearchGlobal on Enter");
+    }
+
+    #[test]
+    fn notification_settings_modal_and_per_conv_mute_render_cleanly() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        let (mut app, _ev_tx, _cmd_rx) = ZaloNativeApp::new_for_test();
+        app.auth_phase = AuthPhase::Authenticated;
+        app.conversations.push(test_conv("u1", "1", false));
+        app.conversations.push(test_conv("g10", "10", true));
+        app.selected_conv_id = Some("u1".to_string());
+        app.notification_settings.enabled = true;
+        app.notification_settings.toggle_conv_muted("g10");
+
+        // 1. Per-conv mute, category toggles, active-focused mute, and show_preview redaction
+        assert_eq!(
+            app.resolve_notify_payload(
+                NotificationCategory::GroupMessage,
+                "g10",
+                "Nhóm ồn".to_string(),
+                "Spam".to_string(),
+            ),
+            None
+        );
+        assert_eq!(
+            app.resolve_notify_payload(
+                NotificationCategory::DirectMessage,
+                "u1",
+                "Alice".to_string(),
+                "Hello".to_string(),
+            ),
+            Some(("Alice".to_string(), "Hello".to_string()))
+        );
+        app.notification_settings.show_preview = false;
+        assert_eq!(
+            app.resolve_notify_payload(
+                NotificationCategory::DirectMessage,
+                "u1",
+                "Alice".to_string(),
+                "Secret".to_string(),
+            ),
+            Some(("LVZ".to_string(), "Có tin nhắn mới".to_string()))
+        );
+        app.notification_settings.show_preview = true;
+        app.notification_settings.group_messages = false;
+        assert_eq!(
+            app.resolve_notify_payload(
+                NotificationCategory::GroupMessage,
+                "g99",
+                "Nhóm".to_string(),
+                "Hi".to_string(),
+            ),
+            None
+        );
+        assert_eq!(
+            app.resolve_notify_payload(
+                NotificationCategory::IncomingCall,
+                "g99",
+                "Cuộc gọi Zalo đến".to_string(),
+                "Ai đó đang gọi".to_string(),
+            ),
+            Some(("Cuộc gọi Zalo đến".to_string(), "Ai đó đang gọi".to_string()))
+        );
+
+        // 2. Tray actions respect PIN lock state
+        app.pin_state.enabled = true;
+        app.pin_state.locked = true;
+        app.apply_tray_actions(&ctx, &[TrayAction::OpenNotificationSettings]);
+        assert!(!app.show_notification_modal);
+
+        app.pin_state.locked = false;
+        app.apply_tray_actions(&ctx, &[TrayAction::OpenNotificationSettings]);
+        assert!(app.show_notification_modal);
+
+        app.apply_tray_actions(&ctx, &[TrayAction::ToggleNotifications]);
+        assert!(!app.notification_settings.enabled);
+        app.apply_tray_actions(&ctx, &[TrayAction::ToggleNotifications]);
+        assert!(app.notification_settings.enabled);
+
+        // 3. Modal renders within both 640x480 and 780x540 bounds cleanly
+        for (w, h) in [(640.0_f32, 480.0_f32), (780.0_f32, 540.0_f32)] {
+            let modal_ctx = egui::Context::default();
+            install_system_fonts(&modal_ctx, false, false);
+            let mut last_out = None;
+            for frame in 0..3 {
+                last_out = Some(modal_ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, h))),
+                        time: Some(frame as f64 * 0.05),
+                        ..Default::default()
+                    },
+                    |ctx| app.render_notification_settings_modal(ctx),
+                ));
+            }
+            let win_id = egui::Id::new("Cài đặt thông báo");
+            let rect = modal_ctx
+                .memory(|m| m.area_rect(win_id))
+                .expect("notification modal area rect");
+            assert!(
+                rect.left() >= -1.0 && rect.right() <= w + 1.0 && rect.top() >= -1.0 && rect.bottom() <= h + 1.0,
+                "notification modal exceeded {w}x{h}: {rect:?}"
+            );
+            let texts = collect_painted_texts(last_out.as_ref().expect("notify modal out"));
+            assert!(texts.contains("Bật thông báo Windows"));
+            assert!(texts.contains("Tin nhắn 1-1"));
+            assert!(texts.contains("Tin nhắn nhóm"));
+            assert!(texts.contains("Cuộc gọi đến"));
+            assert!(texts.contains("Âm thanh thông báo"));
+            assert!(texts.contains("Nhấp nháy biểu tượng Taskbar"));
+            assert!(texts.contains("Hiển thị nội dung xem trước tin nhắn"));
+            assert!(texts.contains("Thông báo theo từng hội thoại"));
+        }
     }
 }
