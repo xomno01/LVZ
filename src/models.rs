@@ -88,6 +88,36 @@ pub struct ChatMessage {
     pub msg_type: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedMessage {
+    pub topic_id: String,
+    pub topic_type: i32,
+    pub conv_id: String,
+    pub msg_id: String,
+    pub cli_msg_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub preview: String,
+    pub thumb_url: String,
+    pub href: String,
+    pub create_time_ms: i64,
+    pub msg_timestamp_ms: i64,
+    pub board_version: i64,
+}
+
+impl PinnedMessage {
+    pub fn kind_label(&self) -> &'static str {
+        match self.topic_type {
+            crate::config::board_topic_type::TEXT => "Ghi chú",
+            crate::config::board_topic_type::LINK => "Liên kết",
+            crate::config::board_topic_type::MESSAGE => "Tin nhắn",
+            crate::config::board_topic_type::POLL => "Bình chọn",
+            crate::config::board_topic_type::REMINDER => "Nhắc hẹn",
+            _ => "Đã ghim",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StickerItem {
     pub id: i64,
@@ -705,6 +735,25 @@ pub enum UiCommand {
         mode: LoginClientMode,
         relogin: bool,
     },
+    LoadPinnedMessages {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        force_remote: bool,
+    },
+    PinMessage {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        msg: Box<ChatMessage>,
+    },
+    UnpinMessage {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+        topic_id: String,
+        topic_type: i32,
+    },
     Shutdown,
     Logout,
 }
@@ -733,6 +782,12 @@ pub enum AppEvent {
     },
     ConversationsLoaded(Vec<Conversation>),
     ConversationUpdated(Conversation),
+    PinnedMessagesLoaded {
+        conv_id: String,
+        items: Vec<PinnedMessage>,
+        #[allow(dead_code)]
+        board_version: i64,
+    },
     MessagesLoaded {
         conv_id: String,
         messages: Vec<ChatMessage>,

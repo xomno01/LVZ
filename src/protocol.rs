@@ -20,12 +20,14 @@ use crate::call_bridge::{
     GroupCallInfo,
 };
 use crate::config::{
+    board_topic_type, cli_msg_type,
     ws_cmd::{self, NONE_IDS_QUEUES},
     ws_sub, API_VERSION, AUTH_DOMAIN, DEFAULT_CHAT_DOMAIN, DEFAULT_CONVERSATION_DOMAIN,
-    DEFAULT_FILE_DOMAIN, DEFAULT_FRIEND_DOMAIN, DEFAULT_GROUP_CLOUD_DOMAIN, DEFAULT_GROUP_DOMAIN,
-    DEFAULT_LABEL_DOMAIN, DEFAULT_MEDIA_STORE_DOMAIN, DEFAULT_MEDIA_STORE_SEND2ME_DOMAIN,
-    DEFAULT_PROFILE_DOMAIN, DEFAULT_REACTION_DOMAIN, DEFAULT_STICKER_DOMAIN,
-    DEFAULT_VOICE_CALL_DOMAIN, LVZ_PUBLIC_USER_AGENT, USER_AGENT,
+    DEFAULT_FILE_DOMAIN, DEFAULT_FRIEND_DOMAIN, DEFAULT_GROUP_BOARD_DOMAIN,
+    DEFAULT_GROUP_CLOUD_DOMAIN, DEFAULT_GROUP_DOMAIN, DEFAULT_LABEL_DOMAIN,
+    DEFAULT_MEDIA_STORE_DOMAIN, DEFAULT_MEDIA_STORE_SEND2ME_DOMAIN, DEFAULT_PROFILE_DOMAIN,
+    DEFAULT_REACTION_DOMAIN, DEFAULT_STICKER_DOMAIN, DEFAULT_VOICE_CALL_DOMAIN,
+    LVZ_PUBLIC_USER_AGENT, USER_AGENT,
 };
 use crate::crypto::{
     random_hex, session_decode_aes, session_encode_aes, ws_build_frame,
@@ -39,8 +41,8 @@ use crate::mobile_sync::{
 use crate::models::{
     AiAddonAssetInfo, AiAddonSettings, AiChatMode, AiFileAction, AiMessageRecord, AppEvent,
     AuthPhase, ChatMessage, ConvMediaKind, Conversation, GroupMemberItem, LoginClientMode,
-    NotificationCategory, PhoneLookupUser, PinStatusSnapshot, QrData, SessionInfo, StickerItem,
-    UiCommand, WsStatus,
+    NotificationCategory, PhoneLookupUser, PinStatusSnapshot, PinnedMessage, QrData, SessionInfo,
+    StickerItem, UiCommand, WsStatus,
 };
 use crate::pin_lock::{
     format_timeout_label, preset_index_for_secs, protect_pin_record_b64, remaining_cooldown_secs,
@@ -3554,9 +3556,23 @@ async fn worker_main(
                                 return;
                             }
                             let loaded = with_read_only_storage(&deps.storage, |st| {
-                                st.load_messages_around(&conv_id, &target_msg_id, target_ts, 150)
+                                let resolved_id = st
+                                    .find_message_by_id_or_cli(
+                                        &conv_id,
+                                        &target_msg_id,
+                                        &target_msg_id,
+                                    )
+                                    .map(|m| m.msg_id)
+                                    .unwrap_or_else(|| target_msg_id.clone());
+                                let msgs = st.load_messages_around(
+                                    &conv_id,
+                                    &resolved_id,
+                                    target_ts,
+                                    150,
+                                )?;
+                                Ok::<(String, Vec<ChatMessage>), String>((resolved_id, msgs))
                             });
-                            if let Some(Ok(msgs)) = loaded {
+                            if let Some(Ok((resolved_id, msgs))) = loaded {
                                 if !deps.is_current_session() {
                                     return;
                                 }
@@ -3575,7 +3591,7 @@ async fn worker_main(
                                     req_id,
                                     conv_id,
                                     messages: msgs,
-                                    target_msg_id,
+                                    target_msg_id: resolved_id,
                                 });
                             }
                         });
@@ -3640,6 +3656,39 @@ async fn worker_main(
                             let deps = ctx.deps();
                             tokio::spawn(async move {
                                 handle_toggle_pin_conversation(deps, sess, conv_id, peer_id, is_group, pin).await;
+                            });
+                        }
+                    }
+                    UiCommand::LoadPinnedMessages { conv_id, peer_id, is_group, force_remote } => {
+                        let deps = ctx.deps();
+                        let sess = ctx.session.clone();
+                        tokio::spawn(async move {
+                            handle_load_pinned_messages(deps, sess, conv_id, peer_id, is_group, force_remote).await;
+                        });
+                    }
+                    UiCommand::PinMessage { conv_id, peer_id, is_group, msg } => {
+                        if let Some(sess) = ctx.session.clone() {
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_pin_message(deps, sess, conv_id, peer_id, is_group, *msg).await;
+                            });
+                        } else {
+                            ctx.emit(AppEvent::ToastNotice {
+                                message: "Cần đăng nhập trước khi ghim tin nhắn.".to_string(),
+                                is_error: true,
+                            });
+                        }
+                    }
+                    UiCommand::UnpinMessage { conv_id, peer_id, is_group, topic_id, topic_type } => {
+                        if let Some(sess) = ctx.session.clone() {
+                            let deps = ctx.deps();
+                            tokio::spawn(async move {
+                                handle_unpin_message(deps, sess, conv_id, peer_id, is_group, topic_id, topic_type).await;
+                            });
+                        } else {
+                            ctx.emit(AppEvent::ToastNotice {
+                                message: "Cần đăng nhập trước khi bỏ ghim tin nhắn.".to_string(),
+                                is_error: true,
                             });
                         }
                     }
@@ -4057,6 +4106,42 @@ async fn worker_main(
                             tokio::spawn(async move {
                                 refresh_pins_and_unreads(&deps, &sess).await;
                             });
+                        }
+                    }
+                    InternalMsg::RefreshPinnedMessages { conv_id, peer_id, is_group } => {
+                        let deps = ctx.deps();
+                        let sess = ctx.session.clone();
+                        tokio::spawn(async move {
+                            handle_load_pinned_messages(deps, sess, conv_id, peer_id, is_group, true).await;
+                        });
+                    }
+                    InternalMsg::RefreshActivePinnedMessages => {
+                        let active_cid = ctx
+                            .active_conv_id
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone());
+                        if let Some(cid) = active_cid {
+                            let conv_opt = ctx
+                                .storage
+                                .lock()
+                                .ok()
+                                .and_then(|st| st.get_conversation(&cid));
+                            if let Some(conv) = conv_opt {
+                                let deps = ctx.deps();
+                                let sess = ctx.session.clone();
+                                tokio::spawn(async move {
+                                    handle_load_pinned_messages(
+                                        deps,
+                                        sess,
+                                        conv.id,
+                                        conv.peer_id,
+                                        conv.is_group,
+                                        true,
+                                    )
+                                    .await;
+                                });
+                            }
                         }
                     }
                     InternalMsg::TransferAfterLoginReceived { temp_key, imei, ts } => {
@@ -5556,6 +5641,12 @@ enum InternalMsg {
     UnknownGroupsDiscovered(Vec<String>),
     StickersDiscovered(Vec<(String, String, i64)>),
     RefreshPinsAndUnreads,
+    RefreshPinnedMessages {
+        conv_id: String,
+        peer_id: String,
+        is_group: bool,
+    },
+    RefreshActivePinnedMessages,
     TransferAfterLoginReceived {
         temp_key: String,
         imei: String,
@@ -10595,6 +10686,32 @@ async fn post_form_encrypted_checked(
     Ok(dec)
 }
 
+async fn get_encrypted_checked(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    url: &str,
+    payload: &Value,
+) -> Result<Value, String> {
+    let enc = session_encode_aes(&session.zpw_enk, &payload.to_string())?;
+    let resp = http
+        .get(url)
+        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+        .query(&[
+            ("zpw_ver", API_VERSION.to_string()),
+            ("zpw_type", session.api_type().to_string()),
+            ("params", enc),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Network err: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    parse_encrypted_api_response(&session.zpw_enk, &body, true)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_send_location(
     deps: WorkerDeps,
@@ -11872,6 +11989,736 @@ async fn handle_toggle_pin_conversation(
             deps.log(format!("[PIN] Failed ({conv_id}): {e}"));
             deps.emit_if_current(AppEvent::ToastNotice {
                 message: format!("Cập nhật ghim thất bại: {e}"),
+                is_error: true,
+            });
+        }
+    }
+}
+
+pub fn map_msg_type_to_cli_msg_type(msg_type: &str) -> i32 {
+    let mt = msg_type.trim().to_ascii_lowercase();
+    if mt.starts_with("chat.photo") {
+        cli_msg_type::PHOTO
+    } else if mt.starts_with("chat.video") {
+        cli_msg_type::VIDEO
+    } else if mt == "share.file" || mt.contains("file") {
+        cli_msg_type::FILE
+    } else if mt.contains("sticker") {
+        cli_msg_type::STICKER
+    } else if mt.contains("voice") {
+        cli_msg_type::VOICE
+    } else if mt.contains("gif") {
+        cli_msg_type::GIF
+    } else if mt.contains("doodle") {
+        cli_msg_type::DOODLE
+    } else if mt.contains("location") {
+        cli_msg_type::LOCATION
+    } else if mt == "chat.recommended" {
+        cli_msg_type::CONTACT
+    } else if mt == "chat.link" {
+        cli_msg_type::LINK
+    } else {
+        cli_msg_type::TEXT
+    }
+}
+
+pub fn build_pin_message_topic_params(msg: &ChatMessage, self_uid: &str) -> Value {
+    let sender_uid = if msg.is_self || msg.sender_id.trim().is_empty() || msg.sender_id.trim() == "0" {
+        self_uid.trim()
+    } else {
+        msg.sender_id.trim()
+    };
+    let cli_id = if msg.cli_msg_id.trim().is_empty() {
+        msg.msg_id.trim()
+    } else {
+        msg.cli_msg_id.trim()
+    };
+    let mapped_type = map_msg_type_to_cli_msg_type(&msg.msg_type);
+    let title = msg.content.trim().to_string();
+    let mut obj = serde_json::Map::new();
+    obj.insert("client_msg_id".to_string(), json!(cli_id));
+    obj.insert("global_msg_id".to_string(), json!(msg.msg_id.trim()));
+    obj.insert("senderUid".to_string(), json!(sender_uid));
+    obj.insert("senderName".to_string(), json!(msg.sender_name.trim()));
+    obj.insert("title".to_string(), json!(title));
+    obj.insert("msg_type".to_string(), json!(mapped_type));
+    if !msg.thumb_url.trim().is_empty() && is_safe_http_url(msg.thumb_url.trim()) {
+        obj.insert("thumb".to_string(), json!(msg.thumb_url.trim()));
+    }
+    if !msg.file_url.trim().is_empty()
+        && is_safe_http_url(msg.file_url.trim())
+        && (msg.msg_type == "chat.recommended" || msg.msg_type == "chat.link")
+    {
+        obj.insert("href".to_string(), json!(msg.file_url.trim()));
+    }
+    Value::Object(obj)
+}
+
+fn fallback_pinned_preview(topic_type: i32, cli_type: Option<i64>, msg_type_str: &str) -> String {
+    if topic_type == board_topic_type::POLL {
+        return "[Bình chọn]".to_string();
+    }
+    if topic_type == board_topic_type::REMINDER {
+        return "[Nhắc hẹn]".to_string();
+    }
+    if topic_type == board_topic_type::LINK {
+        return "[Liên kết]".to_string();
+    }
+    match cli_type.map(|v| v as i32) {
+        Some(cli_msg_type::PHOTO) => "[Hình ảnh]".to_string(),
+        Some(cli_msg_type::VIDEO) => "[Video]".to_string(),
+        Some(cli_msg_type::FILE) => "[Tập tin]".to_string(),
+        Some(cli_msg_type::STICKER) => "[Sticker]".to_string(),
+        Some(cli_msg_type::VOICE) => "[Tin nhắn thoại]".to_string(),
+        Some(cli_msg_type::GIF) => "[GIF]".to_string(),
+        Some(cli_msg_type::LOCATION) => "[Vị trí]".to_string(),
+        Some(cli_msg_type::DOODLE) => "[Hình vẽ]".to_string(),
+        Some(cli_msg_type::LINK) => "[Liên kết]".to_string(),
+        _ => {
+            let lower = msg_type_str.trim().to_ascii_lowercase();
+            if lower.contains("photo") {
+                "[Hình ảnh]".to_string()
+            } else if lower.contains("video") {
+                "[Video]".to_string()
+            } else if lower.contains("file") {
+                "[Tập tin]".to_string()
+            } else if lower.contains("sticker") {
+                "[Sticker]".to_string()
+            } else if lower.contains("voice") {
+                "[Tin nhắn thoại]".to_string()
+            } else if lower.contains("location") {
+                "[Vị trí]".to_string()
+            } else {
+                "Tin nhắn đã ghim".to_string()
+            }
+        }
+    }
+}
+
+fn is_generic_pin_preview(s: &str) -> bool {
+    matches!(
+        s.trim(),
+        "" | "Tin nhắn đã ghim"
+            | "[Hình ảnh]"
+            | "[Video]"
+            | "[Tập tin]"
+            | "[Sticker]"
+            | "[Tin nhắn thoại]"
+            | "[GIF]"
+            | "[Vị trí]"
+            | "[Hình vẽ]"
+            | "[Liên kết]"
+            | "[Bình chọn]"
+            | "[Nhắc hẹn]"
+    )
+}
+
+pub fn parse_pinned_topics_response(
+    conv_id: &str,
+    dec_val: &Value,
+    is_group: bool,
+) -> (Vec<PinnedMessage>, i64) {
+    let canon_cid = canonical_conv_id(conv_id, is_group);
+    let mut board_version = dec_val
+        .get("boardVersion")
+        .or_else(|| dec_val.get("version"))
+        .and_then(val_to_i64)
+        .unwrap_or(0);
+
+    let mut cur = dec_val;
+    let mut owned_layer: Value;
+    for _ in 0..2 {
+        if let Some(bv) = cur
+            .get("boardVersion")
+            .or_else(|| cur.get("version"))
+            .and_then(val_to_i64)
+        {
+            board_version = board_version.max(bv);
+        }
+        if cur.get("items").and_then(|v| v.as_array()).is_some()
+            || cur.get("topics").and_then(|v| v.as_array()).is_some()
+            || cur.get("data").and_then(|v| v.as_array()).is_some()
+            || cur.is_array()
+        {
+            break;
+        }
+        match cur.get("data") {
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                if let Ok(parsed) = serde_json::from_str::<Value>(s.trim()) {
+                    owned_layer = parsed;
+                    cur = &owned_layer;
+                } else {
+                    break;
+                }
+            }
+            Some(v) if v.is_object() || v.is_array() => {
+                cur = v;
+            }
+            _ => break,
+        }
+    }
+    if let Some(bv) = cur
+        .get("boardVersion")
+        .or_else(|| cur.get("version"))
+        .and_then(val_to_i64)
+    {
+        board_version = board_version.max(bv);
+    }
+
+    let arr_opt = cur
+        .get("items")
+        .and_then(|v| v.as_array())
+        .or_else(|| cur.get("topics").and_then(|v| v.as_array()))
+        .or_else(|| cur.get("data").and_then(|v| v.as_array()))
+        .or_else(|| cur.as_array());
+
+    let Some(arr) = arr_opt else {
+        return (Vec::new(), board_version);
+    };
+
+    let mut items = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let topic_id = entry
+            .get("id")
+            .or_else(|| entry.get("topicId"))
+            .map(val_to_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if topic_id.is_empty() {
+            continue;
+        }
+        let topic_type = entry
+            .get("type")
+            .or_else(|| entry.get("topicType"))
+            .and_then(val_to_i64)
+            .map(|v| v as i32)
+            .unwrap_or(board_topic_type::MESSAGE);
+
+        let raw_time = entry
+            .get("editTime")
+            .or_else(|| entry.get("createTime"))
+            .or_else(|| entry.get("startTime"))
+            .and_then(val_to_i64)
+            .unwrap_or(0);
+        let create_time_ms = normalize_ts_ms(raw_time);
+
+        let creator_id = entry
+            .get("creatorId")
+            .or_else(|| entry.get("senderId"))
+            .map(val_to_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        let (params_val, raw_param_str): (Value, String) = match entry.get("params") {
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(v) => (v, String::new()),
+                    Err(_) => (Value::Null, trimmed.to_string()),
+                }
+            }
+            Some(v) if v.is_object() => (v.clone(), String::new()),
+            _ => (Value::Null, String::new()),
+        };
+
+        let extra_val: Value = match params_val.get("extra") {
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s.trim()).unwrap_or(Value::Null),
+            Some(v) if v.is_object() => v.clone(),
+            _ => Value::Null,
+        };
+
+        let msg_id = params_val
+            .get("global_msg_id")
+            .or_else(|| params_val.get("msgId"))
+            .or_else(|| params_val.get("msg_id"))
+            .map(val_to_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let cli_msg_id = params_val
+            .get("client_msg_id")
+            .or_else(|| params_val.get("cliMsgId"))
+            .map(val_to_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let sender_id = params_val
+            .get("senderUid")
+            .or_else(|| params_val.get("senderId"))
+            .map(val_to_str)
+            .filter(|s| !s.trim().is_empty() && s.trim() != "0")
+            .unwrap_or_else(|| creator_id.clone())
+            .trim()
+            .to_string();
+        let sender_name = params_val
+            .get("senderName")
+            .or_else(|| entry.get("senderName"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
+        let thumb_raw = params_val
+            .get("thumb")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let thumb_url = if is_safe_http_url(thumb_raw) {
+            thumb_raw.to_string()
+        } else {
+            String::new()
+        };
+
+        let href_raw = params_val
+            .get("href")
+            .or_else(|| params_val.get("redirect_url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let href = if is_safe_http_url(href_raw) {
+            href_raw.to_string()
+        } else {
+            String::new()
+        };
+
+        let title_candidate = params_val
+            .get("linkCaption")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                params_val
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                params_val
+                    .get("question")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                params_val
+                    .get("desc")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                extra_val
+                    .get("fileName")
+                    .or_else(|| extra_val.get("name"))
+                    .or_else(|| extra_val.get("title"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| raw_param_str.clone());
+
+        let cli_type_num = params_val.get("msg_type").and_then(val_to_i64);
+        let msg_type_str = params_val
+            .get("msg_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let preview = if !title_candidate.trim().is_empty() {
+            title_candidate.trim().to_string()
+        } else if !href.is_empty() {
+            href.clone()
+        } else {
+            fallback_pinned_preview(topic_type, cli_type_num, msg_type_str)
+        };
+
+        items.push(PinnedMessage {
+            topic_id,
+            topic_type,
+            conv_id: canon_cid.clone(),
+            msg_id,
+            cli_msg_id,
+            sender_id,
+            sender_name,
+            preview,
+            thumb_url,
+            href,
+            create_time_ms,
+            msg_timestamp_ms: 0,
+            board_version,
+        });
+    }
+
+    (items, board_version)
+}
+
+fn enrich_pinned_messages_from_storage(
+    st: &Storage,
+    conv_id: &str,
+    self_uid: &str,
+    self_display_name: &str,
+    items: &mut [PinnedMessage],
+) {
+    for item in items.iter_mut() {
+        if let Some(m) = st.find_message_by_id_or_cli(conv_id, &item.msg_id, &item.cli_msg_id) {
+            if item.msg_id.is_empty() {
+                item.msg_id = m.msg_id.clone();
+            }
+            if item.cli_msg_id.is_empty() {
+                item.cli_msg_id = m.cli_msg_id.clone();
+            }
+            item.msg_timestamp_ms = m.timestamp_ms;
+            if item.sender_name.trim().is_empty() {
+                if m.is_self {
+                    item.sender_name = if !self_display_name.trim().is_empty() {
+                        self_display_name.trim().to_string()
+                    } else {
+                        "Bạn".to_string()
+                    };
+                } else if !m.sender_name.trim().is_empty() {
+                    item.sender_name = m.sender_name.trim().to_string();
+                }
+            }
+            if is_generic_pin_preview(&item.preview) && !m.content.trim().is_empty() {
+                item.preview = m.content.trim().to_string();
+            }
+        }
+        if item.sender_name.trim().is_empty() && !item.sender_id.trim().is_empty() {
+            if item.sender_id.trim() == self_uid.trim() {
+                item.sender_name = if !self_display_name.trim().is_empty() {
+                    self_display_name.trim().to_string()
+                } else {
+                    "Bạn".to_string()
+                };
+            } else if let Some(name) = st.get_user_name(&item.sender_id) {
+                item.sender_name = name;
+            }
+        }
+    }
+}
+
+fn friend_board_domain(session: &SessionInfo) -> String {
+    let gb = session.domain_for("group_board", DEFAULT_GROUP_BOARD_DOMAIN);
+    session.domain_for("friend_board", &gb)
+}
+
+async fn fetch_group_pinned_messages(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    conv_id: &str,
+    peer_id: &str,
+) -> Result<(Vec<PinnedMessage>, i64), String> {
+    let clean_gid = peer_id.trim().trim_start_matches('g').trim();
+    if clean_gid.is_empty() || clean_gid == "0" {
+        return Ok((Vec::new(), 0));
+    }
+    let domain = session.domain_for("group_board", DEFAULT_GROUP_BOARD_DOMAIN);
+    let url = format!("{domain}/api/board/pin/list");
+    let payload = json!({
+        "groupId": clean_gid,
+        "boardVersion": 0,
+        "imei": session.imei,
+    });
+    let dec = get_encrypted_checked(http, session, &url, &payload).await?;
+    Ok(parse_pinned_topics_response(conv_id, &dec, true))
+}
+
+async fn fetch_friend_pinned_messages(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    conv_id: &str,
+    peer_id: &str,
+) -> Result<(Vec<PinnedMessage>, i64), String> {
+    let clean_uid = peer_id.trim().trim_start_matches('u').trim();
+    if clean_uid.is_empty()
+        || clean_uid == "0"
+        || clean_uid == session.send2me_id
+        || clean_uid == session.uid
+    {
+        return Ok((Vec::new(), 0));
+    }
+    let domain = friend_board_domain(session);
+    let url = format!("{domain}/api/friendboard/list");
+    let payload = json!({
+        "conversationId": clean_uid,
+        "version": 0,
+    });
+    let dec = get_encrypted_checked(http, session, &url, &payload).await?;
+    Ok(parse_pinned_topics_response(conv_id, &dec, false))
+}
+
+async fn handle_load_pinned_messages(
+    deps: WorkerDeps,
+    sess: Option<SessionInfo>,
+    conv_id: String,
+    peer_id: String,
+    is_group: bool,
+    force_remote: bool,
+) {
+    let self_uid = sess.as_ref().map(|s| s.uid.as_str()).unwrap_or("");
+    let self_name = sess.as_ref().map(|s| s.display_name.as_str()).unwrap_or("");
+
+    if let Some(Ok((mut cached, ver))) = with_read_only_storage(&deps.storage, |st| {
+        let (mut items, ver) = st.load_pinned_messages(&conv_id)?;
+        enrich_pinned_messages_from_storage(st, &conv_id, self_uid, self_name, &mut items);
+        Ok::<(Vec<PinnedMessage>, i64), String>((items, ver))
+    }) {
+        deps.emit_if_current(AppEvent::PinnedMessagesLoaded {
+            conv_id: conv_id.clone(),
+            items: std::mem::take(&mut cached),
+            board_version: ver,
+        });
+    }
+
+    if !force_remote {
+        return;
+    }
+    let Some(session) = sess else {
+        return;
+    };
+    let fetched = if is_group {
+        fetch_group_pinned_messages(&deps.http, &session, &conv_id, &peer_id).await
+    } else {
+        fetch_friend_pinned_messages(&deps.http, &session, &conv_id, &peer_id).await
+    };
+    match fetched {
+        Ok((mut items, ver)) => {
+            if !deps.is_current_session() {
+                return;
+            }
+            if let Ok(mut st) = deps.storage.lock() {
+                if !deps.is_current_session() {
+                    return;
+                }
+                enrich_pinned_messages_from_storage(
+                    &st,
+                    &conv_id,
+                    &session.uid,
+                    &session.display_name,
+                    &mut items,
+                );
+                let _ = st.replace_pinned_messages(&conv_id, &items, ver);
+            }
+            deps.emit_if_current(AppEvent::PinnedMessagesLoaded {
+                conv_id,
+                items,
+                board_version: ver,
+            });
+        }
+        Err(e) => {
+            deps.log(format!("[PIN-MSG] Fetch error ({conv_id}): {e}"));
+        }
+    }
+}
+
+async fn handle_pin_message(
+    deps: WorkerDeps,
+    session: SessionInfo,
+    conv_id: String,
+    peer_id: String,
+    is_group: bool,
+    mut msg: ChatMessage,
+) {
+    if msg.msg_id.starts_with("local-") || msg.msg_type == "chat.undo" {
+        deps.emit_if_current(AppEvent::ToastNotice {
+            message: "Không thể ghim tin nhắn chưa gửi xong hoặc đã thu hồi.".to_string(),
+            is_error: true,
+        });
+        return;
+    }
+    if msg.is_self && msg.sender_name.trim().is_empty() && !session.display_name.trim().is_empty() {
+        msg.sender_name = session.display_name.trim().to_string();
+    }
+    let clean_id = if is_group {
+        peer_id.trim().trim_start_matches('g').trim()
+    } else {
+        peer_id.trim().trim_start_matches('u').trim()
+    };
+    if clean_id.is_empty()
+        || (!is_group && (clean_id == session.send2me_id || clean_id == session.uid))
+    {
+        deps.emit_if_current(AppEvent::ToastNotice {
+            message: "Hội thoại này chưa hỗ trợ ghim tin nhắn trên Zalo.".to_string(),
+            is_error: true,
+        });
+        return;
+    }
+
+    let params_str = build_pin_message_topic_params(&msg, &session.uid).to_string();
+    let res = if is_group {
+        let domain = session.domain_for("group_board", DEFAULT_GROUP_BOARD_DOMAIN);
+        let url = format!(
+            "{domain}/api/board/topic/createv2?zpw_ver={API_VERSION}&zpw_type={}",
+            session.api_type()
+        );
+        let payload = json!({
+            "grid": clean_id,
+            "type": board_topic_type::MESSAGE,
+            "color": -16777216i64,
+            "emoji": "",
+            "startTime": -1,
+            "duration": -1,
+            "params": params_str,
+            "pinAct": 1,
+            "repeat": 0,
+            "src": -1,
+            "imei": session.imei,
+        });
+        post_form_encrypted_checked(&deps.http, &session, &url, &payload)
+            .await
+            .map(|_| ())
+    } else {
+        let domain = friend_board_domain(&session);
+        let url = format!("{domain}/api/friendboard/create");
+        let cached_ver = with_read_only_storage(&deps.storage, |st| {
+            st.load_pinned_messages(&conv_id).map(|(_, v)| v)
+        })
+        .and_then(|r| r.ok())
+        .unwrap_or(0);
+        let build_11_payload = |ver: i64| {
+            json!({
+                "conversationId": clean_id,
+                "topic": {
+                    "color": -16777216i64,
+                    "duration": -1,
+                    "emoji": "",
+                    "params": params_str,
+                    "repeat": 0,
+                    "startTime": -1,
+                    "type": board_topic_type::MESSAGE,
+                    "src": -1,
+                    "pinAct": 1,
+                },
+                "version": ver,
+                "lang": "vi",
+            })
+        };
+        let first =
+            get_encrypted_checked(&deps.http, &session, &url, &build_11_payload(cached_ver))
+                .await
+                .map(|_| ());
+        if first.is_err() {
+            if let Ok((_, fresh_ver)) =
+                fetch_friend_pinned_messages(&deps.http, &session, &conv_id, &peer_id).await
+            {
+                if fresh_ver != cached_ver {
+                    get_encrypted_checked(&deps.http, &session, &url, &build_11_payload(fresh_ver))
+                        .await
+                        .map(|_| ())
+                } else {
+                    first
+                }
+            } else {
+                first
+            }
+        } else {
+            first
+        }
+    };
+
+    match res {
+        Ok(()) => {
+            handle_load_pinned_messages(deps.clone(), Some(session), conv_id, peer_id, is_group, true)
+                .await;
+            deps.emit_if_current(AppEvent::ToastNotice {
+                message: "Đã ghim tin nhắn".to_string(),
+                is_error: false,
+            });
+        }
+        Err(e) => {
+            deps.log(format!("[PIN-MSG] Pin failed ({conv_id}): {e}"));
+            deps.emit_if_current(AppEvent::ToastNotice {
+                message: format!("Không thể ghim tin nhắn: {e}"),
+                is_error: true,
+            });
+        }
+    }
+}
+
+async fn handle_unpin_message(
+    deps: WorkerDeps,
+    session: SessionInfo,
+    conv_id: String,
+    peer_id: String,
+    is_group: bool,
+    topic_id: String,
+    topic_type: i32,
+) {
+    let clean_id = if is_group {
+        peer_id.trim().trim_start_matches('g').trim()
+    } else {
+        peer_id.trim().trim_start_matches('u').trim()
+    };
+    if clean_id.is_empty() || topic_id.trim().is_empty() {
+        return;
+    }
+    let cached_ver = with_read_only_storage(&deps.storage, |st| {
+        st.load_pinned_messages(&conv_id).map(|(_, v)| v)
+    })
+    .and_then(|r| r.ok())
+    .unwrap_or(0);
+
+    let send_once = |ver: i64| {
+        let http = deps.http.clone();
+        let sess = session.clone();
+        let tid = topic_id.trim().to_string();
+        let cid_str = clean_id.to_string();
+        async move {
+            if is_group {
+                let domain = sess.domain_for("group_board", DEFAULT_GROUP_BOARD_DOMAIN);
+                let url = format!("{domain}/api/board/unpinv2");
+                let payload = json!({
+                    "grid": cid_str,
+                    "imei": sess.imei,
+                    "topic": {
+                        "topicId": tid,
+                        "topicType": topic_type,
+                    },
+                    "boardVersion": ver,
+                });
+                get_encrypted_checked(&http, &sess, &url, &payload).await.map(|_| ())
+            } else {
+                let domain = friend_board_domain(&sess);
+                let url = format!("{domain}/api/friendboard/multi_unpin");
+                let payload = json!({
+                    "conversationId": cid_str,
+                    "topics": [{
+                        "topicId": tid,
+                        "topicType": topic_type,
+                    }],
+                    "version": ver,
+                    "lang": "vi",
+                });
+                get_encrypted_checked(&http, &sess, &url, &payload).await.map(|_| ())
+            }
+        }
+    };
+
+    let mut res = send_once(cached_ver).await;
+    if res.is_err() {
+        let refreshed = if is_group {
+            fetch_group_pinned_messages(&deps.http, &session, &conv_id, &peer_id).await
+        } else {
+            fetch_friend_pinned_messages(&deps.http, &session, &conv_id, &peer_id).await
+        };
+        if let Ok((_, fresh_ver)) = refreshed {
+            if fresh_ver != cached_ver {
+                res = send_once(fresh_ver).await;
+            }
+        }
+    }
+
+    match res {
+        Ok(()) => {
+            handle_load_pinned_messages(deps.clone(), Some(session), conv_id, peer_id, is_group, true)
+                .await;
+            deps.emit_if_current(AppEvent::ToastNotice {
+                message: "Đã bỏ ghim tin nhắn".to_string(),
+                is_error: false,
+            });
+        }
+        Err(e) => {
+            deps.log(format!("[PIN-MSG] Unpin failed ({conv_id}): {e}"));
+            deps.emit_if_current(AppEvent::ToastNotice {
+                message: format!("Không thể bỏ ghim: {e}"),
                 is_error: true,
             });
         }
@@ -13934,6 +14781,8 @@ fn process_control_frame(
     }
 
     let mut need_refresh_pins_unreads = false;
+    let mut refresh_active_pinned = false;
+    let mut pinned_refresh_targets: Vec<(String, String, bool)> = Vec::new();
     let mut group_refresh_ids = Vec::new();
     let mut transfer_signal_seen = false;
 
@@ -14071,6 +14920,82 @@ fn process_control_frame(
                 }
                 continue;
             }
+            if matches!(
+                act,
+                "new_pin_topic"
+                    | "update_pin_topic"
+                    | "unpin_topic"
+                    | "reorder_pin_topic"
+                    | "update_topic"
+                    | "remove_topic"
+                    | "update_board"
+                    | "remove_board"
+            ) {
+                let raw_gid = data_obj
+                    .get("groupId")
+                    .or_else(|| data_obj.get("grid"))
+                    .or_else(|| content_val.get("groupId"))
+                    .or_else(|| c.get("toUid"))
+                    .or_else(|| c.get("idTo"))
+                    .map(val_to_str)
+                    .unwrap_or_default();
+                let clean_gid = raw_gid.trim().trim_start_matches('g').trim().to_string();
+                if !clean_gid.is_empty() && clean_gid != "0" {
+                    pinned_refresh_targets.push((
+                        canonical_conv_id(&clean_gid, true),
+                        clean_gid,
+                        true,
+                    ));
+                } else {
+                    refresh_active_pinned = true;
+                }
+                continue;
+            }
+            if matches!(
+                act,
+                "pin_create" | "pin_unpin" | "pin_reorder" | "pin_force_sync"
+            ) {
+                let direct_cid = data_obj
+                    .get("conversationId")
+                    .or_else(|| content_val.get("conversationId"))
+                    .map(val_to_str)
+                    .unwrap_or_default();
+                let fallback_peer = if !direct_cid.trim().is_empty() && direct_cid.trim() != "0" {
+                    direct_cid
+                } else {
+                    let to_uid = c
+                        .get("toUid")
+                        .or_else(|| c.get("idTo"))
+                        .or_else(|| data_obj.get("toUid"))
+                        .map(val_to_str)
+                        .unwrap_or_default();
+                    let from_uid = c
+                        .get("fromUid")
+                        .or_else(|| c.get("uidFrom"))
+                        .or_else(|| data_obj.get("fromUid"))
+                        .map(val_to_str)
+                        .unwrap_or_default();
+                    let from_clean = from_uid.trim().trim_start_matches('u');
+                    let self_clean = session.uid.trim().trim_start_matches('u');
+                    if from_clean.is_empty() || from_clean == "0" || from_clean == self_clean {
+                        to_uid
+                    } else {
+                        from_uid
+                    }
+                };
+                let is_grp = fallback_peer.trim().starts_with('g');
+                let clean = fallback_peer.trim().trim_start_matches(['g', 'u']).trim().to_string();
+                if !clean.is_empty() && clean != "0" {
+                    pinned_refresh_targets.push((
+                        canonical_conv_id(&clean, is_grp),
+                        clean,
+                        is_grp,
+                    ));
+                } else {
+                    refresh_active_pinned = true;
+                }
+                continue;
+            }
             if act.contains("pin") || act.contains("unread") {
                 need_refresh_pins_unreads = true;
                 continue;
@@ -14156,6 +15081,20 @@ fn process_control_frame(
     }
     if need_refresh_pins_unreads {
         let _ = internal_tx.send(InternalMsg::RefreshPinsAndUnreads);
+    }
+    if !pinned_refresh_targets.is_empty() {
+        let mut seen = HashSet::new();
+        for (conv_id, peer_id, is_group) in pinned_refresh_targets {
+            if seen.insert(conv_id.clone()) {
+                let _ = internal_tx.send(InternalMsg::RefreshPinnedMessages {
+                    conv_id,
+                    peer_id,
+                    is_group,
+                });
+            }
+        }
+    } else if refresh_active_pinned {
+        let _ = internal_tx.send(InternalMsg::RefreshActivePinnedMessages);
     }
     if !group_refresh_ids.is_empty() {
         group_refresh_ids.sort();
@@ -18609,5 +19548,105 @@ mod tests {
         assert_eq!(guard.load_conversations().unwrap().len(), 1);
         assert_eq!(guard.get_user_name("20000002").as_deref(), Some("Alice"));
         assert!(guard.get_pin_record_raw().is_some());
+    }
+
+    #[test]
+    fn parse_pinned_topics_response_handles_group_items_and_friendboard_data() {
+        let group_dec = json!({
+            "items": [{
+                "id": "top_101",
+                "type": 2,
+                "creatorId": "20000002",
+                "createTime": 1700000500i64,
+                "params": "{\"client_msg_id\":\"cli_101\",\"global_msg_id\":\"900101\",\"senderUid\":\"20000002\",\"senderName\":\"Alice\",\"title\":\"Lịch họp 14h\",\"msg_type\":1}"
+            }, {
+                "id": "top_102",
+                "type": 2,
+                "creatorId": "30000003",
+                "editTime": 1700000600000i64,
+                "params": {
+                    "client_msg_id": "cli_102",
+                    "global_msg_id": "900102",
+                    "msg_type": 32,
+                    "thumb": "https://f.zalo.me/thumb.jpg"
+                }
+            }],
+            "boardVersion": 88
+        });
+        let (g_items, g_ver) = parse_pinned_topics_response("555666", &group_dec, true);
+        assert_eq!(g_ver, 88);
+        assert_eq!(g_items.len(), 2);
+        assert_eq!(g_items[0].conv_id, "g555666");
+        assert_eq!(g_items[0].topic_id, "top_101");
+        assert_eq!(g_items[0].topic_type, 2);
+        assert_eq!(g_items[0].msg_id, "900101");
+        assert_eq!(g_items[0].cli_msg_id, "cli_101");
+        assert_eq!(g_items[0].sender_name, "Alice");
+        assert_eq!(g_items[0].preview, "Lịch họp 14h");
+        assert_eq!(g_items[0].create_time_ms, 1_700_000_500_000);
+        assert_eq!(g_items[1].preview, "[Hình ảnh]");
+        assert_eq!(g_items[1].thumb_url, "https://f.zalo.me/thumb.jpg");
+
+        let friend_dec = json!({
+            "data": [{
+                "topicId": "f_777",
+                "topicType": 2,
+                "creatorId": "40000004",
+                "createTime": 1700000700000i64,
+                "params": "{\"client_msg_id\":\"c_777\",\"global_msg_id\":\"g_777\",\"senderUid\":\"40000004\",\"senderName\":\"Bob\",\"title\":\"Số tài khoản mới\",\"msg_type\":1}"
+            }],
+            "version": 19
+        });
+        let (f_items, f_ver) = parse_pinned_topics_response("u40000004", &friend_dec, false);
+        assert_eq!(f_ver, 19);
+        assert_eq!(f_items.len(), 1);
+        assert_eq!(f_items[0].conv_id, "40000004");
+        assert_eq!(f_items[0].topic_id, "f_777");
+        assert_eq!(f_items[0].preview, "Số tài khoản mới");
+    }
+
+    #[test]
+    fn build_pin_message_topic_params_maps_text_photo_file_and_self_uid() {
+        let text_msg = ChatMessage {
+            msg_id: "m_1".to_string(),
+            cli_msg_id: "c_1".to_string(),
+            conv_id: "u20000002".to_string(),
+            sender_id: "0".to_string(),
+            sender_name: "Me".to_string(),
+            content: "Nội dung quan trọng".to_string(),
+            thumb_url: String::new(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1_700_000_000_000,
+            is_self: true,
+            msg_type: "webchat".to_string(),
+        };
+        let p_text = build_pin_message_topic_params(&text_msg, "10000001");
+        assert_eq!(p_text["senderUid"], "10000001");
+        assert_eq!(p_text["global_msg_id"], "m_1");
+        assert_eq!(p_text["client_msg_id"], "c_1");
+        assert_eq!(p_text["msg_type"], 1);
+        assert_eq!(p_text["title"], "Nội dung quan trọng");
+
+        let photo_msg = ChatMessage {
+            msg_id: "m_2".to_string(),
+            cli_msg_id: "".to_string(),
+            conv_id: "g99".to_string(),
+            sender_id: "20000002".to_string(),
+            sender_name: "Alice".to_string(),
+            content: "".to_string(),
+            thumb_url: "https://cdn.example/pic.jpg".to_string(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1_700_000_000_000,
+            is_self: false,
+            msg_type: "chat.photo".to_string(),
+        };
+        let p_photo = build_pin_message_topic_params(&photo_msg, "10000001");
+        assert_eq!(p_photo["client_msg_id"], "m_2");
+        assert_eq!(p_photo["msg_type"], 32);
+        assert_eq!(p_photo["thumb"], "https://cdn.example/pic.jpg");
     }
 }

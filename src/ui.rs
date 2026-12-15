@@ -11,7 +11,8 @@ use crate::models::{
     AiAddonAssetInfo, AiAddonSettings, AiChatMode, AiFileAction, AiMessageRecord, AiModelItem,
     AppEvent, AuthPhase, ChatMessage, ConvMediaKind, Conversation, GlobalSearchScope,
     GroupMemberItem, LoginClientMode, NotificationCategory, NotificationSettings, PhoneLookupUser,
-    PinStatusSnapshot, PlaceHit, SearchHit, StickerItem, UiCommand, WsStatus, AI_CONV_ID,
+    PinStatusSnapshot, PinnedMessage, PlaceHit, SearchHit, StickerItem, UiCommand, WsStatus,
+    AI_CONV_ID,
 };
 use crate::pin_lock::{
     format_timeout_label, preset_index_for_secs, validate_5_digit_pin, ConvPinStore,
@@ -1070,6 +1071,9 @@ pub struct ZaloNativeApp {
     drafts_by_conv: HashMap<String, String>,
     ime_composing: bool,
     reply_target: Option<ChatMessage>,
+    focus_composer_once: bool,
+    pinned_messages_by_conv: HashMap<String, Vec<PinnedMessage>>,
+    pinned_banner_expanded: bool,
     staged_photo: Option<StagedPhoto>,
     send_error: Option<String>,
     upload_status: Option<(String, String)>,
@@ -1306,6 +1310,9 @@ impl ZaloNativeApp {
             drafts_by_conv: HashMap::new(),
             ime_composing: false,
             reply_target: None,
+            focus_composer_once: false,
+            pinned_messages_by_conv: HashMap::new(),
+            pinned_banner_expanded: false,
             staged_photo: None,
             send_error: None,
             upload_status: None,
@@ -1526,6 +1533,9 @@ impl ZaloNativeApp {
             drafts_by_conv: HashMap::new(),
             ime_composing: false,
             reply_target: None,
+            focus_composer_once: false,
+            pinned_messages_by_conv: HashMap::new(),
+            pinned_banner_expanded: false,
             staged_photo: None,
             send_error: None,
             upload_status: None,
@@ -1853,6 +1863,7 @@ impl ZaloNativeApp {
                 peer_id: conv.peer_id.clone(),
                 is_group: conv.is_group,
             });
+            self.request_pinned_messages(conv, true);
             if self.show_info_panel && self.selected_conv_id.as_deref() == Some(cid.as_str()) {
                 self.load_active_info_tab(conv, false);
             }
@@ -1903,6 +1914,8 @@ impl ZaloNativeApp {
         self.conv_pin_unlock_input.clear();
         self.conv_pin_unlock_error = None;
         self.conv_pin_forgot_confirm = false;
+        self.focus_composer_once = false;
+        self.pinned_banner_expanded = false;
         self.pending_login_mode_switch = None;
         ctx.memory_mut(|m| m.close_popup());
     }
@@ -2453,6 +2466,15 @@ impl ZaloNativeApp {
                     }
                     self.auth_phase = AuthPhase::Authenticated;
                     self.qr_texture = None;
+                    if let Some(sel_id) = self.selected_conv_id.clone() {
+                        if sel_id != AI_CONV_ID && !self.is_conv_locked(&sel_id) {
+                            if let Some(conv) =
+                                self.conversations.iter().find(|c| c.id == sel_id).cloned()
+                            {
+                                self.request_pinned_messages(&conv, true);
+                            }
+                        }
+                    }
                     if !self.ai_addon_available
                         && !self.ai_settings.prompt_dismissed
                         && !self.ai_prompt_auto_shown
@@ -2499,6 +2521,41 @@ impl ZaloNativeApp {
                         } else {
                             self.selected_conv_id = None;
                         }
+                    } else if let Some(sel_id) = self.selected_conv_id.clone() {
+                        if sel_id != AI_CONV_ID && !self.is_conv_locked(&sel_id) {
+                            if let Some(conv) =
+                                self.conversations.iter().find(|c| c.id == sel_id).cloned()
+                            {
+                                if !self.pinned_messages_by_conv.contains_key(&conv.id) {
+                                    self.request_pinned_messages(&conv, true);
+                                }
+                            }
+                        }
+                    }
+                }
+                AppEvent::PinnedMessagesLoaded {
+                    conv_id,
+                    items,
+                    board_version: _,
+                } => {
+                    let target_key = self
+                        .conversations
+                        .iter()
+                        .find(|c| {
+                            c.id == conv_id
+                                || (!c.is_group
+                                    && canonical_conv_id(&c.id, false) == conv_id)
+                                || (c.is_group && canonical_conv_id(&c.id, true) == conv_id)
+                        })
+                        .map(|c| c.id.clone())
+                        .unwrap_or(conv_id);
+                    if items.is_empty() {
+                        self.pinned_messages_by_conv.remove(&target_key);
+                        if self.selected_conv_id.as_deref() == Some(target_key.as_str()) {
+                            self.pinned_banner_expanded = false;
+                        }
+                    } else {
+                        self.pinned_messages_by_conv.insert(target_key, items);
                     }
                 }
                 AppEvent::ConversationUpdated(updated) => {
@@ -3529,6 +3586,9 @@ impl ZaloNativeApp {
                     self.drafts_by_conv.clear();
                     self.ime_composing = false;
                     self.reply_target = None;
+                    self.focus_composer_once = false;
+                    self.pinned_messages_by_conv.clear();
+                    self.pinned_banner_expanded = false;
                     self.staged_photo = None;
                     self.send_error = None;
                     self.upload_status = None;
@@ -3715,6 +3775,8 @@ impl ZaloNativeApp {
             };
             self.staged_photo = None;
             self.reply_target = None;
+            self.focus_composer_once = false;
+            self.pinned_banner_expanded = false;
             self.ime_composing = false;
             self.send_error = None;
             self.open_reaction_menu_id = None;
@@ -3742,11 +3804,39 @@ impl ZaloNativeApp {
         let _ = self.worker.tx.send(UiCommand::MarkRead {
             conv_id: conv_id.clone(),
         });
-        if changing && self.show_info_panel {
+        if changing {
             if let Some(conv) = selected_conv.as_ref() {
-                self.load_active_info_tab(conv, false);
+                self.request_pinned_messages(conv, true);
+                if self.show_info_panel {
+                    self.load_active_info_tab(conv, false);
+                }
             }
         }
+    }
+
+    fn request_pinned_messages(&self, conv: &Conversation, force_remote: bool) {
+        if conv.id == AI_CONV_ID || conv.peer_id.trim().is_empty() {
+            return;
+        }
+        let _ = self.worker.tx.send(UiCommand::LoadPinnedMessages {
+            conv_id: conv.id.clone(),
+            peer_id: conv.peer_id.clone(),
+            is_group: conv.is_group,
+            force_remote,
+        });
+    }
+
+    fn pinned_messages_for_conv(&self, conv_id: &str) -> &[PinnedMessage] {
+        if let Some(v) = self.pinned_messages_by_conv.get(conv_id) {
+            return v.as_slice();
+        }
+        let canon = canonical_conv_id(conv_id, conv_id.starts_with('g'));
+        if !canon.is_empty() && canon != conv_id {
+            if let Some(v) = self.pinned_messages_by_conv.get(&canon) {
+                return v.as_slice();
+            }
+        }
+        &[]
     }
 
     fn select_conversation(&mut self, conv_id: String) {
@@ -4836,6 +4926,19 @@ impl ZaloNativeApp {
                                         ) {
                                             let _ =
                                                 self.worker.tx.send(UiCommand::RefreshConversations);
+                                            if let Some(sel_id) = self.selected_conv_id.as_ref() {
+                                                if sel_id != AI_CONV_ID
+                                                    && !self.is_conv_locked(sel_id)
+                                                {
+                                                    if let Some(conv) = self
+                                                        .conversations
+                                                        .iter()
+                                                        .find(|c| &c.id == sel_id)
+                                                    {
+                                                        self.request_pinned_messages(conv, true);
+                                                    }
+                                                }
+                                            }
                                         }
                                         ui.add_space(8.0);
                                         if paint_rail_icon_btn(
@@ -5043,6 +5146,8 @@ impl ZaloNativeApp {
         let mut pending_reply: Option<ChatMessage> = None;
         let mut pending_reaction: Option<(ChatMessage, &'static str, i32)> = None;
         let mut pending_undo: Option<ChatMessage> = None;
+        let mut pending_pin: Option<ChatMessage> = None;
+        let mut pending_unpin: Option<(String, i32)> = None;
         let mut pending_forward: Option<ChatMessage> = None;
         let mut pending_delete: Option<ChatMessage> = None;
         let mut pending_ai_file: Option<(ChatMessage, AiFileAction)> = None;
@@ -5149,6 +5254,11 @@ impl ZaloNativeApp {
                 }
                 if header_actions.refresh {
                     let _ = self.worker.tx.send(UiCommand::RefreshConversations);
+                    if !selected_locked {
+                        if let Some(conv) = selected.as_ref() {
+                            self.request_pinned_messages(conv, true);
+                        }
+                    }
                 }
                 if header_actions.test_notify {
                     if let Some(notifier) = &mut self.notifier {
@@ -5360,9 +5470,23 @@ impl ZaloNativeApp {
                 } else {
                     0.0
                 };
+                let pinned_items = self.pinned_messages_for_conv(&conv.id).to_vec();
+                let pinned_banner_h = if pinned_items.is_empty() {
+                    0.0
+                } else if self.pinned_banner_expanded {
+                    let max_scroll = (ui.available_height() * 0.25).clamp(72.0, 150.0);
+                    let rows_h = (pinned_items.len() as f32 * 56.0).min(max_scroll);
+                    48.0 + rows_h
+                } else {
+                    48.0
+                };
                 let composer_height = 128.0 + extra_composer_h;
-                let avail_h =
-                    (ui.available_height() - composer_height - search_bar_h - hist_banner_h).max(100.0);
+                let avail_h = (ui.available_height()
+                    - composer_height
+                    - search_bar_h
+                    - hist_banner_h
+                    - pinned_banner_h)
+                    .max(100.0);
 
                 let msgs = self
                     .messages_by_conv
@@ -5773,6 +5897,35 @@ impl ZaloNativeApp {
                     }
                 }
 
+                if !pinned_items.is_empty() {
+                    let pin_act = render_pinned_messages_banner(
+                        ui,
+                        &conv.id,
+                        &pinned_items,
+                        &mut self.pinned_banner_expanded,
+                        &t,
+                    );
+                    if pin_act.refresh {
+                        self.request_pinned_messages(&conv, true);
+                    }
+                    if let Some((target_id, target_ts)) = pin_act.jump_msg {
+                        self.pinned_banner_expanded = false;
+                        self.jump_to_message(conv.id.clone(), target_id, target_ts);
+                    }
+                    if let Some(href) = pin_act.open_url {
+                        let _ = open_safe_http_url(&href);
+                    }
+                    if let Some((topic_id, topic_type)) = pin_act.unpin_topic {
+                        let _ = self.worker.tx.send(UiCommand::UnpinMessage {
+                            conv_id: conv.id.clone(),
+                            peer_id: conv.peer_id.clone(),
+                            is_group: conv.is_group,
+                            topic_id,
+                            topic_type,
+                        });
+                    }
+                }
+
                 let visible_msgs: Vec<&ChatMessage> = msgs.iter().collect();
 
                 let is_hist_loading = self.history_loading_convs.contains(&conv.id);
@@ -5892,6 +6045,7 @@ impl ZaloNativeApp {
                             .highlighted_msg
                             .as_ref()
                             .is_some_and(|(id, ts)| id == &m.msg_id && ts.elapsed().as_secs() < 6);
+                        let matched_pin = find_matching_pinned(&pinned_items, m);
                         let bubble_rect = self.render_message_bubble(
                             ctx,
                             ui,
@@ -5899,9 +6053,12 @@ impl ZaloNativeApp {
                             conv.is_group,
                             t,
                             is_highlighted,
+                            matched_pin,
                             &mut pending_reply,
                             &mut pending_reaction,
                             &mut pending_undo,
+                            &mut pending_pin,
+                            &mut pending_unpin,
                             &mut pending_forward,
                             &mut pending_delete,
                             &mut pending_ai_file,
@@ -5960,6 +6117,14 @@ impl ZaloNativeApp {
                 }
                 if trigger_mobile_sync {
                     let _ = self.worker.tx.send(UiCommand::SyncFromMobile);
+                }
+
+                if let Some(m) = pending_reply.take() {
+                    self.reply_target = Some(m);
+                    self.focus_composer_once = true;
+                    let draft_id = egui::Id::new(("draft-input", &conv.id));
+                    ctx.memory_mut(|mem| mem.request_focus(draft_id));
+                    ctx.request_repaint();
                 }
 
                 // Floating Elevated Composer Dock
@@ -6313,6 +6478,7 @@ impl ZaloNativeApp {
                                                     .clicked()
                                                     {
                                                         self.reply_target = None;
+                                                        self.focus_composer_once = true;
                                                     }
                                                     ui.with_layout(
                                                         Layout::left_to_right(Align::Center),
@@ -6399,6 +6565,24 @@ impl ZaloNativeApp {
                                             ui.add(te)
                                         });
                                     let resp = te_resp.inner;
+                                    if self.focus_composer_once
+                                        && self.lightbox.is_none()
+                                        && !self.any_modal_open()
+                                    {
+                                        self.focus_composer_once = false;
+                                        resp.request_focus();
+                                        if let Some(mut state) =
+                                            egui::TextEdit::load_state(ctx, draft_id)
+                                        {
+                                            let ccursor = egui::text::CCursor::new(
+                                                self.draft_text.chars().count(),
+                                            );
+                                            state.cursor.set_char_range(Some(
+                                                egui::text::CCursorRange::one(ccursor),
+                                            ));
+                                            state.store(ctx, draft_id);
+                                        }
+                                    }
                                     if enter_pressed {
                                         resp.request_focus();
                                     }
@@ -6446,9 +6630,6 @@ impl ZaloNativeApp {
                         );
                     });
 
-                if let Some(m) = pending_reply {
-                    self.reply_target = Some(m);
-                }
                 if let Some((m, r_icon, r_type)) = pending_reaction {
                     let _ = self.worker.tx.send(UiCommand::SendReaction {
                         conv_id: conv.id.clone(),
@@ -6483,6 +6664,23 @@ impl ZaloNativeApp {
                         peer_id: conv.peer_id.clone(),
                         is_group: conv.is_group,
                         msg: Box::new(m),
+                    });
+                }
+                if let Some(m) = pending_pin {
+                    let _ = self.worker.tx.send(UiCommand::PinMessage {
+                        conv_id: conv.id.clone(),
+                        peer_id: conv.peer_id.clone(),
+                        is_group: conv.is_group,
+                        msg: Box::new(m),
+                    });
+                }
+                if let Some((topic_id, topic_type)) = pending_unpin {
+                    let _ = self.worker.tx.send(UiCommand::UnpinMessage {
+                        conv_id: conv.id.clone(),
+                        peer_id: conv.peer_id.clone(),
+                        is_group: conv.is_group,
+                        topic_id,
+                        topic_type,
                     });
                 }
                 if let Some((m, action)) = pending_ai_file {
@@ -7484,9 +7682,12 @@ impl ZaloNativeApp {
         is_group: bool,
         t: ThemeSpec,
         is_highlighted: bool,
+        matched_pin: Option<(String, i32)>,
         pending_reply: &mut Option<ChatMessage>,
         pending_reaction: &mut Option<(ChatMessage, &'static str, i32)>,
         pending_undo: &mut Option<ChatMessage>,
+        pending_pin: &mut Option<ChatMessage>,
+        pending_unpin: &mut Option<(String, i32)>,
         pending_forward: &mut Option<ChatMessage>,
         pending_delete: &mut Option<ChatMessage>,
         pending_ai_file: &mut Option<(ChatMessage, AiFileAction)>,
@@ -8202,6 +8403,20 @@ impl ZaloNativeApp {
                                     .size(10.5)
                                     .color(meta_color),
                             );
+                            if matched_pin.is_some() {
+                                Frame::new()
+                                    .fill(t.quote_bg)
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::symmetric(5, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("Đã ghim")
+                                                .size(10.0)
+                                                .strong()
+                                                .color(link_color),
+                                        );
+                                    });
+                            }
                             if !m.reactions.is_empty() {
                                 ui.add_space(4.0);
                                 self.render_rich_text_line(
@@ -8410,6 +8625,36 @@ impl ZaloNativeApp {
                                         {
                                             *pending_ai_prompt = Some(m.clone());
                                             self.open_more_menu_id = None;
+                                        }
+                                        if !m.msg_id.starts_with("local-") {
+                                            if let Some((topic_id, topic_type)) = matched_pin.clone()
+                                            {
+                                                if paint_ghost_chip(
+                                                    ui,
+                                                    "Bỏ ghim",
+                                                    t.accent,
+                                                    t.sidebar_item_hover,
+                                                    6,
+                                                )
+                                                .on_hover_text("Bỏ ghim tin nhắn này khỏi đầu hội thoại")
+                                                .clicked()
+                                                {
+                                                    *pending_unpin = Some((topic_id, topic_type));
+                                                    self.open_more_menu_id = None;
+                                                }
+                                            } else if paint_ghost_chip(
+                                                ui,
+                                                "Ghim tin nhắn",
+                                                t.text_primary,
+                                                t.sidebar_item_hover,
+                                                6,
+                                            )
+                                            .on_hover_text("Ghim tin nhắn này lên đầu cuộc trò chuyện")
+                                            .clicked()
+                                            {
+                                                *pending_pin = Some(m.clone());
+                                                self.open_more_menu_id = None;
+                                            }
                                         }
                                         if !m.msg_id.starts_with("local-")
                                             && paint_ghost_chip(
@@ -17090,6 +17335,318 @@ fn render_history_context_banner(ui: &mut egui::Ui, t: &ThemeSpec) -> (bool, Rec
     (jump_latest, left_rect, right_rect)
 }
 
+#[derive(Default)]
+struct PinnedBannerAction {
+    refresh: bool,
+    jump_msg: Option<(String, i64)>,
+    open_url: Option<String>,
+    unpin_topic: Option<(String, i32)>,
+}
+
+fn find_matching_pinned(items: &[PinnedMessage], m: &ChatMessage) -> Option<(String, i32)> {
+    let mid = m.msg_id.trim();
+    let cid = m.cli_msg_id.trim();
+    items.iter().find_map(|p| {
+        let pm_id = p.msg_id.trim();
+        let pc_id = p.cli_msg_id.trim();
+        let hit_msg = !mid.is_empty() && !pm_id.is_empty() && pm_id == mid;
+        let hit_cli = !cid.is_empty() && !pc_id.is_empty() && pc_id == cid;
+        if hit_msg || hit_cli {
+            Some((p.topic_id.clone(), p.topic_type))
+        } else {
+            None
+        }
+    })
+}
+
+fn render_pinned_messages_banner(
+    ui: &mut egui::Ui,
+    conv_id: &str,
+    items: &[PinnedMessage],
+    expanded: &mut bool,
+    t: &ThemeSpec,
+) -> PinnedBannerAction {
+    let mut action = PinnedBannerAction::default();
+    if items.is_empty() {
+        return action;
+    }
+
+    let accent_border = Color32::from_rgba_unmultiplied(t.accent.r(), t.accent.g(), t.accent.b(), 135);
+    Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .inner_margin(Margin::symmetric(16, 4))
+        .show(ui, |ui| {
+            let cr = CornerRadius::same(12);
+            let slot = ui.painter().add(Shape::Noop);
+            let card_resp = Frame::new()
+                .fill(Color32::TRANSPARENT)
+                .corner_radius(cr)
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    if !*expanded {
+                        let first = &items[0];
+                        let jump_id = if !first.msg_id.trim().is_empty() {
+                            first.msg_id.trim()
+                        } else {
+                            first.cli_msg_id.trim()
+                        };
+                        let expand_label = if items.len() > 1 {
+                            format!("+{} ghim ▾", items.len() - 1)
+                        } else {
+                            "Chi tiết ▾".to_string()
+                        };
+                        let mut jump_first_btn = false;
+                        let mut jump_first_lbl = false;
+                        let _ = render_right_action_row(
+                            ui,
+                            24.0,
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if paint_pill_button(
+                                    ui,
+                                    &expand_label,
+                                    false,
+                                    CornerRadius::same(8),
+                                    t,
+                                )
+                                .on_hover_text("Mở danh sách toàn bộ tin nhắn đã ghim")
+                                .clicked()
+                                {
+                                    *expanded = true;
+                                }
+                                if !jump_id.is_empty()
+                                    && paint_pill_button(
+                                        ui,
+                                        "Đi tới",
+                                        true,
+                                        CornerRadius::same(8),
+                                        t,
+                                    )
+                                    .on_hover_text("Cuộn tới tin nhắn đã ghim này")
+                                    .clicked()
+                                {
+                                    jump_first_btn = true;
+                                }
+                            },
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    Frame::new()
+                                        .fill(t.quote_bg)
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("Ghim")
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(t.accent),
+                                            );
+                                        });
+                                    let kind_prefix = if first.topic_type
+                                        != crate::config::board_topic_type::MESSAGE
+                                    {
+                                        format!("[{}] ", first.kind_label())
+                                    } else {
+                                        String::new()
+                                    };
+                                    let summary = if first.sender_name.trim().is_empty() {
+                                        format!("{kind_prefix}{}", first.preview)
+                                    } else {
+                                        format!(
+                                            "{kind_prefix}{}: {}",
+                                            first.sender_name.trim(),
+                                            first.preview
+                                        )
+                                    };
+                                    let lbl = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&summary)
+                                                .size(12.0)
+                                                .color(t.text_primary),
+                                        )
+                                        .sense(if jump_id.is_empty() {
+                                            Sense::hover()
+                                        } else {
+                                            Sense::click()
+                                        })
+                                        .truncate(),
+                                    );
+                                    if !jump_id.is_empty()
+                                        && lbl
+                                            .clone()
+                                            .on_hover_text("Bấm để đi tới tin nhắn đã ghim")
+                                            .clicked()
+                                    {
+                                        jump_first_lbl = true;
+                                    }
+                                });
+                            },
+                        );
+                        if (jump_first_btn || jump_first_lbl) && !jump_id.is_empty() {
+                            action.jump_msg =
+                                Some((jump_id.to_string(), first.msg_timestamp_ms));
+                        }
+                    } else {
+                        let _ = render_right_action_row(
+                            ui,
+                            24.0,
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                if paint_pill_button(
+                                    ui,
+                                    "Thu gọn ▴",
+                                    false,
+                                    CornerRadius::same(8),
+                                    t,
+                                )
+                                .clicked()
+                                {
+                                    *expanded = false;
+                                }
+                                if paint_pill_button(
+                                    ui,
+                                    "Làm mới",
+                                    false,
+                                    CornerRadius::same(8),
+                                    t,
+                                )
+                                .on_hover_text("Đồng bộ lại danh sách tin đã ghim từ máy chủ Zalo")
+                                .clicked()
+                                {
+                                    action.refresh = true;
+                                }
+                            },
+                            |ui| {
+                                ui.label(
+                                    RichText::new(format!("Tin đã ghim ({})", items.len()))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(t.accent),
+                                );
+                            },
+                        );
+                        ui.add_space(4.0);
+                        let max_scroll_h = (ui.available_height() * 0.25).clamp(72.0, 150.0);
+                        ScrollArea::vertical()
+                            .id_salt(("pinned-banner-scroll", conv_id))
+                            .max_height(max_scroll_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (idx, pm) in items.iter().enumerate() {
+                                    Frame::new()
+                                        .fill(t.input_bg)
+                                        .stroke(Stroke::new(0.8_f32, t.border))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing =
+                                                    Vec2::new(6.0, 2.0);
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "#{} • {}",
+                                                        idx + 1,
+                                                        pm.kind_label()
+                                                    ))
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(t.accent),
+                                                );
+                                                if !pm.sender_name.trim().is_empty() {
+                                                    ui.label(
+                                                        RichText::new(pm.sender_name.trim())
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(t.text_primary),
+                                                    );
+                                                }
+                                                if pm.create_time_ms > 0 {
+                                                    ui.label(
+                                                        RichText::new(format_ts(pm.create_time_ms))
+                                                            .size(10.0)
+                                                            .color(t.text_muted),
+                                                    );
+                                                }
+                                            });
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&pm.preview)
+                                                        .size(12.0)
+                                                        .color(t.text_primary),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(3.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing =
+                                                    Vec2::new(6.0, 3.0);
+                                                let jump_id = if !pm.msg_id.trim().is_empty() {
+                                                    pm.msg_id.trim()
+                                                } else {
+                                                    pm.cli_msg_id.trim()
+                                                };
+                                                if !jump_id.is_empty()
+                                                    && paint_pill_button(
+                                                        ui,
+                                                        "Đi tới",
+                                                        true,
+                                                        CornerRadius::same(7),
+                                                        t,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action.jump_msg = Some((
+                                                        jump_id.to_string(),
+                                                        pm.msg_timestamp_ms,
+                                                    ));
+                                                }
+                                                if !pm.href.trim().is_empty()
+                                                    && paint_pill_button(
+                                                        ui,
+                                                        "Mở link",
+                                                        false,
+                                                        CornerRadius::same(7),
+                                                        t,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action.open_url = Some(pm.href.clone());
+                                                }
+                                                if paint_pill_button(
+                                                    ui,
+                                                    "Bỏ ghim",
+                                                    false,
+                                                    CornerRadius::same(7),
+                                                    t,
+                                                )
+                                                .clicked()
+                                                {
+                                                    action.unpin_topic = Some((
+                                                        pm.topic_id.clone(),
+                                                        pm.topic_type,
+                                                    ));
+                                                }
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                            });
+                    }
+                });
+            paint_elevated_card_bg(
+                ui.painter(),
+                slot,
+                card_resp.response.rect,
+                cr,
+                t.card_bg,
+                Stroke::new(1.0_f32, accent_border),
+                Some((t.shadow_color, 8, [0, 2])),
+            );
+        });
+    action
+}
+
 fn render_staged_photo_banner(
     ui: &mut egui::Ui,
     staged: &StagedPhoto,
@@ -23715,5 +24272,265 @@ mod tests {
         app.drain_events(&ctx);
         assert_eq!(app.login_mode, LoginClientMode::DesktopApp);
         assert_eq!(app.pending_login_mode_switch, None);
+    }
+
+    fn find_painted_text_center(out: &egui::FullOutput, needle: &str) -> Option<Pos2> {
+        fn walk(shape: &Shape, needle: &str) -> Option<Pos2> {
+            match shape {
+                Shape::Text(ts) => {
+                    if ts.galley.text().contains(needle) {
+                        Some(ts.pos + ts.galley.rect.center().to_vec2())
+                    } else {
+                        None
+                    }
+                }
+                Shape::Vec(v) => v.iter().find_map(|s| walk(s, needle)),
+                _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|c| walk(&c.shape, needle))
+    }
+
+    fn test_pointer_click(
+        ctx: &egui::Context,
+        screen: Rect,
+        pos: Pos2,
+        t_base: f64,
+        mut draw: impl FnMut(&egui::Context),
+    ) {
+        for (dt, events) in [
+            (0.0, vec![egui::Event::PointerMoved(pos)]),
+            (
+                0.03,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            (
+                0.06,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t_base + dt),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| draw(ctx),
+            );
+        }
+    }
+
+    #[test]
+    fn clicking_reply_sets_target_and_focuses_chat_composer_immediately() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        let (mut app, _ev_tx, _cmd_rx) = ZaloNativeApp::new_for_test();
+        app.auth_phase = AuthPhase::Authenticated;
+        app.conversations = vec![test_conv("u1", "1", false)];
+        app.selected_conv_id = Some("u1".to_string());
+        app.messages_by_conv.insert(
+            "u1".to_string(),
+            Arc::new(vec![test_msg(
+                "u1",
+                "m1",
+                "webchat",
+                "Tin nhắn cần trả lời",
+                "",
+                "",
+            )]),
+        );
+        app.draft_text = "abc".to_string();
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 760.0));
+        let mut last_out = None;
+        for frame in 0..3 {
+            last_out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(frame as f64 * 0.05),
+                    ..Default::default()
+                },
+                |c| app.render_app_frame(c),
+            ));
+        }
+
+        let draft_id = egui::Id::new(("draft-input", "u1"));
+        assert_ne!(
+            ctx.memory(|m| m.focused()),
+            Some(draft_id),
+            "composer must start unfocused before clicking Trả lời"
+        );
+
+        let reply_pos = find_painted_text_center(
+            last_out.as_ref().expect("initial frame"),
+            "Trả lời",
+        )
+        .expect("Trả lời chip must render on message bubble");
+
+        test_pointer_click(&ctx, screen, reply_pos, 1.0, |c| app.render_app_frame(c));
+        assert_eq!(
+            app.reply_target.as_ref().map(|m| m.msg_id.as_str()),
+            Some("m1")
+        );
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(draft_id),
+            "clicking Trả lời must auto-focus the chat composer immediately"
+        );
+
+        // Next frame typing goes straight into draft_text without needing another click
+        let out_after_type = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.2),
+                events: vec![egui::Event::Text(" xyz".to_string())],
+                ..Default::default()
+            },
+            |c| app.render_app_frame(c),
+        );
+        assert_eq!(app.draft_text, "abc xyz");
+
+        // Clicking Hủy clears reply_target and keeps composer focused
+        let cancel_pos = find_painted_text_center(&out_after_type, "Hủy")
+            .expect("quote banner Hủy chip must be visible");
+        test_pointer_click(&ctx, screen, cancel_pos, 1.5, |c| app.render_app_frame(c));
+        assert!(app.reply_target.is_none());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(draft_id));
+    }
+
+    #[test]
+    fn pinned_messages_banner_renders_expands_jumps_unpins_and_respects_conv_pin_lock() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        let (mut app, ev_tx, mut cmd_rx) = ZaloNativeApp::new_for_test();
+        app.auth_phase = AuthPhase::Authenticated;
+        app.conversations = vec![test_conv("g555", "555", true)];
+        app.selected_conv_id = Some("g555".to_string());
+        app.messages_by_conv.insert(
+            "g555".to_string(),
+            Arc::new(vec![
+                test_msg("g555", "9001", "webchat", "Thông báo họp team 9h", "", ""),
+                test_msg("g555", "9002", "webchat", "Tài liệu dự án", "", ""),
+            ]),
+        );
+
+        let _ = ev_tx.send(AppEvent::PinnedMessagesLoaded {
+            conv_id: "g555".to_string(),
+            board_version: 12,
+            items: vec![
+                PinnedMessage {
+                    topic_id: "top_1".to_string(),
+                    topic_type: 2,
+                    conv_id: "g555".to_string(),
+                    msg_id: "9001".to_string(),
+                    cli_msg_id: "9001".to_string(),
+                    sender_id: "2002".to_string(),
+                    sender_name: "Alice".to_string(),
+                    preview: "Thông báo họp team 9h".to_string(),
+                    thumb_url: String::new(),
+                    href: String::new(),
+                    create_time_ms: 1_700_000_000_000,
+                    msg_timestamp_ms: 1_700_000_000_000,
+                    board_version: 12,
+                },
+                PinnedMessage {
+                    topic_id: "top_2".to_string(),
+                    topic_type: 2,
+                    conv_id: "g555".to_string(),
+                    msg_id: "9002".to_string(),
+                    cli_msg_id: "9002".to_string(),
+                    sender_id: "2003".to_string(),
+                    sender_name: "Bob".to_string(),
+                    preview: "Tài liệu dự án".to_string(),
+                    thumb_url: String::new(),
+                    href: String::new(),
+                    create_time_ms: 1_700_000_100_000,
+                    msg_timestamp_ms: 1_700_000_100_000,
+                    board_version: 12,
+                },
+            ],
+        });
+        app.drain_events(&ctx);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 700.0));
+        let mut collapsed_out = None;
+        for frame in 0..3 {
+            collapsed_out = Some(ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(frame as f64 * 0.05),
+                    ..Default::default()
+                },
+                |c| app.render_app_frame(c),
+            ));
+        }
+        let collapsed_texts = collect_painted_texts(collapsed_out.as_ref().expect("collapsed out"));
+        assert!(collapsed_texts.contains("Alice: Thông báo họp team 9h"));
+        assert!(collapsed_texts.contains("+1 ghim"));
+        assert!(collapsed_texts.contains("Đã ghim"));
+
+        // Expand banner & unpin second item
+        let expand_pos = find_painted_text_center(
+            collapsed_out.as_ref().expect("collapsed out"),
+            "+1 ghim",
+        )
+        .expect("expand button must render");
+        test_pointer_click(&ctx, screen, expand_pos, 1.0, |c| app.render_app_frame(c));
+        assert!(app.pinned_banner_expanded);
+
+        let expanded_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(1.2),
+                ..Default::default()
+            },
+            |c| app.render_app_frame(c),
+        );
+        let expanded_texts = collect_painted_texts(&expanded_out);
+        assert!(expanded_texts.contains("Tin đã ghim (2)"));
+        assert!(expanded_texts.contains("Tài liệu dự án"));
+
+        // Clicking Bỏ ghim dispatches UiCommand::UnpinMessage
+        let unpin_pos = find_painted_text_center(&expanded_out, "Bỏ ghim")
+            .expect("Bỏ ghim button must render");
+        test_pointer_click(&ctx, screen, unpin_pos, 1.5, |c| app.render_app_frame(c));
+        let mut saw_unpin = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(cmd, UiCommand::UnpinMessage { ref conv_id, topic_id: ref tid, .. } if conv_id == "g555" && tid == "top_1")
+            {
+                saw_unpin = true;
+            }
+        }
+        assert!(saw_unpin, "clicking Bỏ ghim must send UiCommand::UnpinMessage");
+
+        // PIN-locked conversation must hide pinned banner preview completely
+        app.conv_pin_store
+            .setup_pin("g555", "12345", true)
+            .unwrap();
+        app.unlocked_conv_ids.clear();
+        let locked_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(2.0),
+                ..Default::default()
+            },
+            |c| app.render_app_frame(c),
+        );
+        let locked_texts = collect_painted_texts(&locked_out);
+        assert!(
+            !locked_texts.contains("Tài liệu dự án") && !locked_texts.contains("Thông báo họp team 9h"),
+            "PIN-locked conversation leaked pinned banner text: {locked_texts}"
+        );
     }
 }

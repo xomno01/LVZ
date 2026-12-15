@@ -98,6 +98,7 @@ pub const DEFAULT_GROUP_DOMAIN: &str = "https://tt-group-wpa.chat.zalo.me";
 pub const DEFAULT_PROFILE_DOMAIN: &str = "https://tt-profile-wpa.chat.zalo.me";
 pub const DEFAULT_FRIEND_DOMAIN: &str = "https://tt-friend-wpa.chat.zalo.me";
 pub const DEFAULT_CONVERSATION_DOMAIN: &str = "https://tt-convers-wpa.chat.zalo.me";
+pub const DEFAULT_GROUP_BOARD_DOMAIN: &str = "https://groupboard-wpa.api.zalo.me";
 pub const DEFAULT_GROUP_CLOUD_DOMAIN: &str = "https://tt-group-cm-wpa.chat.zalo.me";
 pub const DEFAULT_FILE_DOMAIN: &str = "https://files-wpa.chat.zalo.me";
 pub const DEFAULT_MEDIA_STORE_DOMAIN: &str = "https://tt-files-wpa.chat.zalo.me";
@@ -122,7 +123,7 @@ pub const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.11.20 Chrome/150.0.0.0 Safari/537.36";
 
 pub const LVZ_PUBLIC_USER_AGENT: &str =
-    "LVZ/0.16.1 (Native Windows Desktop Client; +https://github.com/xomno01/LVZ)";
+    "LVZ/0.16.2 (Native Windows Desktop Client; +https://github.com/xomno01/LVZ)";
 
 /// Verified WebSocket command IDs (`L.k` in `default-login-main-startup-shared-worker`).
 pub mod ws_cmd {
@@ -171,6 +172,30 @@ pub mod ws_enc {
     pub const BASE64_INFLATE: u8 = 1;
     pub const AES_GCM_INFLATE: u8 = 2;
     pub const AES_GCM_PLAIN: u8 = 3;
+}
+
+/// Verified board/pinned-topic types (`TEXT_TOPIC=0, LINK_TOPIC=1, MSG_TOPIC=2, POLL_TOPIC=3, REMINDER_TOPIC=4`).
+pub mod board_topic_type {
+    pub const TEXT: i32 = 0;
+    pub const LINK: i32 = 1;
+    pub const MESSAGE: i32 = 2;
+    pub const POLL: i32 = 3;
+    pub const REMINDER: i32 = 4;
+}
+
+/// Verified `CLI_MSG_TYPE_*` numbers used inside pinned topic `params.msg_type`.
+pub mod cli_msg_type {
+    pub const TEXT: i32 = 1;
+    pub const VOICE: i32 = 31;
+    pub const PHOTO: i32 = 32;
+    pub const STICKER: i32 = 36;
+    pub const DOODLE: i32 = 37;
+    pub const CONTACT: i32 = 38;
+    pub const LINK: i32 = 40;
+    pub const LOCATION: i32 = 43;
+    pub const VIDEO: i32 = 44;
+    pub const FILE: i32 = 46;
+    pub const GIF: i32 = 49;
 }
 
 #[cfg(test)]

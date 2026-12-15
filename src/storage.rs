@@ -2,7 +2,7 @@
 
 use crate::models::{
     AiCitation, AiMessageRecord, ChatMessage, ConvMediaKind, Conversation, GlobalSearchScope,
-    SearchHit,
+    PinnedMessage, SearchHit,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rusqlite::{params, types::ValueRef, Connection};
@@ -554,6 +554,24 @@ impl Storage {
                     is_error INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_ai_messages_ts ON ai_messages(timestamp_ms ASC);
+                CREATE TABLE IF NOT EXISTS pinned_messages (
+                    conv_id TEXT NOT NULL,
+                    topic_id TEXT NOT NULL,
+                    topic_type INTEGER NOT NULL,
+                    msg_id TEXT NOT NULL DEFAULT '',
+                    cli_msg_id TEXT NOT NULL DEFAULT '',
+                    sender_id TEXT NOT NULL DEFAULT '',
+                    sender_name TEXT NOT NULL DEFAULT '',
+                    preview TEXT NOT NULL DEFAULT '',
+                    thumb_url TEXT NOT NULL DEFAULT '',
+                    href TEXT NOT NULL DEFAULT '',
+                    create_time_ms INTEGER NOT NULL DEFAULT 0,
+                    msg_timestamp_ms INTEGER NOT NULL DEFAULT 0,
+                    board_version INTEGER NOT NULL DEFAULT 0,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (conv_id, topic_id, topic_type)
+                );
+                CREATE INDEX IF NOT EXISTS idx_pinned_msgs_conv ON pinned_messages(conv_id, sort_order ASC);
                 ",
             )
             .map_err(|e| format!("init schema: {e}"))?;
@@ -688,7 +706,8 @@ impl Storage {
             "DELETE FROM messages;
              DELETE FROM conversations;
              DELETE FROM user_profiles;
-             DELETE FROM kv WHERE k IN ('zpw_sek', 'uid', 'display_name', 'self_avatar_url', 'send2me_id', 'pin_lock_dpapi_v1') OR k LIKE 'ws_last_%' OR k LIKE 'ws_pre_%';",
+             DELETE FROM pinned_messages;
+             DELETE FROM kv WHERE k IN ('zpw_sek', 'uid', 'display_name', 'self_avatar_url', 'send2me_id', 'pin_lock_dpapi_v1') OR k LIKE 'ws_last_%' OR k LIKE 'ws_pre_%' OR k LIKE 'pin_board_ver_%';",
         )
         .map_err(|e| format!("clear_account_data: {e}"))?;
         tx.commit().map_err(|e| format!("commit clear_acct: {e}"))?;
@@ -1955,6 +1974,198 @@ impl Storage {
         Ok(())
     }
 
+    pub fn replace_pinned_messages(
+        &mut self,
+        conv_id: &str,
+        items: &[PinnedMessage],
+        board_version: i64,
+    ) -> Result<(), String> {
+        let (primary, alt) = conv_id_variants(conv_id);
+        let key_primary = if primary.is_empty() {
+            conv_id.trim().to_string()
+        } else {
+            primary
+        };
+        if key_primary.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction().map_err(|e| format!("tx pinned: {e}"))?;
+        if let Some(ref alt_id) = alt {
+            tx.execute(
+                "DELETE FROM pinned_messages WHERE conv_id IN (?1, ?2)",
+                params![key_primary, alt_id],
+            )
+            .map_err(|e| format!("del pinned: {e}"))?;
+        } else {
+            tx.execute(
+                "DELETE FROM pinned_messages WHERE conv_id = ?1",
+                params![key_primary],
+            )
+            .map_err(|e| format!("del pinned: {e}"))?;
+        }
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO pinned_messages(
+                        conv_id, topic_id, topic_type, msg_id, cli_msg_id,
+                        sender_id, sender_name, preview, thumb_url, href,
+                        create_time_ms, msg_timestamp_ms, board_version, sort_order
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                )
+                .map_err(|e| format!("prep ins pinned: {e}"))?;
+            for (idx, item) in items.iter().enumerate() {
+                if item.topic_id.trim().is_empty() {
+                    continue;
+                }
+                let ver = if item.board_version > 0 {
+                    item.board_version
+                } else {
+                    board_version.max(0)
+                };
+                stmt.execute(params![
+                    key_primary,
+                    item.topic_id.trim(),
+                    item.topic_type,
+                    item.msg_id.trim(),
+                    item.cli_msg_id.trim(),
+                    item.sender_id.trim(),
+                    item.sender_name.trim(),
+                    item.preview.trim(),
+                    item.thumb_url.trim(),
+                    item.href.trim(),
+                    item.create_time_ms,
+                    item.msg_timestamp_ms,
+                    ver,
+                    idx as i64,
+                ])
+                .map_err(|e| format!("exec ins pinned: {e}"))?;
+            }
+        }
+        if board_version > 0 {
+            tx.execute(
+                "INSERT INTO kv(k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                params![format!("pin_board_ver_{key_primary}"), board_version.to_string()],
+            )
+            .map_err(|e| format!("kv pin_board_ver: {e}"))?;
+        }
+        tx.commit().map_err(|e| format!("commit pinned: {e}"))
+    }
+
+    pub fn load_pinned_messages(&self, conv_id: &str) -> Result<(Vec<PinnedMessage>, i64), String> {
+        let (primary, alt) = conv_id_variants(conv_id);
+        let key_primary = if primary.is_empty() {
+            conv_id.trim().to_string()
+        } else {
+            primary
+        };
+        if key_primary.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        let mut out = Vec::new();
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<PinnedMessage> {
+            Ok(PinnedMessage {
+                conv_id: r.get(0)?,
+                topic_id: r.get(1)?,
+                topic_type: r.get(2)?,
+                msg_id: r.get(3)?,
+                cli_msg_id: r.get(4)?,
+                sender_id: r.get(5)?,
+                sender_name: r.get(6)?,
+                preview: r.get(7)?,
+                thumb_url: r.get(8)?,
+                href: r.get(9)?,
+                create_time_ms: r.get(10)?,
+                msg_timestamp_ms: r.get(11)?,
+                board_version: r.get(12)?,
+            })
+        };
+        if let Some(ref alt_id) = alt {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT conv_id, topic_id, topic_type, msg_id, cli_msg_id,
+                            sender_id, sender_name, preview, thumb_url, href,
+                            create_time_ms, msg_timestamp_ms, board_version
+                     FROM pinned_messages
+                     WHERE conv_id IN (?1, ?2)
+                     ORDER BY sort_order ASC, create_time_ms DESC",
+                )
+                .map_err(|e| format!("prep load pinned: {e}"))?;
+            for row in stmt
+                .query_map(params![key_primary, alt_id], map_row)
+                .map_err(|e| format!("query load pinned: {e}"))?
+                .flatten()
+            {
+                out.push(row);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT conv_id, topic_id, topic_type, msg_id, cli_msg_id,
+                            sender_id, sender_name, preview, thumb_url, href,
+                            create_time_ms, msg_timestamp_ms, board_version
+                     FROM pinned_messages
+                     WHERE conv_id = ?1
+                     ORDER BY sort_order ASC, create_time_ms DESC",
+                )
+                .map_err(|e| format!("prep load pinned: {e}"))?;
+            for row in stmt
+                .query_map(params![key_primary], map_row)
+                .map_err(|e| format!("query load pinned: {e}"))?
+                .flatten()
+            {
+                out.push(row);
+            }
+        }
+        let kv_ver = self
+            .get_kv(&format!("pin_board_ver_{key_primary}"))
+            .or_else(|| alt.as_deref().and_then(|a| self.get_kv(&format!("pin_board_ver_{a}"))))
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        let row_ver = out.iter().map(|p| p.board_version).max().unwrap_or(0);
+        Ok((out, kv_ver.max(row_ver)))
+    }
+
+    pub fn find_message_by_id_or_cli(
+        &self,
+        conv_id: &str,
+        msg_id: &str,
+        cli_msg_id: &str,
+    ) -> Option<ChatMessage> {
+        let (primary, alt) = conv_id_variants(conv_id);
+        let mid = msg_id.trim();
+        let cid = cli_msg_id.trim();
+        if !mid.is_empty() {
+            if let Some(m) = self
+                .get_message(&primary, mid)
+                .or_else(|| alt.as_deref().and_then(|a| self.get_message(a, mid)))
+            {
+                return Some(m);
+            }
+        }
+        if !cid.is_empty() && cid != mid {
+            if let Some(ref alt_id) = alt {
+                if let Ok(m) = self.conn.query_row(
+                    "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                     FROM messages WHERE conv_id IN (?1, ?2) AND cli_msg_id = ?3 LIMIT 1",
+                    params![primary, alt_id, cid],
+                    read_chat_message_row,
+                ) {
+                    return Some(m);
+                }
+            } else if let Ok(m) = self.conn.query_row(
+                "SELECT msg_id, cli_msg_id, conv_id, sender_id, sender_name, content, thumb_url, file_url, quote_preview, reactions, timestamp_ms, is_self, msg_type
+                 FROM messages WHERE conv_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
+                params![primary, cid],
+                read_chat_message_row,
+            ) {
+                return Some(m);
+            }
+        }
+        None
+    }
+
     pub fn set_conversation_manual_unread(&self, conv_id: &str, unread: bool) -> Result<(), String> {
         let flag = if unread { 1 } else { 0 };
         self.conn
@@ -2937,8 +3148,7 @@ impl Storage {
         let resolved_ts = if target_ts > 0 {
             target_ts
         } else {
-            self.get_message(&primary, target_msg_id)
-                .or_else(|| alt.as_deref().and_then(|a| self.get_message(a, target_msg_id)))
+            self.find_message_by_id_or_cli(conv_id, target_msg_id, target_msg_id)
                 .map(|m| m.timestamp_ms)
                 .unwrap_or(0)
         };
@@ -3035,12 +3245,13 @@ impl Storage {
             }
         }
 
-        if !target_msg_id.trim().is_empty() && !seen.contains(target_msg_id.trim()) {
-            if let Some(target_msg) = self
-                .get_message(&primary, target_msg_id)
-                .or_else(|| alt.as_deref().and_then(|a| self.get_message(a, target_msg_id)))
+        if !target_msg_id.trim().is_empty() {
+            if let Some(target_msg) =
+                self.find_message_by_id_or_cli(conv_id, target_msg_id, target_msg_id)
             {
-                combined.push(target_msg);
+                if seen.insert(target_msg.msg_id.clone()) {
+                    combined.push(target_msg);
+                }
             }
         }
 
@@ -3567,7 +3778,9 @@ pub fn msg_matches_media_kind(m: &ChatMessage, kind: ConvMediaKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{sanitize_profile_name, Storage};
-    use crate::models::{ChatMessage, ConvMediaKind, Conversation, GlobalSearchScope};
+    use crate::models::{
+        ChatMessage, ConvMediaKind, Conversation, GlobalSearchScope, PinnedMessage,
+    };
     use std::path::Path;
 
     #[test]
@@ -5345,5 +5558,62 @@ mod tests {
         // Location SQL prefilter must NOT match non-map photo rows with file_url != ''.
         let locs = st.load_conv_media("c1", ConvMediaKind::Location, 20).unwrap();
         assert!(locs.is_empty());
+    }
+
+    #[test]
+    fn pinned_messages_replace_load_and_clear_account_data() {
+        let mut st = Storage::open_in_memory().unwrap();
+        st.insert_message(&ChatMessage {
+            msg_id: "9001".to_string(),
+            cli_msg_id: "cli_9001".to_string(),
+            conv_id: "1000001".to_string(),
+            sender_id: "1000001".to_string(),
+            sender_name: "An".to_string(),
+            content: "Họp 9h sáng mai".to_string(),
+            thumb_url: String::new(),
+            file_url: String::new(),
+            quote_preview: String::new(),
+            reactions: String::new(),
+            timestamp_ms: 1_700_000_900_000,
+            is_self: false,
+            msg_type: "webchat".to_string(),
+        })
+        .unwrap();
+
+        let item = PinnedMessage {
+            topic_id: "topic_9001".to_string(),
+            topic_type: 2,
+            conv_id: "1000001".to_string(),
+            msg_id: "9001".to_string(),
+            cli_msg_id: "cli_9001".to_string(),
+            sender_id: "1000001".to_string(),
+            sender_name: "An".to_string(),
+            preview: "Họp 9h sáng mai".to_string(),
+            thumb_url: String::new(),
+            href: String::new(),
+            create_time_ms: 1_700_001_000_000,
+            msg_timestamp_ms: 1_700_000_900_000,
+            board_version: 42,
+        };
+        st.replace_pinned_messages("u1000001", std::slice::from_ref(&item), 42)
+            .unwrap();
+
+        let (loaded, ver) = st.load_pinned_messages("1000001").unwrap();
+        assert_eq!(loaded, vec![item]);
+        assert_eq!(ver, 42);
+        assert_eq!(
+            st.find_message_by_id_or_cli("u1000001", "", "cli_9001")
+                .map(|m| m.msg_id),
+            Some("9001".to_string())
+        );
+
+        let window = st.load_messages_around("1000001", "cli_9001", 0, 10).unwrap();
+        assert_eq!(window.len(), 1);
+        assert_eq!(window[0].msg_id, "9001");
+
+        st.clear_account_data().unwrap();
+        let (after_clear, ver_after) = st.load_pinned_messages("1000001").unwrap();
+        assert!(after_clear.is_empty());
+        assert_eq!(ver_after, 0);
     }
 }
