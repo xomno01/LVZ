@@ -100,7 +100,7 @@ pub const DEFAULT_FRIEND_DOMAIN: &str = "https://tt-friend-wpa.chat.zalo.me";
 pub const DEFAULT_CONVERSATION_DOMAIN: &str = "https://tt-convers-wpa.chat.zalo.me";
 pub const DEFAULT_GROUP_BOARD_DOMAIN: &str = "https://groupboard-wpa.api.zalo.me";
 pub const DEFAULT_GROUP_CLOUD_DOMAIN: &str = "https://tt-group-cm-wpa.chat.zalo.me";
-pub const DEFAULT_FILE_DOMAIN: &str = "https://files-wpa.chat.zalo.me";
+pub const DEFAULT_FILE_DOMAIN: &str = "https://tt-files-wpa.chat.zalo.me";
 pub const DEFAULT_MEDIA_STORE_DOMAIN: &str = "https://tt-files-wpa.chat.zalo.me";
 pub const DEFAULT_MEDIA_STORE_SEND2ME_DOMAIN: &str = "https://tt-files-wpa.chat.zalo.me";
 pub const DEFAULT_LABEL_DOMAIN: &str = "https://tt-convers-wpa.chat.zalo.me";
@@ -123,7 +123,13 @@ pub const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.11.20 Chrome/150.0.0.0 Safari/537.36";
 
 pub const LVZ_PUBLIC_USER_AGENT: &str =
-    "LVZ/0.16.2 (Native Windows Desktop Client; +https://github.com/xomno01/LVZ)";
+    "LVZ/0.16.3 (Native Windows Desktop Client; +https://github.com/xomno01/LVZ)";
+
+/// Default blocked executable/script extensions (`unsupportFile` in Zalo 26.11.20.3672 + live `getServerInfo`).
+pub const ZALO_UNSUPPORTED_FILE_EXTS: &[&str] = &[
+    "exe", "cmd", "bat", "com", "lnk", "vbs", "msi", "vb", "ws", "wsf", "scf", "scr", "pif",
+    "chm",
+];
 
 /// Verified WebSocket command IDs (`L.k` in `default-login-main-startup-shared-worker`).
 pub mod ws_cmd {

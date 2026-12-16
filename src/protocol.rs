@@ -30,7 +30,7 @@ use crate::config::{
     LVZ_PUBLIC_USER_AGENT, USER_AGENT,
 };
 use crate::crypto::{
-    random_hex, session_decode_aes, session_encode_aes, ws_build_frame,
+    get_sign_key, random_hex, session_decode_aes, session_encode_aes, ws_build_frame,
     ws_decrypt_and_decompress, ws_parse_header, ParamsEncryptor,
 };
 use crate::mobile_sync::{
@@ -64,7 +64,7 @@ use qrcode::{Color as QrColor, QrCode};
 use reqwest::cookie::CookieStore;
 use serde_json::{json, Value};
 use std::collections::{hash_map::Entry, BTreeSet, HashMap, HashSet, VecDeque};
-use std::io::{BufWriter, Cursor, Write};
+use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1660,6 +1660,7 @@ fn redact_event_if_locked(locked: bool, mut ev: AppEvent) -> AppEvent {
 struct WorkerDeps {
     http: reqwest::Client,
     safe_public_http: reqwest::Client,
+    cookie_jar: Arc<reqwest::cookie::Jar>,
     storage: Arc<Mutex<Storage>>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
     repaint: Arc<dyn Fn() + Send + Sync>,
@@ -1839,6 +1840,7 @@ impl WorkerCtx {
         WorkerDeps {
             http: self.http.clone(),
             safe_public_http: self.safe_public_http.clone(),
+            cookie_jar: self.cookie_jar.clone(),
             storage: self.storage.clone(),
             event_tx: self.event_tx.clone(),
             repaint: self.repaint.clone(),
@@ -3555,13 +3557,22 @@ async fn worker_main(
                             if !deps.is_current_session() {
                                 return;
                             }
+                            enum AroundLookup {
+                                Found(String, Vec<ChatMessage>),
+                                MissingLocalHistory,
+                            }
                             let loaded = with_read_only_storage(&deps.storage, |st| {
-                                let resolved_id = st
-                                    .find_message_by_id_or_cli(
-                                        &conv_id,
-                                        &target_msg_id,
-                                        &target_msg_id,
-                                    )
+                                let found = st.find_message_by_id_or_cli(
+                                    &conv_id,
+                                    &target_msg_id,
+                                    &target_msg_id,
+                                );
+                                if found.is_none() && target_ts <= 0 {
+                                    return Ok::<AroundLookup, String>(
+                                        AroundLookup::MissingLocalHistory,
+                                    );
+                                }
+                                let resolved_id = found
                                     .map(|m| m.msg_id)
                                     .unwrap_or_else(|| target_msg_id.clone());
                                 let msgs = st.load_messages_around(
@@ -3570,29 +3581,53 @@ async fn worker_main(
                                     target_ts,
                                     150,
                                 )?;
-                                Ok::<(String, Vec<ChatMessage>), String>((resolved_id, msgs))
+                                Ok::<AroundLookup, String>(AroundLookup::Found(resolved_id, msgs))
                             });
-                            if let Some(Ok((resolved_id, msgs))) = loaded {
-                                if !deps.is_current_session() {
-                                    return;
+                            match loaded {
+                                Some(Ok(AroundLookup::MissingLocalHistory)) => {
+                                    deps.emit_if_current(AppEvent::MessagesLoadedAround {
+                                        req_id,
+                                        conv_id,
+                                        messages: Vec::new(),
+                                        target_msg_id: String::new(),
+                                    });
+                                    deps.emit_if_current(AppEvent::ToastNotice {
+                                        message: "Tin nhắn đã ghim này chưa có trong lịch sử cục bộ — hãy bấm Đồng bộ sâu hoặc Đồng bộ ĐT để tải thêm.".to_string(),
+                                        is_error: false,
+                                    });
                                 }
-                                let mut to_resolve = Vec::new();
-                                for m in &msgs {
-                                    if m.msg_type == "chat.sticker" && !m.thumb_url.contains("#frames=") {
-                                        if let Some(sid) = extract_sticker_id_from_url(&m.thumb_url) {
-                                            to_resolve.push((m.conv_id.clone(), m.msg_id.clone(), sid));
+                                Some(Ok(AroundLookup::Found(resolved_id, msgs))) => {
+                                    if !deps.is_current_session() {
+                                        return;
+                                    }
+                                    let mut to_resolve = Vec::new();
+                                    for m in &msgs {
+                                        if m.msg_type == "chat.sticker"
+                                            && !m.thumb_url.contains("#frames=")
+                                        {
+                                            if let Some(sid) =
+                                                extract_sticker_id_from_url(&m.thumb_url)
+                                            {
+                                                to_resolve.push((
+                                                    m.conv_id.clone(),
+                                                    m.msg_id.clone(),
+                                                    sid,
+                                                ));
+                                            }
                                         }
                                     }
+                                    if !to_resolve.is_empty() {
+                                        let _ =
+                                            itx.send(InternalMsg::StickersDiscovered(to_resolve));
+                                    }
+                                    deps.emit_if_current(AppEvent::MessagesLoadedAround {
+                                        req_id,
+                                        conv_id,
+                                        messages: msgs,
+                                        target_msg_id: resolved_id,
+                                    });
                                 }
-                                if !to_resolve.is_empty() {
-                                    let _ = itx.send(InternalMsg::StickersDiscovered(to_resolve));
-                                }
-                                deps.emit_if_current(AppEvent::MessagesLoadedAround {
-                                    req_id,
-                                    conv_id,
-                                    messages: msgs,
-                                    target_msg_id: resolved_id,
-                                });
+                                _ => {}
                             }
                         });
                     }
@@ -6660,6 +6695,7 @@ fn validate_image_content_type(ct_opt: Option<&str>) -> Result<(), String> {
 
 enum ImgFetchErr {
     Transport { host: String, msg: String },
+    Transient(String),
     NotFound(String),
     Other(String),
 }
@@ -6691,6 +6727,9 @@ async fn fetch_image_bytes(
             {
                 ImgFetchErr::NotFound(format!("img HTTP {st}"))
             }
+            BoundedFetchErr::HttpStatus(st) if matches!(st.as_u16(), 429 | 502 | 503 | 504) => {
+                ImgFetchErr::Transient(format!("img HTTP {st}"))
+            }
             BoundedFetchErr::HttpStatus(st) => ImgFetchErr::Other(format!("img HTTP {st}")),
             BoundedFetchErr::Other(msg) => ImgFetchErr::Other(msg),
         })?;
@@ -6710,13 +6749,18 @@ async fn fetch_image_bytes(
         .send()
         .await
         .map_err(|e| {
-            if e.is_connect() {
+            let msg = format!("{e}");
+            let low = msg.to_ascii_lowercase();
+            let is_dns_fail = low.contains("no such host")
+                || low.contains("os error 11001")
+                || low.contains("failed to lookup");
+            if e.is_connect() && is_dns_fail {
                 ImgFetchErr::Transport {
                     host: host_label.clone(),
                     msg: format!("img http connect err: {e}"),
                 }
             } else {
-                ImgFetchErr::Other(format!("img http err: {e}"))
+                ImgFetchErr::Transient(format!("img http err: {e}"))
             }
         })?;
     let status = resp.status();
@@ -6724,6 +6768,8 @@ async fn fetch_image_bytes(
         let msg = format!("img HTTP {status}");
         return if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE {
             Err(ImgFetchErr::NotFound(msg))
+        } else if matches!(status.as_u16(), 429 | 502 | 503 | 504) {
+            Err(ImgFetchErr::Transient(msg))
         } else {
             Err(ImgFetchErr::Other(msg))
         };
@@ -6768,43 +6814,60 @@ async fn fetch_and_decode_image(
         if !cand_host.is_empty() && failed_transport_hosts.contains(&cand_host) {
             continue;
         }
-        match fetch_image_bytes(zalo_http, safe_public_http, cand_url, MAX_IMG_BYTES).await {
-            Ok((bytes, ct_opt)) => {
-                let byte_len = bytes.len();
-                let magic_hex: String = bytes.iter().take(8).map(|b| format!("{b:02x}")).collect();
-                match tokio::task::spawn_blocking(move || decode_image_bytes(&bytes)).await {
-                    Ok(Ok(img)) => return Ok(img),
-                    Ok(Err(e)) => {
-                        if non_404_err.is_none() {
-                            non_404_err = Some(format!(
-                                "cand#{idx} ct={} len={byte_len} magic={magic_hex}: {e}",
-                                ct_opt.as_deref().unwrap_or("<none>")
-                            ));
+        for attempt in 0..2 {
+            match fetch_image_bytes(zalo_http, safe_public_http, cand_url, MAX_IMG_BYTES).await {
+                Ok((bytes, ct_opt)) => {
+                    let byte_len = bytes.len();
+                    let magic_hex: String =
+                        bytes.iter().take(8).map(|b| format!("{b:02x}")).collect();
+                    match tokio::task::spawn_blocking(move || decode_image_bytes(&bytes)).await {
+                        Ok(Ok(img)) => return Ok(img),
+                        Ok(Err(e)) => {
+                            if non_404_err.is_none() {
+                                non_404_err = Some(format!(
+                                    "cand#{idx} ct={} len={byte_len} magic={magic_hex}: {e}",
+                                    ct_opt.as_deref().unwrap_or("<none>")
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            if non_404_err.is_none() {
+                                non_404_err = Some(format!("cand#{idx} img decode join: {e}"));
+                            }
                         }
                     }
-                    Err(e) => {
-                        if non_404_err.is_none() {
-                            non_404_err = Some(format!("cand#{idx} img decode join: {e}"));
-                        }
+                    break;
+                }
+                Err(ImgFetchErr::Transient(msg)) => {
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        continue;
                     }
+                    if non_404_err.is_none() {
+                        non_404_err = Some(format!("cand#{idx} {msg}"));
+                    }
+                    break;
                 }
-            }
-            Err(ImgFetchErr::Transport { host, msg }) => {
-                if !host.is_empty() {
-                    failed_transport_hosts.insert(host);
+                Err(ImgFetchErr::Transport { host, msg }) => {
+                    if !host.is_empty() {
+                        failed_transport_hosts.insert(host);
+                    }
+                    if non_404_err.is_none() {
+                        non_404_err = Some(format!("cand#{idx} {msg}"));
+                    }
+                    break;
                 }
-                if non_404_err.is_none() {
-                    non_404_err = Some(format!("cand#{idx} {msg}"));
+                Err(ImgFetchErr::NotFound(e)) => {
+                    if last_404_err.is_none() {
+                        last_404_err = Some(format!("cand#{idx} {e}"));
+                    }
+                    break;
                 }
-            }
-            Err(ImgFetchErr::NotFound(e)) => {
-                if last_404_err.is_none() {
-                    last_404_err = Some(format!("cand#{idx} {e}"));
-                }
-            }
-            Err(ImgFetchErr::Other(e)) => {
-                if non_404_err.is_none() {
-                    non_404_err = Some(format!("cand#{idx} {e}"));
+                Err(ImgFetchErr::Other(e)) => {
+                    if non_404_err.is_none() {
+                        non_404_err = Some(format!("cand#{idx} {e}"));
+                    }
+                    break;
                 }
             }
         }
@@ -7607,6 +7670,33 @@ async fn fetch_login_info(
         }
     }
 
+    let (mut sharefile_restricted_exts, mut sharefile_chunk_size, mut sharefile_max_bytes) =
+        parse_sharefile_session_config(info);
+
+    if let Some((srv_exts, srv_chunk, srv_max, srv_map)) =
+        fetch_server_sharefile_config(http, imei, api_type).await
+    {
+        for ext in srv_exts {
+            if !sharefile_restricted_exts
+                .iter()
+                .any(|existing| existing == &ext)
+            {
+                sharefile_restricted_exts.push(ext);
+            }
+        }
+        if srv_chunk > 0 {
+            sharefile_chunk_size = srv_chunk;
+        }
+        if srv_max > 0 {
+            sharefile_max_bytes = srv_max;
+        }
+        for (k, urls) in srv_map {
+            if !urls.is_empty() && service_map.get(&k).is_none_or(|v| v.is_empty()) {
+                service_map.insert(k, urls);
+            }
+        }
+    }
+
     Ok(SessionInfo {
         uid,
         dkey,
@@ -7620,7 +7710,107 @@ async fn fetch_login_info(
         zpw_ws,
         service_map,
         api_type,
+        sharefile_restricted_exts,
+        sharefile_chunk_size,
+        sharefile_max_bytes,
     })
+}
+
+fn parse_sharefile_session_config(info: &Value) -> (Vec<String>, usize, u64) {
+    let settings = info.get("setttings").or_else(|| info.get("settings"));
+    let sharefile = settings
+        .and_then(|s| s.get("features"))
+        .and_then(|f| f.get("sharefile"))
+        .or_else(|| settings.and_then(|s| s.get("sharefile")))
+        .or_else(|| info.get("features").and_then(|f| f.get("sharefile")))
+        .or_else(|| info.get("sharefile"));
+
+    let Some(sf) = sharefile else {
+        return (Vec::new(), 0, 0);
+    };
+
+    let mut restricted_exts = Vec::new();
+    if let Some(arr) = sf.get("restricted_ext_file").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(raw) = item.as_str() {
+                let norm = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+                if !norm.is_empty() && !restricted_exts.iter().any(|existing| existing == &norm) {
+                    restricted_exts.push(norm);
+                }
+            }
+        }
+    }
+
+    let chunk_size = sf
+        .get("chunk_size_file")
+        .and_then(val_to_i64)
+        .filter(|&v| (64_000..=10 * 1024 * 1024).contains(&v))
+        .map(|v| v as usize)
+        .unwrap_or(0);
+
+    let max_bytes = sf
+        .get("max_size_share_file_v3")
+        .and_then(val_to_i64)
+        .filter(|&mb| (1..=1024).contains(&mb))
+        .map(|mb| (mb as u64) * 1024 * 1024)
+        .unwrap_or(0);
+
+    (restricted_exts, chunk_size, max_bytes)
+}
+
+fn build_get_server_info_query(
+    imei: &str,
+    api_type: u32,
+) -> std::collections::BTreeMap<String, String> {
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("imei".to_string(), imei.to_string());
+    params.insert("type".to_string(), api_type.to_string());
+    params.insert("client_version".to_string(), API_VERSION.to_string());
+    params.insert("computer_name".to_string(), "Web".to_string());
+    let signkey = get_sign_key("getserverinfo", &params);
+    params.insert("signkey".to_string(), signkey);
+    params
+}
+
+async fn fetch_server_sharefile_config(
+    http: &reqwest::Client,
+    imei: &str,
+    api_type: u32,
+) -> Option<(Vec<String>, usize, u64, HashMap<String, Vec<String>>)> {
+    let params = build_get_server_info_query(imei, api_type);
+    let url = format!("{AUTH_DOMAIN}/api/login/getServerInfo");
+    let resp = http
+        .get(&url)
+        .query(&params)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    let root: Value = serde_json::from_str(&body).ok()?;
+    if root.get("error_code").and_then(val_to_i64) != Some(0) {
+        return None;
+    }
+    let data = root.get("data")?;
+    let (exts, chunk_size, max_bytes) = parse_sharefile_session_config(data);
+    let mut srv_map = HashMap::new();
+    if let Some(obj) = data.get("zpw_service_map_v3").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(arr) = v.as_array() {
+                let urls: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect();
+                if !urls.is_empty() {
+                    srv_map.insert(k.clone(), urls);
+                }
+            }
+        }
+    }
+    Some((exts, chunk_size, max_bytes, srv_map))
 }
 
 async fn activate_session(
@@ -10686,7 +10876,7 @@ async fn post_form_encrypted_checked(
     Ok(dec)
 }
 
-async fn get_encrypted_checked(
+async fn get_encrypted_raw_decoded(
     http: &reqwest::Client,
     session: &SessionInfo,
     url: &str,
@@ -10709,7 +10899,18 @@ async fn get_encrypted_checked(
     if !status.is_success() {
         return Err(format!("HTTP {status}"));
     }
-    parse_encrypted_api_response(&session.zpw_enk, &body, true)
+    parse_encrypted_api_response(&session.zpw_enk, &body, false)
+}
+
+async fn get_encrypted_checked(
+    http: &reqwest::Client,
+    session: &SessionInfo,
+    url: &str,
+    payload: &Value,
+) -> Result<Value, String> {
+    let dec = get_encrypted_raw_decoded(http, session, url, payload).await?;
+    check_inner_error_code(&dec)?;
+    Ok(dec)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10740,13 +10941,13 @@ async fn handle_send_location(
     };
     let title = format!("[Vị trí] {display_label}");
     let desc = format!("Tọa độ: {lat:.6}, {lon:.6}");
+    let clean_peer = clean_peer_id(&peer_id, is_group).to_string();
     let (link_url, link_payload) = if is_group {
         let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
-        let grid = peer_id.trim_start_matches('g');
         (
             format!("{domain}/api/group/sendlink?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
-                "grid": grid,
+                "grid": clean_peer,
                 "msg": title,
                 "href": href,
                 "src": "maps.google.com",
@@ -10767,7 +10968,7 @@ async fn handle_send_location(
         (
             format!("{domain}/api/message/link?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
-                "toId": peer_id,
+                "toId": clean_peer,
                 "msg": title,
                 "href": href,
                 "src": "maps.google.com",
@@ -10856,6 +11057,7 @@ async fn handle_send_message(
     text: String,
 ) -> Result<(), String> {
     let client_id = gen_client_id();
+    let clean_peer = clean_peer_id(&peer_id, is_group).to_string();
     if let Some(href) = crate::win_emoji::extract_first_http_url(&text) {
         let (host, meta_title, meta_desc, meta_thumb) =
             fetch_link_preview_meta(&deps.safe_public_http, &href).await;
@@ -10874,7 +11076,7 @@ async fn handle_send_message(
             (
                 format!("{domain}/api/group/sendlink?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
                 json!({
-                    "grid": peer_id,
+                    "grid": clean_peer,
                     "msg": text,
                     "href": href,
                     "src": host,
@@ -10895,7 +11097,7 @@ async fn handle_send_message(
             (
                 format!("{domain}/api/message/link?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
                 json!({
-                    "toId": peer_id,
+                    "toId": clean_peer,
                     "msg": text,
                     "href": href,
                     "src": host,
@@ -10976,7 +11178,7 @@ async fn handle_send_message(
                 "message": text,
                 "clientId": client_id,
                 "imei": session.imei,
-                "grid": peer_id,
+                "grid": clean_peer,
                 "visibility": 0
             }),
         )
@@ -10988,7 +11190,7 @@ async fn handle_send_message(
                 "message": text,
                 "clientId": client_id,
                 "imei": session.imei,
-                "toid": peer_id
+                "toid": clean_peer
             }),
         )
     };
@@ -11065,8 +11267,21 @@ async fn handle_send_photo(
     height: u32,
     caption: String,
 ) -> Result<(), String> {
+    let fail = |error: String| -> Result<(), String> {
+        deps.emit_if_current(AppEvent::UploadStatus {
+            conv_id: conv_id.clone(),
+            message: None,
+        });
+        deps.emit_if_current(AppEvent::SendFailed {
+            conv_id: conv_id.clone(),
+            error: error.clone(),
+        });
+        Err(error)
+    };
+
     let client_id = gen_client_id();
     let domain = session.domain_for("file", DEFAULT_FILE_DOMAIN);
+    let clean_peer = clean_peer_id(&peer_id, is_group);
     let (path, msg_type_num, payload) = if is_group {
         (
             "/api/group/sendpt",
@@ -11076,7 +11291,7 @@ async fn handle_send_photo(
                 "desc": caption,
                 "width": width.max(1),
                 "height": height.max(1),
-                "grid": peer_id,
+                "grid": clean_peer,
                 "visibility": 0
             }),
         )
@@ -11089,20 +11304,14 @@ async fn handle_send_photo(
                 "desc": caption,
                 "width": width.max(1),
                 "height": height.max(1),
-                "toid": peer_id
+                "toid": clean_peer
             }),
         )
     };
 
     let enc = match session_encode_aes(&session.zpw_enk, &payload.to_string()) {
         Ok(s) => s,
-        Err(error) => {
-            deps.emit_if_current(AppEvent::SendFailed {
-                conv_id,
-                error: error.clone(),
-            });
-            return Err(error);
-        }
+        Err(error) => return fail(error),
     };
     let enc_q = utf8_percent_encode(&enc, NON_ALPHANUMERIC).to_string();
     let url = format!(
@@ -11124,35 +11333,16 @@ async fn handle_send_photo(
         .await
     {
         Ok(r) => r,
-        Err(e) => {
-            let error = format!("Photo upload HTTP err: {e}");
-            deps.emit_if_current(AppEvent::SendFailed {
-                conv_id,
-                error: error.clone(),
-            });
-            return Err(error);
-        }
+        Err(e) => return fail(format!("Photo upload HTTP err: {e}")),
     };
 
     if !resp.status().is_success() {
-        let error = format!("Photo upload HTTP {}", resp.status());
-        deps.emit_if_current(AppEvent::SendFailed {
-            conv_id,
-            error: error.clone(),
-        });
-        return Err(error);
+        return fail(format!("Photo upload HTTP {}", resp.status()));
     }
     let body = resp.text().await.unwrap_or_default();
     let dec = match parse_encrypted_api_response(&session.zpw_enk, &body, true) {
         Ok(v) => v,
-        Err(e) => {
-            let error = format!("Photo upload failed: {e}");
-            deps.emit_if_current(AppEvent::SendFailed {
-                conv_id,
-                error: error.clone(),
-            });
-            return Err(error);
-        }
+        Err(e) => return fail(format!("Photo upload failed: {e}")),
     };
     if !deps.is_current_session() {
         return Ok(());
@@ -11232,12 +11422,15 @@ async fn handle_send_photo(
         }
     }
     deps.log(format!("[MEDIA] Photo sent to {conv_id} (msg_id={msg_id})"));
+    deps.emit_if_current(AppEvent::UploadStatus {
+        conv_id,
+        message: None,
+    });
     deps.emit_if_current(AppEvent::MessageSent(ui_msg));
     Ok(())
 }
 
-const ASYNC_FILE_CHUNK_SIZE: usize = 256_000;
-const ASYNC_FILE_MAX_BYTES: u64 = 100 * 1024 * 1024;
+const ASYNC_CHUNK_RETRY_BACKOFFS_MS: [u64; 3] = [700, 1500, 2500];
 
 struct ParsedAsyncChunkResp {
     is_duplicate: bool,
@@ -11246,6 +11439,137 @@ struct ParsedAsyncChunkResp {
     file_id_val: Option<Value>,
     file_id_str: String,
     url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AsyncChunkErrKind {
+    RetryableServer112,
+    RetryableTransient,
+    Fatal,
+}
+
+#[derive(Debug, Clone)]
+struct AsyncChunkError {
+    kind: AsyncChunkErrKind,
+    inner_code: Option<i64>,
+    message: String,
+}
+
+impl std::fmt::Display for AsyncChunkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn clean_peer_id(peer_id: &str, is_group: bool) -> &str {
+    let trimmed = peer_id.trim();
+    if is_group {
+        trimmed.trim_start_matches('g').trim()
+    } else {
+        trimmed.trim_start_matches('u').trim()
+    }
+}
+
+fn sanitize_upload_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|ch| match ch {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\r' | '\n' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "file.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn check_restricted_upload_file(session: &SessionInfo, filename: &str) -> Result<(), String> {
+    let trimmed = filename.trim();
+    let Some(dot_idx) = trimmed.rfind('.') else {
+        return Ok(());
+    };
+    if dot_idx == 0 || dot_idx + 1 >= trimmed.len() {
+        return Ok(());
+    }
+    let ext_lower = trimmed[dot_idx + 1..].trim().to_ascii_lowercase();
+    if session.is_restricted_file_ext(&ext_lower) {
+        let blocked = session.all_restricted_file_exts().join(", ");
+        return Err(format!(
+            "Zalo không hỗ trợ gửi trực tiếp tệp .{ext_lower} (định dạng bị chặn: {blocked}). Hãy nén tệp thành .zip hoặc .7z rồi gửi lại."
+        ));
+    }
+    Ok(())
+}
+
+fn build_zalo_cookie_header(
+    cookie_jar: &reqwest::cookie::Jar,
+    target_url: &str,
+    zpw_sek: &str,
+) -> String {
+    let jar_chat = url::Url::parse("https://chat.zalo.me/")
+        .ok()
+        .and_then(|u| cookie_jar.cookies(&u))
+        .and_then(|v| v.to_str().ok().map(|s| s.to_string()));
+    let jar_target = url::Url::parse(target_url)
+        .ok()
+        .and_then(|u| cookie_jar.cookies(&u))
+        .and_then(|v| v.to_str().ok().map(|s| s.to_string()));
+    let (header, _) = build_backup_cookie_header(&[jar_chat, jar_target], zpw_sek);
+    header
+}
+
+enum UploadPayloadSource {
+    Memory(Vec<u8>),
+    DiskFile { path: PathBuf, len: u64 },
+}
+
+impl UploadPayloadSource {
+    fn total_size(&self) -> u64 {
+        match self {
+            Self::Memory(bytes) => bytes.len() as u64,
+            Self::DiskFile { len, .. } => *len,
+        }
+    }
+
+    async fn read_range(&self, start: u64, end: u64) -> Result<Vec<u8>, String> {
+        let want = end.saturating_sub(start) as usize;
+        match self {
+            Self::Memory(bytes) => {
+                let s = (start as usize).min(bytes.len());
+                let e = (end as usize).min(bytes.len());
+                Ok(bytes[s..e].to_vec())
+            }
+            Self::DiskFile { path, .. } => {
+                let path = path.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut f = std::fs::File::open(&path)
+                        .map_err(|e| format!("Không đọc được tệp: {e}"))?;
+                    f.seek(SeekFrom::Start(start))
+                        .map_err(|e| format!("Không đọc được vị trí tệp: {e}"))?;
+                    let mut buf = vec![0u8; want];
+                    let mut filled = 0usize;
+                    while filled < want {
+                        let n = f
+                            .read(&mut buf[filled..])
+                            .map_err(|e| format!("Lỗi đọc dữ liệu tệp: {e}"))?;
+                        if n == 0 {
+                            break;
+                        }
+                        filled += n;
+                    }
+                    buf.truncate(filled);
+                    Ok::<Vec<u8>, String>(buf)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("Lỗi tác vụ đọc phần tệp: {e}")))
+            }
+        }
+    }
 }
 
 fn zalo_file_extension(filename: &str) -> String {
@@ -11271,9 +11595,11 @@ fn build_asyncfile_upload_params(
     chunk_id: usize,
     imei: &str,
 ) -> Value {
+    let safe_name = sanitize_upload_filename(filename);
+    let clean_id = clean_peer_id(peer_id, is_group);
     let mut obj = json!({
         "totalChunk": total_chunk,
-        "fileName": filename,
+        "fileName": safe_name,
         "clientId": client_id,
         "totalSize": total_size,
         "imei": imei,
@@ -11281,12 +11607,9 @@ fn build_asyncfile_upload_params(
     });
     if let Some(map) = obj.as_object_mut() {
         if is_group {
-            map.insert(
-                "grid".to_string(),
-                Value::String(peer_id.trim_start_matches('g').to_string()),
-            );
+            map.insert("grid".to_string(), Value::String(clean_id.to_string()));
         } else {
-            map.insert("toid".to_string(), Value::String(peer_id.to_string()));
+            map.insert("toid".to_string(), Value::String(clean_id.to_string()));
         }
     }
     obj
@@ -11304,7 +11627,9 @@ fn build_asyncfile_msg_params(
     client_id: i64,
     imei: &str,
 ) -> Value {
-    let ext = zalo_file_extension(filename);
+    let safe_name = sanitize_upload_filename(filename);
+    let clean_id = clean_peer_id(peer_id, is_group);
+    let ext = zalo_file_extension(&safe_name);
     let mut obj = json!({
         "fileId": file_id_val,
         "fileUrl": file_url,
@@ -11312,7 +11637,7 @@ fn build_asyncfile_msg_params(
         "checksumSha": "",
         "extension": ext,
         "totalSize": total_size,
-        "fileName": filename,
+        "fileName": safe_name,
         "clientId": client_id,
         "fType": 1,
         "ttl": 0,
@@ -11320,12 +11645,9 @@ fn build_asyncfile_msg_params(
     });
     if let Some(map) = obj.as_object_mut() {
         if is_group {
-            map.insert(
-                "grid".to_string(),
-                Value::String(peer_id.trim_start_matches('g').to_string()),
-            );
+            map.insert("grid".to_string(), Value::String(clean_id.to_string()));
         } else {
-            map.insert("toid".to_string(), Value::String(peer_id.to_string()));
+            map.insert("toid".to_string(), Value::String(clean_id.to_string()));
             map.insert("imei".to_string(), Value::String(imei.to_string()));
         }
     }
@@ -11335,21 +11657,37 @@ fn build_asyncfile_msg_params(
 fn parse_asyncfile_chunk_response(
     session: &SessionInfo,
     body: &str,
-) -> Result<ParsedAsyncChunkResp, String> {
-    let root: Value =
-        serde_json::from_str(body).map_err(|e| format!("Phản hồi tải chunk không phải JSON ({e})"))?;
+) -> Result<ParsedAsyncChunkResp, AsyncChunkError> {
+    let root: Value = serde_json::from_str(body).map_err(|e| AsyncChunkError {
+        kind: AsyncChunkErrKind::Fatal,
+        inner_code: None,
+        message: format!("Phản hồi tải chunk không phải JSON ({e})"),
+    })?;
     let outer_ec = root.get("error_code").and_then(val_to_i64).unwrap_or(-1);
     if outer_ec != 0 {
         let em = root
             .get("error_message")
             .and_then(|v| v.as_str())
             .unwrap_or("Upload failed");
-        return Err(format!("Tải chunk thất bại error_code={outer_ec}: {em}"));
+        let kind = if outer_ec == 112 {
+            AsyncChunkErrKind::RetryableServer112
+        } else {
+            AsyncChunkErrKind::Fatal
+        };
+        return Err(AsyncChunkError {
+            kind,
+            inner_code: Some(outer_ec),
+            message: format!("Tải chunk thất bại error_code={outer_ec}: {em}"),
+        });
     }
 
     let inner = decode_inner_envelope(session, &root);
     if inner.is_null() {
-        return Err("Giải mã dữ liệu phản hồi tải chunk thất bại.".to_string());
+        return Err(AsyncChunkError {
+            kind: AsyncChunkErrKind::Fatal,
+            inner_code: None,
+            message: "Giải mã dữ liệu phản hồi tải chunk thất bại.".to_string(),
+        });
     }
     let inner_ec = inner.get("error_code").and_then(val_to_i64);
     if let Some(ec) = inner_ec {
@@ -11358,13 +11696,26 @@ fn parse_asyncfile_chunk_response(
                 .get("error_message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Chunk upload failed");
-            return Err(format!("Tải chunk thất bại (inner error_code={ec}): {em}"));
+            let kind = if ec == 112 {
+                AsyncChunkErrKind::RetryableServer112
+            } else {
+                AsyncChunkErrKind::Fatal
+            };
+            return Err(AsyncChunkError {
+                kind,
+                inner_code: Some(ec),
+                message: format!("Tải chunk thất bại (inner error_code={ec}): {em}"),
+            });
         }
     } else if inner.get("data").is_none()
         && inner.get("fileId").is_none()
         && inner.get("clientFileId").is_none()
     {
-        return Err("Phản hồi tải chunk thiếu error_code nội bộ.".to_string());
+        return Err(AsyncChunkError {
+            kind: AsyncChunkErrKind::Fatal,
+            inner_code: None,
+            message: "Phản hồi tải chunk thiếu error_code nội bộ.".to_string(),
+        });
     }
 
     let d = inner.get("data").filter(|v| !v.is_null()).unwrap_or(&inner);
@@ -11440,25 +11791,49 @@ fn safe_url_diag_str(raw: &str) -> String {
 
 async fn post_asyncfile_chunk(
     http: &reqwest::Client,
+    cookie_jar: &reqwest::cookie::Jar,
     session: &SessionInfo,
     url: &str,
     filename: &str,
     chunk: &[u8],
-) -> Result<ParsedAsyncChunkResp, String> {
+    retry_count: u32,
+) -> Result<ParsedAsyncChunkResp, AsyncChunkError> {
     let (content_type_hdr, body_bytes) =
         build_multipart_file_body("chunkContent", filename, "application/octet-stream", chunk);
-    let resp = http
+    let cookie_hdr = build_zalo_cookie_header(cookie_jar, url, &session.zpw_sek);
+    let mut req = http
         .post(url)
-        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
-        .header(reqwest::header::CONTENT_TYPE, content_type_hdr)
+        .header(reqwest::header::COOKIE, cookie_hdr)
+        .header(reqwest::header::CONTENT_TYPE, content_type_hdr);
+    if retry_count > 0 {
+        req = req.header("nretry", retry_count.to_string());
+    }
+    let resp = req
         .body(body_bytes)
         .send()
         .await
-        .map_err(|e| format!("Lỗi mạng khi tải tệp: {e}"))?;
+        .map_err(|e| AsyncChunkError {
+            kind: AsyncChunkErrKind::RetryableTransient,
+            inner_code: None,
+            message: format!("Lỗi mạng khi tải tệp: {e}"),
+        })?;
     let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
+    let body = resp.text().await.map_err(|e| AsyncChunkError {
+        kind: AsyncChunkErrKind::RetryableTransient,
+        inner_code: None,
+        message: format!("Lỗi đọc phản hồi tải tệp: {e}"),
+    })?;
     if !status.is_success() {
-        return Err(format!("Tải tệp HTTP {status}"));
+        let kind = if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            AsyncChunkErrKind::RetryableTransient
+        } else {
+            AsyncChunkErrKind::Fatal
+        };
+        return Err(AsyncChunkError {
+            kind,
+            inner_code: None,
+            message: format!("Tải tệp HTTP {status}"),
+        });
     }
     parse_asyncfile_chunk_response(session, &body)
 }
@@ -11483,42 +11858,74 @@ async fn handle_send_file(
         });
     };
 
-    let filename = path
+    let raw_filename = path
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "file.bin".to_string());
+    let filename = sanitize_upload_filename(&raw_filename);
+    if let Err(err) = check_restricted_upload_file(&session, &filename) {
+        fail(err);
+        return;
+    }
 
+    let max_bytes = session.max_file_size_bytes();
+    let max_mb = max_bytes / (1024 * 1024);
     let read_res = tokio::task::spawn_blocking(move || {
         let meta = std::fs::metadata(&path).map_err(|e| format!("Không đọc được tệp: {e}"))?;
         if !meta.is_file() {
             return Err("Đường dẫn được chọn không phải tệp hợp lệ.".to_string());
         }
-        if meta.len() == 0 {
+        let len = meta.len();
+        if len == 0 {
             return Err("Không thể gửi tệp rỗng (0 byte).".to_string());
         }
-        if meta.len() > ASYNC_FILE_MAX_BYTES {
-            return Err("Tệp vượt giới hạn 100 MB của asyncfile.".to_string());
+        if len > max_bytes {
+            return Err(format!("Tệp vượt giới hạn {max_mb} MB của Zalo."));
         }
-        let bytes = std::fs::read(&path).map_err(|e| format!("Không đọc được tệp: {e}"))?;
-        if bytes.is_empty() {
+        let mut file =
+            std::fs::File::open(&path).map_err(|e| format!("Không đọc được tệp: {e}"))?;
+        let mut hasher = Md5::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut hashed = 0u64;
+        loop {
+            let n = file
+                .read(&mut buf)
+                .map_err(|e| format!("Lỗi đọc tệp để tính MD5: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            hashed = hashed.saturating_add(n as u64);
+        }
+        if hashed == 0 {
             return Err("Không thể gửi tệp rỗng (0 byte).".to_string());
         }
-        let checksum = hex::encode(Md5::digest(&bytes));
-        Ok::<(Vec<u8>, String), String>((bytes, checksum))
+        let checksum = hex::encode(hasher.finalize());
+        Ok::<(PathBuf, u64, String), String>((path, hashed, checksum))
     })
     .await
     .unwrap_or_else(|e| Err(format!("Lỗi tác vụ đọc tệp: {e}")));
 
-    let (bytes, checksum) = match read_res {
+    let (verified_path, total_len, checksum) = match read_res {
         Ok(res) => res,
         Err(err) => {
             fail(err);
             return;
         }
     };
-    let _ = handle_send_file_bytes(
-        deps, session, conv_id, peer_id, is_group, filename, bytes, checksum,
+    let _ = handle_send_file_source(
+        deps,
+        session,
+        conv_id,
+        peer_id,
+        is_group,
+        filename,
+        UploadPayloadSource::DiskFile {
+            path: verified_path,
+            len: total_len,
+        },
+        checksum,
     )
     .await;
 }
@@ -11534,6 +11941,43 @@ async fn handle_send_file_bytes(
     bytes: Vec<u8>,
     checksum: String,
 ) -> Result<(), String> {
+    let clean_name = sanitize_upload_filename(&filename);
+    if let Err(err) = check_restricted_upload_file(&session, &clean_name) {
+        deps.log(format!("[FILE] Send failed ({conv_id}): {err}"));
+        deps.emit_if_current(AppEvent::UploadStatus {
+            conv_id: conv_id.clone(),
+            message: None,
+        });
+        deps.emit_if_current(AppEvent::SendFailed {
+            conv_id,
+            error: err.clone(),
+        });
+        return Err(err);
+    }
+    handle_send_file_source(
+        deps,
+        session,
+        conv_id,
+        peer_id,
+        is_group,
+        clean_name,
+        UploadPayloadSource::Memory(bytes),
+        checksum,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_send_file_source(
+    deps: WorkerDeps,
+    session: SessionInfo,
+    conv_id: String,
+    peer_id: String,
+    is_group: bool,
+    filename: String,
+    source: UploadPayloadSource,
+    checksum: String,
+) -> Result<(), String> {
     let fail = |error: String| -> Result<(), String> {
         deps.log(format!("[FILE] Send failed ({conv_id}): {error}"));
         deps.emit_if_current(AppEvent::UploadStatus {
@@ -11547,99 +11991,216 @@ async fn handle_send_file_bytes(
         Err(error)
     };
 
-    if bytes.is_empty() {
-        return fail("Không thể gửi tệp rỗng (0 byte).".to_string());
-    }
-    if bytes.len() as u64 > ASYNC_FILE_MAX_BYTES {
-        return fail("Tệp vượt giới hạn 100 MB của asyncfile.".to_string());
+    let filename = sanitize_upload_filename(&filename);
+    if let Err(err) = check_restricted_upload_file(&session, &filename) {
+        return fail(err);
     }
 
-    let total_size = bytes.len() as u64;
-    let total_chunk = bytes.len().div_ceil(ASYNC_FILE_CHUNK_SIZE).max(1);
-    let client_id = gen_client_id();
-    let domain = session.domain_for("file", DEFAULT_FILE_DOMAIN);
+    let total_size = source.total_size();
+    if total_size == 0 {
+        return fail("Không thể gửi tệp rỗng (0 byte).".to_string());
+    }
+    let max_bytes = session.max_file_size_bytes();
+    if total_size > max_bytes {
+        let max_mb = max_bytes / (1024 * 1024);
+        return fail(format!("Tệp vượt giới hạn {max_mb} MB của Zalo."));
+    }
+
+    let chunk_size = session.upload_chunk_size().max(64_000);
+    let total_chunk = (total_size as usize).div_ceil(chunk_size).max(1);
+    let domains = session.domains_for("file", DEFAULT_FILE_DOMAIN);
     let (upload_ep, msg_ep, msg_type_num) = if is_group {
         ("/api/group/asyncfile/upload", "/api/group/asyncfile/msg", 11u8)
     } else {
         ("/api/message/asyncfile/upload", "/api/message/asyncfile/msg", 2u8)
     };
+    let clean_peer = clean_peer_id(&peer_id, is_group).to_string();
+    let file_ext = zalo_file_extension(&filename);
 
     deps.log(format!(
-        "[FILE] Uploading '{filename}' ({total_size} bytes, {total_chunk} chunk(s)) to {conv_id}"
+        "[FILE] Uploading '{filename}' (ext='{}', size={total_size}, chunks={total_chunk}, chunk_size={chunk_size}, api_type={}, domains={}) to {conv_id}",
+        if file_ext.is_empty() { "none" } else { &file_ext },
+        session.api_type(),
+        domains.len(),
     ));
     deps.emit_if_current(AppEvent::UploadStatus {
         conv_id: conv_id.clone(),
         message: Some(format!("Đang tải tệp '{filename}'...")),
     });
 
+    let mut client_id = gen_client_id();
     let mut final_url = String::new();
     let mut final_file_id_val: Option<Value> = None;
     let mut final_file_id_str = String::new();
     let mut last_chunk_url = String::new();
-    let mut last_chunk_range: (usize, usize) = (0, bytes.len());
+    let mut last_chunk_bytes: Vec<u8> = Vec::new();
+    let mut active_domain = domains
+        .first()
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_FILE_DOMAIN.to_string());
 
-    for chunk_id in 1..=total_chunk {
-        if !deps.is_current_session() {
-            return Err("Phiên đã thay đổi.".to_string());
-        }
-        if total_chunk > 1 && (chunk_id == 1 || chunk_id % 4 == 0 || chunk_id == total_chunk) {
-            deps.emit_if_current(AppEvent::UploadStatus {
-                conv_id: conv_id.clone(),
-                message: Some(format!("Đang tải '{filename}' ({chunk_id}/{total_chunk})...")),
-            });
-        }
-        let start = (chunk_id - 1) * ASYNC_FILE_CHUNK_SIZE;
-        let end = (start + ASYNC_FILE_CHUNK_SIZE).min(bytes.len());
-        let upload_params = build_asyncfile_upload_params(
-            &peer_id,
-            is_group,
-            &filename,
-            client_id,
-            total_size,
-            total_chunk,
-            chunk_id,
-            &session.imei,
-        );
-        let enc = match session_encode_aes(&session.zpw_enk, &upload_params.to_string()) {
-            Ok(s) => s,
-            Err(err) => return fail(err),
-        };
-        let enc_q = utf8_percent_encode(&enc, NON_ALPHANUMERIC).to_string();
-        let chunk_url = format!(
-            "{domain}{upload_ep}?zpw_ver={API_VERSION}&zpw_type={}&params={enc_q}&type={msg_type_num}",
-            session.api_type()
-        );
-        last_chunk_url = chunk_url.clone();
-        last_chunk_range = (start, end);
+    'upload_session: for session_attempt in 0..=1 {
+        final_url.clear();
+        final_file_id_val = None;
+        final_file_id_str.clear();
+        last_chunk_url.clear();
+        last_chunk_bytes.clear();
 
-        let parsed = match post_asyncfile_chunk(
-            &deps.http,
-            &session,
-            &chunk_url,
-            &filename,
-            &bytes[start..end],
-        )
-        .await
-        {
-            Ok(p) => p,
-            Err(err) => return fail(format!("Chunk {chunk_id}/{total_chunk}: {err}")),
-        };
+        for chunk_id in 1..=total_chunk {
+            if !deps.is_current_session() {
+                return Err("Phiên đã thay đổi.".to_string());
+            }
+            if total_chunk > 1 && (chunk_id == 1 || chunk_id % 4 == 0 || chunk_id == total_chunk) {
+                deps.emit_if_current(AppEvent::UploadStatus {
+                    conv_id: conv_id.clone(),
+                    message: Some(format!("Đang tải '{filename}' ({chunk_id}/{total_chunk})...")),
+                });
+            }
+            let start = ((chunk_id - 1) as u64).saturating_mul(chunk_size as u64);
+            let end = start.saturating_add(chunk_size as u64).min(total_size);
+            let chunk_bytes = match source.read_range(start, end).await {
+                Ok(b) if !b.is_empty() => b,
+                Ok(_) => return fail(format!("Chunk {chunk_id}/{total_chunk}: Phần dữ liệu tệp rỗng.")),
+                Err(e) => return fail(format!("Chunk {chunk_id}/{total_chunk}: {e}")),
+            };
 
-        if let Some(fid) = parsed.file_id_val {
-            final_file_id_val = Some(fid);
+            let upload_params = build_asyncfile_upload_params(
+                &clean_peer,
+                is_group,
+                &filename,
+                client_id,
+                total_size,
+                total_chunk,
+                chunk_id,
+                &session.imei,
+            );
+            let enc = match session_encode_aes(&session.zpw_enk, &upload_params.to_string()) {
+                Ok(s) => s,
+                Err(err) => return fail(err),
+            };
+            let enc_q = utf8_percent_encode(&enc, NON_ALPHANUMERIC).to_string();
+
+            const MAX_ATTEMPTS: usize = 4;
+            let mut chunk_ok: Option<ParsedAsyncChunkResp> = None;
+            let mut last_err: Option<AsyncChunkError> = None;
+
+            for attempt in 0..MAX_ATTEMPTS {
+                if !deps.is_current_session() {
+                    return Err("Phiên đã thay đổi.".to_string());
+                }
+                let domain_candidate = if chunk_id == 1 {
+                    &domains[attempt % domains.len()]
+                } else {
+                    &active_domain
+                };
+                let chunk_url = format!(
+                    "{domain_candidate}{upload_ep}?zpw_ver={API_VERSION}&zpw_type={}&params={enc_q}&type={msg_type_num}",
+                    session.api_type()
+                );
+
+                match post_asyncfile_chunk(
+                    &deps.http,
+                    &deps.cookie_jar,
+                    &session,
+                    &chunk_url,
+                    &filename,
+                    &chunk_bytes,
+                    attempt as u32,
+                )
+                .await
+                {
+                    Ok(p) => {
+                        if chunk_id == 1 {
+                            active_domain = domain_candidate.clone();
+                        }
+                        last_chunk_url = chunk_url;
+                        last_chunk_bytes = chunk_bytes;
+                        chunk_ok = Some(p);
+                        break;
+                    }
+                    Err(err) => {
+                        let retryable = matches!(
+                            err.kind,
+                            AsyncChunkErrKind::RetryableServer112 | AsyncChunkErrKind::RetryableTransient
+                        );
+                        deps.log(format!(
+                            "[FILE] Chunk {chunk_id}/{total_chunk} attempt {}/{MAX_ATTEMPTS} failed on {} (code={:?}, ext='{}', api_type={}): {}",
+                            attempt + 1,
+                            safe_url_diag_str(&chunk_url),
+                            err.inner_code,
+                            if file_ext.is_empty() { "none" } else { &file_ext },
+                            session.api_type(),
+                            err.message,
+                        ));
+                        last_err = Some(err);
+                        if !retryable {
+                            break;
+                        }
+                        if attempt + 1 < MAX_ATTEMPTS {
+                            let wait_ms = ASYNC_CHUNK_RETRY_BACKOFFS_MS[attempt];
+                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        }
+                    }
+                }
+            }
+
+            let parsed = match chunk_ok {
+                Some(p) => p,
+                None => {
+                    let err = last_err.unwrap_or(AsyncChunkError {
+                        kind: AsyncChunkErrKind::Fatal,
+                        inner_code: None,
+                        message: "Tải chunk thất bại không rõ nguyên nhân".to_string(),
+                    });
+                    if chunk_id == 1
+                        && session_attempt == 0
+                        && err.kind == AsyncChunkErrKind::RetryableServer112
+                    {
+                        client_id = gen_client_id();
+                        deps.log(format!(
+                            "[FILE] Chunk 1/total={total_chunk} got error_code=112 across {MAX_ATTEMPTS} attempts; regenerating clientId={client_id} and restarting upload"
+                        ));
+                        continue 'upload_session;
+                    }
+                    if err.kind == AsyncChunkErrKind::RetryableServer112 {
+                        return fail(format!(
+                            "Chunk {chunk_id}/{total_chunk}: Máy chủ Zalo từ chối tải tệp (error_code=112). Nếu là file thực thi/script hoặc tên có ký tự đặc biệt, hãy nén thành .zip rồi gửi lại."
+                        ));
+                    }
+                    return fail(format!("Chunk {chunk_id}/{total_chunk}: {}", err.message));
+                }
+            };
+
+            if chunk_id == 1
+                && parsed.is_duplicate
+                && parsed.file_id_str.is_empty()
+                && parsed.url.is_empty()
+                && session_attempt == 0
+            {
+                client_id = gen_client_id();
+                deps.log(format!(
+                    "[FILE] Chunk 1 returned duplicate (error_code=1) without fileId/url; regenerating clientId={client_id}"
+                ));
+                continue 'upload_session;
+            }
+
+            if let Some(fid) = parsed.file_id_val {
+                final_file_id_val = Some(fid);
+            }
+            if !parsed.file_id_str.is_empty() {
+                final_file_id_str = parsed.file_id_str;
+            }
+            if !parsed.url.is_empty() {
+                final_url = parsed.url;
+            }
+            if parsed.is_duplicate && !final_file_id_str.is_empty() {
+                deps.log(format!(
+                    "[FILE] Duplicate shortcut on chunk {chunk_id}/{total_chunk} for fileId={final_file_id_str}"
+                ));
+                break;
+            }
         }
-        if !parsed.file_id_str.is_empty() {
-            final_file_id_str = parsed.file_id_str;
-        }
-        if !parsed.url.is_empty() {
-            final_url = parsed.url;
-        }
-        if parsed.is_duplicate && !final_file_id_str.is_empty() {
-            deps.log(format!(
-                "[FILE] Duplicate shortcut on chunk {chunk_id}/{total_chunk} for fileId={final_file_id_str}"
-            ));
-            break;
-        }
+        break;
     }
 
     let Some(file_id_val) = final_file_id_val.filter(|_| !final_file_id_str.is_empty()) else {
@@ -11670,17 +12231,22 @@ async fn handle_send_file_bytes(
                         final_url = url;
                         break;
                     }
-                    if attempt_idx + 1 < schedule.len() && !last_chunk_url.is_empty() {
+                    if attempt_idx + 1 < schedule.len()
+                        && !last_chunk_url.is_empty()
+                        && !last_chunk_bytes.is_empty()
+                    {
                         deps.log(format!(
                             "[FILE] Replaying final chunk for fileId={final_file_id_str} (attempt {}/3)",
                             attempt_idx + 1
                         ));
                         if let Ok(replayed) = post_asyncfile_chunk(
                             &deps.http,
+                            &deps.cookie_jar,
                             &session,
                             &last_chunk_url,
                             &filename,
-                            &bytes[last_chunk_range.0..last_chunk_range.1],
+                            &last_chunk_bytes,
+                            (attempt_idx + 1) as u32,
                         )
                         .await
                         {
@@ -11703,9 +12269,12 @@ async fn handle_send_file_bytes(
         );
     }
 
-    let msg_url = format!("{domain}{msg_ep}?zpw_ver={API_VERSION}&zpw_type={}", session.api_type());
+    let msg_url = format!(
+        "{active_domain}{msg_ep}?zpw_ver={API_VERSION}&zpw_type={}",
+        session.api_type()
+    );
     let msg_payload = build_asyncfile_msg_params(
-        &peer_id,
+        &clean_peer,
         is_group,
         &file_id_val,
         &final_url,
@@ -11718,6 +12287,21 @@ async fn handle_send_file_bytes(
 
     let dec = match post_form_encrypted_checked(&deps.http, &session, &msg_url, &msg_payload).await {
         Ok(v) => v,
+        Err(first_err)
+            if first_err.contains("error_code=112") || first_err.contains("Network err") =>
+        {
+            deps.log(format!(
+                "[FILE] Retrying {msg_ep} once after transient error: {first_err}"
+            ));
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            if !deps.is_current_session() {
+                return Err("Phiên đã thay đổi.".to_string());
+            }
+            match post_form_encrypted_checked(&deps.http, &session, &msg_url, &msg_payload).await {
+                Ok(v) => v,
+                Err(err) => return fail(format!("Gửi tệp thất bại ({msg_ep}): {err}")),
+            }
+        }
         Err(err) => return fail(format!("Gửi tệp thất bại ({msg_ep}): {err}")),
     };
     if !deps.is_current_session() {
@@ -12400,25 +12984,73 @@ fn friend_board_domain(session: &SessionInfo) -> String {
     session.domain_for("friend_board", &gb)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum PinnedFetchOutcome {
+    Updated {
+        items: Vec<PinnedMessage>,
+        board_version: i64,
+    },
+    UpToDate {
+        board_version: i64,
+    },
+}
+
+impl PinnedFetchOutcome {
+    fn board_version(&self) -> i64 {
+        match self {
+            Self::Updated { board_version, .. } | Self::UpToDate { board_version } => *board_version,
+        }
+    }
+}
+
+fn parse_pinned_fetch_outcome(
+    conv_id: &str,
+    dec: &Value,
+    is_group: bool,
+    known_version: i64,
+) -> Result<PinnedFetchOutcome, String> {
+    if dec.get("error_code").and_then(val_to_i64) == Some(265) {
+        let bv = dec
+            .get("data")
+            .and_then(|d| d.get("boardVersion").or_else(|| d.get("version")))
+            .or_else(|| dec.get("boardVersion"))
+            .or_else(|| dec.get("version"))
+            .and_then(val_to_i64)
+            .unwrap_or(known_version)
+            .max(known_version);
+        return Ok(PinnedFetchOutcome::UpToDate { board_version: bv });
+    }
+    check_inner_error_code(dec)?;
+    let (items, board_version) = parse_pinned_topics_response(conv_id, dec, is_group);
+    Ok(PinnedFetchOutcome::Updated {
+        items,
+        board_version,
+    })
+}
+
 async fn fetch_group_pinned_messages(
     http: &reqwest::Client,
     session: &SessionInfo,
     conv_id: &str,
     peer_id: &str,
-) -> Result<(Vec<PinnedMessage>, i64), String> {
-    let clean_gid = peer_id.trim().trim_start_matches('g').trim();
+    known_version: i64,
+) -> Result<PinnedFetchOutcome, String> {
+    let clean_gid = clean_peer_id(peer_id, true);
     if clean_gid.is_empty() || clean_gid == "0" {
-        return Ok((Vec::new(), 0));
+        return Ok(PinnedFetchOutcome::Updated {
+            items: Vec::new(),
+            board_version: 0,
+        });
     }
     let domain = session.domain_for("group_board", DEFAULT_GROUP_BOARD_DOMAIN);
     let url = format!("{domain}/api/board/pin/list");
     let payload = json!({
         "groupId": clean_gid,
-        "boardVersion": 0,
+        "boardVersion": known_version.max(0),
         "imei": session.imei,
     });
-    let dec = get_encrypted_checked(http, session, &url, &payload).await?;
-    Ok(parse_pinned_topics_response(conv_id, &dec, true))
+    let dec = get_encrypted_raw_decoded(http, session, &url, &payload).await?;
+    parse_pinned_fetch_outcome(conv_id, &dec, true, known_version)
 }
 
 async fn fetch_friend_pinned_messages(
@@ -12426,23 +13058,27 @@ async fn fetch_friend_pinned_messages(
     session: &SessionInfo,
     conv_id: &str,
     peer_id: &str,
-) -> Result<(Vec<PinnedMessage>, i64), String> {
-    let clean_uid = peer_id.trim().trim_start_matches('u').trim();
+    known_version: i64,
+) -> Result<PinnedFetchOutcome, String> {
+    let clean_uid = clean_peer_id(peer_id, false);
     if clean_uid.is_empty()
         || clean_uid == "0"
         || clean_uid == session.send2me_id
         || clean_uid == session.uid
     {
-        return Ok((Vec::new(), 0));
+        return Ok(PinnedFetchOutcome::Updated {
+            items: Vec::new(),
+            board_version: 0,
+        });
     }
     let domain = friend_board_domain(session);
     let url = format!("{domain}/api/friendboard/list");
     let payload = json!({
         "conversationId": clean_uid,
-        "version": 0,
+        "version": known_version.max(0),
     });
-    let dec = get_encrypted_checked(http, session, &url, &payload).await?;
-    Ok(parse_pinned_topics_response(conv_id, &dec, false))
+    let dec = get_encrypted_raw_decoded(http, session, &url, &payload).await?;
+    parse_pinned_fetch_outcome(conv_id, &dec, false, known_version)
 }
 
 async fn handle_load_pinned_messages(
@@ -12453,17 +13089,34 @@ async fn handle_load_pinned_messages(
     is_group: bool,
     force_remote: bool,
 ) {
+    handle_load_pinned_messages_inner(deps, sess, conv_id, peer_id, is_group, force_remote, false)
+        .await;
+}
+
+async fn handle_load_pinned_messages_inner(
+    deps: WorkerDeps,
+    sess: Option<SessionInfo>,
+    conv_id: String,
+    peer_id: String,
+    is_group: bool,
+    force_remote: bool,
+    force_zero_version: bool,
+) {
     let self_uid = sess.as_ref().map(|s| s.uid.as_str()).unwrap_or("");
     let self_name = sess.as_ref().map(|s| s.display_name.as_str()).unwrap_or("");
 
-    if let Some(Ok((mut cached, ver))) = with_read_only_storage(&deps.storage, |st| {
+    let mut cached_items: Vec<PinnedMessage> = Vec::new();
+    let mut cached_ver: i64 = 0;
+    if let Some(Ok((mut items, ver))) = with_read_only_storage(&deps.storage, |st| {
         let (mut items, ver) = st.load_pinned_messages(&conv_id)?;
         enrich_pinned_messages_from_storage(st, &conv_id, self_uid, self_name, &mut items);
         Ok::<(Vec<PinnedMessage>, i64), String>((items, ver))
     }) {
+        cached_items = items.clone();
+        cached_ver = ver;
         deps.emit_if_current(AppEvent::PinnedMessagesLoaded {
             conv_id: conv_id.clone(),
-            items: std::mem::take(&mut cached),
+            items: std::mem::take(&mut items),
             board_version: ver,
         });
     }
@@ -12474,13 +13127,17 @@ async fn handle_load_pinned_messages(
     let Some(session) = sess else {
         return;
     };
+    let req_ver = if force_zero_version { 0 } else { cached_ver };
     let fetched = if is_group {
-        fetch_group_pinned_messages(&deps.http, &session, &conv_id, &peer_id).await
+        fetch_group_pinned_messages(&deps.http, &session, &conv_id, &peer_id, req_ver).await
     } else {
-        fetch_friend_pinned_messages(&deps.http, &session, &conv_id, &peer_id).await
+        fetch_friend_pinned_messages(&deps.http, &session, &conv_id, &peer_id, req_ver).await
     };
     match fetched {
-        Ok((mut items, ver)) => {
+        Ok(PinnedFetchOutcome::Updated {
+            mut items,
+            board_version: ver,
+        }) => {
             if !deps.is_current_session() {
                 return;
             }
@@ -12502,6 +13159,31 @@ async fn handle_load_pinned_messages(
                 items,
                 board_version: ver,
             });
+        }
+        Ok(PinnedFetchOutcome::UpToDate { board_version: ver }) => {
+            if !deps.is_current_session() {
+                return;
+            }
+            if cached_ver == 0 && cached_items.is_empty() {
+                deps.emit_if_current(AppEvent::PinnedMessagesLoaded {
+                    conv_id,
+                    items: Vec::new(),
+                    board_version: ver,
+                });
+            } else {
+                if ver != cached_ver {
+                    if let Ok(mut st) = deps.storage.lock() {
+                        if deps.is_current_session() {
+                            let _ = st.replace_pinned_messages(&conv_id, &cached_items, ver);
+                        }
+                    }
+                }
+                deps.emit_if_current(AppEvent::PinnedMessagesLoaded {
+                    conv_id,
+                    items: cached_items,
+                    board_version: ver,
+                });
+            }
         }
         Err(e) => {
             deps.log(format!("[PIN-MSG] Fetch error ({conv_id}): {e}"));
@@ -12527,11 +13209,7 @@ async fn handle_pin_message(
     if msg.is_self && msg.sender_name.trim().is_empty() && !session.display_name.trim().is_empty() {
         msg.sender_name = session.display_name.trim().to_string();
     }
-    let clean_id = if is_group {
-        peer_id.trim().trim_start_matches('g').trim()
-    } else {
-        peer_id.trim().trim_start_matches('u').trim()
-    };
+    let clean_id = clean_peer_id(&peer_id, is_group);
     if clean_id.is_empty()
         || (!is_group && (clean_id == session.send2me_id || clean_id == session.uid))
     {
@@ -12596,9 +13274,10 @@ async fn handle_pin_message(
                 .await
                 .map(|_| ());
         if first.is_err() {
-            if let Ok((_, fresh_ver)) =
-                fetch_friend_pinned_messages(&deps.http, &session, &conv_id, &peer_id).await
+            if let Ok(outcome) =
+                fetch_friend_pinned_messages(&deps.http, &session, &conv_id, &peer_id, 0).await
             {
+                let fresh_ver = outcome.board_version();
                 if fresh_ver != cached_ver {
                     get_encrypted_checked(&deps.http, &session, &url, &build_11_payload(fresh_ver))
                         .await
@@ -12616,8 +13295,16 @@ async fn handle_pin_message(
 
     match res {
         Ok(()) => {
-            handle_load_pinned_messages(deps.clone(), Some(session), conv_id, peer_id, is_group, true)
-                .await;
+            handle_load_pinned_messages_inner(
+                deps.clone(),
+                Some(session),
+                conv_id,
+                peer_id,
+                is_group,
+                true,
+                true,
+            )
+            .await;
             deps.emit_if_current(AppEvent::ToastNotice {
                 message: "Đã ghim tin nhắn".to_string(),
                 is_error: false,
@@ -12642,11 +13329,7 @@ async fn handle_unpin_message(
     topic_id: String,
     topic_type: i32,
 ) {
-    let clean_id = if is_group {
-        peer_id.trim().trim_start_matches('g').trim()
-    } else {
-        peer_id.trim().trim_start_matches('u').trim()
-    };
+    let clean_id = clean_peer_id(&peer_id, is_group);
     if clean_id.is_empty() || topic_id.trim().is_empty() {
         return;
     }
@@ -12695,11 +13378,12 @@ async fn handle_unpin_message(
     let mut res = send_once(cached_ver).await;
     if res.is_err() {
         let refreshed = if is_group {
-            fetch_group_pinned_messages(&deps.http, &session, &conv_id, &peer_id).await
+            fetch_group_pinned_messages(&deps.http, &session, &conv_id, &peer_id, 0).await
         } else {
-            fetch_friend_pinned_messages(&deps.http, &session, &conv_id, &peer_id).await
+            fetch_friend_pinned_messages(&deps.http, &session, &conv_id, &peer_id, 0).await
         };
-        if let Ok((_, fresh_ver)) = refreshed {
+        if let Ok(outcome) = refreshed {
+            let fresh_ver = outcome.board_version();
             if fresh_ver != cached_ver {
                 res = send_once(fresh_ver).await;
             }
@@ -12708,8 +13392,16 @@ async fn handle_unpin_message(
 
     match res {
         Ok(()) => {
-            handle_load_pinned_messages(deps.clone(), Some(session), conv_id, peer_id, is_group, true)
-                .await;
+            handle_load_pinned_messages_inner(
+                deps.clone(),
+                Some(session),
+                conv_id,
+                peer_id,
+                is_group,
+                true,
+                true,
+            )
+            .await;
             deps.emit_if_current(AppEvent::ToastNotice {
                 message: "Đã bỏ ghim tin nhắn".to_string(),
                 is_error: false,
@@ -12840,7 +13532,7 @@ fn build_delete_message_payload(
     client_id: i64,
     imei: &str,
 ) -> (&'static str, Value) {
-    let clean_peer = peer_id.trim().trim_start_matches('g');
+    let clean_peer = clean_peer_id(peer_id, is_group);
     let cli_msg_id = if msg.cli_msg_id.trim().is_empty() {
         msg.msg_id.trim().to_string()
     } else {
@@ -13466,11 +14158,26 @@ async fn handle_send_quote(
     text: String,
     target: ChatMessage,
 ) {
+    if target.msg_id.starts_with("local-") {
+        deps.emit_if_current(AppEvent::SendFailed {
+            conv_id,
+            error: "Không thể trả lời tin nhắn chưa gửi xong.".to_string(),
+        });
+        return;
+    }
     let client_id = gen_client_id();
+    let clean_peer = clean_peer_id(&peer_id, is_group);
     let cli_id = if target.cli_msg_id.is_empty() {
         target.msg_id.clone()
     } else {
         target.cli_msg_id.clone()
+    };
+    let qmsg_owner = if target.is_self
+        && (target.sender_id.trim().is_empty() || target.sender_id.trim() == "0")
+    {
+        session.uid.as_str()
+    } else {
+        target.sender_id.as_str()
     };
     let cli_type = map_msg_type_code(&target.msg_type);
     let (url, payload) = if is_group {
@@ -13478,11 +14185,11 @@ async fn handle_send_quote(
         (
             format!("{domain}/api/group/quote?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
-                "grid": peer_id,
+                "grid": clean_peer,
                 "message": text,
                 "clientId": client_id,
                 "language": "vi",
-                "qmsgOwner": target.sender_id,
+                "qmsgOwner": qmsg_owner,
                 "qmsgId": target.msg_id,
                 "qmsgCliId": cli_id,
                 "qmsgType": cli_type,
@@ -13496,10 +14203,10 @@ async fn handle_send_quote(
         (
             format!("{domain}/api/message/quote?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
-                "toid": peer_id,
+                "toid": clean_peer,
                 "message": text,
                 "clientId": client_id,
-                "qmsgOwner": target.sender_id,
+                "qmsgOwner": qmsg_owner,
                 "qmsgId": target.msg_id,
                 "qmsgCliId": cli_id,
                 "qmsgType": cli_type,
@@ -13582,17 +14289,21 @@ async fn handle_send_reaction(
     r_icon: String,
     r_type: i32,
 ) {
+    if msg_id.starts_with("local-") {
+        deps.emit_if_current(AppEvent::ToastNotice {
+            message: "Không thể thả cảm xúc cho tin nhắn chưa gửi xong.".to_string(),
+            is_error: true,
+        });
+        return;
+    }
     let domain = session.domain_for("reaction", DEFAULT_REACTION_DOMAIN);
     let client_id = gen_client_id();
+    let clean_peer = clean_peer_id(&peer_id, is_group);
     let c_msg_id: i64 = cli_msg_id
         .parse::<i64>()
         .or_else(|_| msg_id.parse::<i64>())
         .unwrap_or(client_id);
-    let g_msg_id = if msg_id.starts_with("local-") {
-        String::new()
-    } else {
-        msg_id.clone()
-    };
+    let g_msg_id = msg_id.clone();
     let inner_msg = json!({
         "rMsg": [{
             "gMsgID": g_msg_id,
@@ -13615,7 +14326,7 @@ async fn handle_send_reaction(
             format!("{domain}/api/group/reaction?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "react_list": [react_item],
-                "grid": peer_id,
+                "grid": clean_peer,
                 "imei": session.imei
             }),
         )
@@ -13624,7 +14335,7 @@ async fn handle_send_reaction(
             format!("{domain}/api/message/reaction?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "react_list": [react_item],
-                "toid": peer_id,
+                "toid": clean_peer,
                 "imei": session.imei
             }),
         )
@@ -13664,7 +14375,15 @@ async fn handle_undo_message(
     msg_id: String,
     cli_msg_id: String,
 ) {
+    if msg_id.starts_with("local-") {
+        deps.emit_if_current(AppEvent::ToastNotice {
+            message: "Không thể thu hồi tin nhắn chưa gửi xong.".to_string(),
+            is_error: true,
+        });
+        return;
+    }
     let client_id = gen_client_id();
+    let clean_peer = clean_peer_id(&peer_id, is_group);
     let cli_undo = if cli_msg_id.is_empty() {
         client_id.to_string()
     } else {
@@ -13676,7 +14395,7 @@ async fn handle_undo_message(
             format!("{domain}/api/group/undomsg?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "msgId": msg_id,
-                "grid": peer_id,
+                "grid": clean_peer,
                 "clientId": client_id,
                 "visibility": 0,
                 "cliMsgIdUndo": cli_undo,
@@ -13689,7 +14408,7 @@ async fn handle_undo_message(
             format!("{domain}/api/message/undo?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
                 "msgId": msg_id,
-                "toid": peer_id,
+                "toid": clean_peer,
                 "clientId": client_id,
                 "cliMsgIdUndo": cli_undo
             }),
@@ -13730,17 +14449,18 @@ async fn send_typing_req(
     peer_id: &str,
     is_group: bool,
 ) -> Result<(), String> {
+    let clean_peer = clean_peer_id(peer_id, is_group);
     let (url, payload) = if is_group {
         let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
         (
             format!("{domain}/api/group/typing?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
-            json!({ "grid": peer_id, "imei": session.imei }),
+            json!({ "grid": clean_peer, "imei": session.imei }),
         )
     } else {
         let domain = session.domain_for("chat", DEFAULT_CHAT_DOMAIN);
         (
             format!("{domain}/api/message/typing?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
-            json!({ "toid": peer_id, "destType": 3, "imei": session.imei }),
+            json!({ "toid": clean_peer, "destType": 3, "imei": session.imei }),
         )
     };
     post_form_encrypted(http, session, &url, &payload).await.map(|_| ())
@@ -13760,13 +14480,14 @@ async fn send_seen_req(
     if msg_id.starts_with("local-") || msg_id.is_empty() {
         return Ok(());
     }
+    let clean_peer = clean_peer_id(peer_id, is_group);
     if is_group {
         let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
         let url = format!("{domain}/api/group/delivered?zpw_ver={API_VERSION}&zpw_type={}", session.api_type());
         if let Ok(mid_num) = msg_id.parse::<i64>() {
             let payload = json!({
                 "msg_ids": [mid_num],
-                "grid": peer_id,
+                "grid": clean_peer,
                 "seen": 1
             });
             let _ = post_form_encrypted(http, session, &url, &payload).await;
@@ -13819,12 +14540,13 @@ async fn handle_send_sticker(
     thumb_override: Option<String>,
 ) {
     let client_id = gen_client_id();
+    let clean_peer = clean_peer_id(&peer_id, is_group);
     let (url, payload) = if is_group {
         let domain = session.domain_for("group", DEFAULT_GROUP_DOMAIN);
         (
             format!("{domain}/api/group/sticker?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
-                "grid": peer_id,
+                "grid": clean_peer,
                 "stickerId": sticker_id,
                 "cateId": cate_id,
                 "type": stype,
@@ -13838,7 +14560,7 @@ async fn handle_send_sticker(
         (
             format!("{domain}/api/message/sticker?zpw_ver={API_VERSION}&zpw_type={}", session.api_type()),
             json!({
-                "toid": peer_id,
+                "toid": clean_peer,
                 "stickerId": sticker_id,
                 "cateId": cate_id,
                 "type": stype,
@@ -17824,6 +18546,9 @@ mod tests {
             zpw_ws: Vec::new(),
             service_map: HashMap::new(),
             api_type: API_TYPE,
+            sharefile_restricted_exts: Vec::new(),
+            sharefile_chunk_size: 0,
+            sharefile_max_bytes: 0,
         };
 
         let ok_inner = json!({
@@ -17866,7 +18591,7 @@ mod tests {
         let err = parse_asyncfile_chunk_response(&session, &bad_outer.to_string())
             .err()
             .expect("must reject non-0/1 inner error_code");
-        assert!(err.contains("212"));
+        assert!(err.message.contains("212"));
     }
 
     #[test]
@@ -18568,6 +19293,9 @@ mod tests {
             zpw_ws: Vec::new(),
             service_map: HashMap::new(),
             api_type: API_TYPE,
+            sharefile_restricted_exts: Vec::new(),
+            sharefile_chunk_size: 0,
+            sharefile_max_bytes: 0,
         };
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
@@ -18755,6 +19483,7 @@ mod tests {
             let deps = WorkerDeps {
                 http: build_zalo_http_client().0,
                 safe_public_http: build_safe_public_http_client(),
+                cookie_jar: Arc::new(reqwest::cookie::Jar::default()),
                 storage: st,
                 event_tx,
                 repaint: Arc::new(|| {}),
@@ -19197,6 +19926,9 @@ mod tests {
             zpw_ws: Vec::new(),
             service_map: HashMap::new(),
             api_type: API_TYPE,
+            sharefile_restricted_exts: Vec::new(),
+            sharefile_chunk_size: 0,
+            sharefile_max_bytes: 0,
         };
         assert!(!verify_and_apply_qr_recovery_session(&mut ctx, &wrong_sess));
         assert!(ctx.is_pin_locked());
@@ -19648,5 +20380,211 @@ mod tests {
         assert_eq!(p_photo["client_msg_id"], "m_2");
         assert_eq!(p_photo["msg_type"], 32);
         assert_eq!(p_photo["thumb"], "https://cdn.example/pic.jpg");
+    }
+
+    #[test]
+    fn sharefile_config_parses_setttings_and_blocks_restricted_exts() {
+        let info = json!({
+            "setttings": {
+                "features": {
+                    "sharefile": {
+                        "restricted_ext_file": [".BAT", "ps1", "exe"],
+                        "chunk_size_file": 512000,
+                        "max_size_share_file_v3": 500
+                    }
+                }
+            }
+        });
+        let (exts, chunk_size, max_bytes) = parse_sharefile_session_config(&info);
+        assert_eq!(exts, vec!["bat", "ps1", "exe"]);
+        assert_eq!(chunk_size, 512_000);
+        assert_eq!(max_bytes, 500 * 1024 * 1024);
+
+        let session = SessionInfo {
+            uid: "1".to_string(),
+            dkey: String::new(),
+            display_name: "U".to_string(),
+            phone_number: String::new(),
+            self_avatar_url: String::new(),
+            send2me_id: String::new(),
+            imei: "imei-x".to_string(),
+            zpw_sek: "sek".to_string(),
+            zpw_enk: String::new(),
+            zpw_ws: Vec::new(),
+            service_map: HashMap::new(),
+            api_type: API_TYPE,
+            sharefile_restricted_exts: exts,
+            sharefile_chunk_size: chunk_size,
+            sharefile_max_bytes: max_bytes,
+        };
+        assert_eq!(session.upload_chunk_size(), 512_000);
+        assert_eq!(session.max_file_size_bytes(), 500 * 1024 * 1024);
+        assert!(session.is_restricted_file_ext("exe"));
+        assert!(session.is_restricted_file_ext("ps1"));
+        assert!(!session.is_restricted_file_ext("pdf"));
+
+        assert!(check_restricted_upload_file(&session, "payload.EXE").is_err());
+        assert!(check_restricted_upload_file(&session, "script.ps1").is_err());
+        assert!(check_restricted_upload_file(&session, "setup.msi").is_err());
+        assert!(check_restricted_upload_file(&session, "manual.chm").is_err());
+        assert!(check_restricted_upload_file(&session, "bao_cao_2026.pdf").is_ok());
+        assert_eq!(
+            sanitize_upload_filename(" bad/name:1*.txt "),
+            "bad_name_1_.txt"
+        );
+    }
+
+    #[test]
+    fn build_get_server_info_query_signs_and_parses_3mb_chunk() {
+        let srv_info = json!({
+            "setttings": {
+                "features": {
+                    "sharefile": {
+                        "chunk_size_file": 3_145_728,
+                        "max_size_share_file_v3": 1024,
+                        "restricted_ext_file": ["exe", "msi", "chm"]
+                    }
+                }
+            }
+        });
+        let (exts, chunk_size, max_bytes) = parse_sharefile_session_config(&srv_info);
+        assert_eq!(exts, vec!["exe", "msi", "chm"]);
+        assert_eq!(chunk_size, 3_145_728);
+        assert_eq!(max_bytes, 1024 * 1024 * 1024);
+
+        let mut sess = SessionInfo {
+            uid: "1".to_string(),
+            dkey: String::new(),
+            display_name: "U".to_string(),
+            phone_number: String::new(),
+            self_avatar_url: String::new(),
+            send2me_id: String::new(),
+            imei: "imei-test".to_string(),
+            zpw_sek: "sek".to_string(),
+            zpw_enk: String::new(),
+            zpw_ws: Vec::new(),
+            service_map: HashMap::new(),
+            api_type: API_TYPE,
+            sharefile_restricted_exts: exts,
+            sharefile_chunk_size: chunk_size,
+            sharefile_max_bytes: max_bytes,
+        };
+        assert_eq!(sess.upload_chunk_size(), 3_145_728);
+        assert_eq!(sess.max_file_size_bytes(), 1024 * 1024 * 1024);
+        assert!(sess.is_restricted_file_ext("msi"));
+        assert!(sess.is_restricted_file_ext("chm"));
+        sess.sharefile_chunk_size = 0;
+        assert_eq!(sess.upload_chunk_size(), 256_000);
+
+        let mut q = build_get_server_info_query("imei-test", 30);
+        assert_eq!(q.get("imei").map(String::as_str), Some("imei-test"));
+        assert_eq!(q.get("type").map(String::as_str), Some("30"));
+        assert_eq!(q.get("computer_name").map(String::as_str), Some("Web"));
+        let signkey = q.remove("signkey").expect("signkey must be inserted");
+        assert_eq!(signkey.len(), 32);
+        assert!(signkey.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(signkey, get_sign_key("getserverinfo", &q));
+    }
+
+    #[test]
+    fn parse_asyncfile_chunk_response_classifies_112_as_retryable() {
+        let enk = B64.encode([9u8; 32]);
+        let session = SessionInfo {
+            uid: "1".to_string(),
+            dkey: String::new(),
+            display_name: "U".to_string(),
+            phone_number: String::new(),
+            self_avatar_url: String::new(),
+            send2me_id: String::new(),
+            imei: "imei-x".to_string(),
+            zpw_sek: "sek".to_string(),
+            zpw_enk: enk.clone(),
+            zpw_ws: Vec::new(),
+            service_map: HashMap::new(),
+            api_type: API_TYPE,
+            sharefile_restricted_exts: Vec::new(),
+            sharefile_chunk_size: 0,
+            sharefile_max_bytes: 0,
+        };
+
+        let inner_112 = json!({
+            "error_code": 112,
+            "error_message": "Lỗi không xác định"
+        });
+        let outer_112 = json!({
+            "error_code": 0,
+            "data": session_encode_aes(&enk, &inner_112.to_string()).unwrap()
+        });
+        let err_112 = parse_asyncfile_chunk_response(&session, &outer_112.to_string())
+            .err()
+            .expect("112 must fail chunk parse");
+        assert_eq!(err_112.kind, AsyncChunkErrKind::RetryableServer112);
+        assert_eq!(err_112.inner_code, Some(112));
+        assert!(err_112.message.contains("112"));
+
+        let inner_212 = json!({
+            "error_code": 212,
+            "error_message": "File too large"
+        });
+        let outer_212 = json!({
+            "error_code": 0,
+            "data": session_encode_aes(&enk, &inner_212.to_string()).unwrap()
+        });
+        let err_212 = parse_asyncfile_chunk_response(&session, &outer_212.to_string())
+            .err()
+            .expect("212 must fail chunk parse");
+        assert_eq!(err_212.kind, AsyncChunkErrKind::Fatal);
+        assert_eq!(err_212.inner_code, Some(212));
+    }
+
+    #[test]
+    fn clean_peer_id_strips_prefix_for_group_and_dm() {
+        assert_eq!(
+            clean_peer_id("u1489622425651396917", false),
+            "1489622425651396917"
+        );
+        assert_eq!(
+            clean_peer_id(" 1489622425651396917 ", false),
+            "1489622425651396917"
+        );
+        assert_eq!(
+            clean_peer_id("g4762849326646832442", true),
+            "4762849326646832442"
+        );
+        assert_eq!(clean_peer_id("g123", false), "g123");
+    }
+
+    #[test]
+    fn pinned_messages_265_is_treated_as_up_to_date() {
+        let dec_265 = json!({
+            "error_code": 265,
+            "error_message": "Your data is up to date"
+        });
+        assert_eq!(
+            parse_pinned_fetch_outcome("g555", &dec_265, true, 42).unwrap(),
+            PinnedFetchOutcome::UpToDate { board_version: 42 }
+        );
+
+        let dec_265_newer = json!({
+            "error_code": 265,
+            "error_message": "Your data is up to date",
+            "data": { "version": 49 }
+        });
+        assert_eq!(
+            parse_pinned_fetch_outcome("g555", &dec_265_newer, true, 42).unwrap(),
+            PinnedFetchOutcome::UpToDate { board_version: 49 }
+        );
+
+        let dec_empty = json!({
+            "error_code": 0,
+            "data": { "items": [], "version": 0 }
+        });
+        assert_eq!(
+            parse_pinned_fetch_outcome("g555", &dec_empty, true, 0).unwrap(),
+            PinnedFetchOutcome::Updated {
+                items: Vec::new(),
+                board_version: 0
+            }
+        );
     }
 }

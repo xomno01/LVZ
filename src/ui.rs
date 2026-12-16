@@ -416,7 +416,10 @@ enum PickerResult {
     AiFileSaved {
         result: Result<Option<std::path::PathBuf>, String>,
     },
-    Error(String),
+    Error {
+        conv_id: String,
+        error: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1073,9 +1076,10 @@ pub struct ZaloNativeApp {
     reply_target: Option<ChatMessage>,
     focus_composer_once: bool,
     pinned_messages_by_conv: HashMap<String, Vec<PinnedMessage>>,
+    pinned_loaded_convs: HashSet<String>,
     pinned_banner_expanded: bool,
     staged_photo: Option<StagedPhoto>,
-    send_error: Option<String>,
+    send_error: Option<(String, String)>,
     upload_status: Option<(String, String)>,
     last_typing_sent: Instant,
     seen_sent: HashSet<String>,
@@ -1312,6 +1316,7 @@ impl ZaloNativeApp {
             reply_target: None,
             focus_composer_once: false,
             pinned_messages_by_conv: HashMap::new(),
+            pinned_loaded_convs: HashSet::new(),
             pinned_banner_expanded: false,
             staged_photo: None,
             send_error: None,
@@ -1535,6 +1540,7 @@ impl ZaloNativeApp {
             reply_target: None,
             focus_composer_once: false,
             pinned_messages_by_conv: HashMap::new(),
+            pinned_loaded_convs: HashSet::new(),
             pinned_banner_expanded: false,
             staged_photo: None,
             send_error: None,
@@ -2299,6 +2305,9 @@ impl ZaloNativeApp {
                     width,
                     height,
                 } => {
+                    if self.send_error.as_ref().is_some_and(|(cid, _)| cid == &conv_id) {
+                        self.send_error = None;
+                    }
                     let _ = self.worker.tx.send(UiCommand::SendPhotoBytes {
                         conv_id,
                         peer_id,
@@ -2316,6 +2325,9 @@ impl ZaloNativeApp {
                     is_group,
                     path,
                 } => {
+                    if self.send_error.as_ref().is_some_and(|(cid, _)| cid == &conv_id) {
+                        self.send_error = None;
+                    }
                     let _ = self.worker.tx.send(UiCommand::SendFilePath {
                         conv_id,
                         peer_id,
@@ -2377,9 +2389,11 @@ impl ZaloNativeApp {
                         self.toast = Some((e, true, Instant::now()));
                     }
                 },
-                PickerResult::Error(e) => {
-                    self.upload_status = None;
-                    self.send_error = Some(e);
+                PickerResult::Error { conv_id, error } => {
+                    if self.upload_status.as_ref().is_some_and(|(cid, _)| cid == &conv_id) {
+                        self.upload_status = None;
+                    }
+                    self.send_error = Some((conv_id, error));
                 }
             }
         }
@@ -2526,7 +2540,7 @@ impl ZaloNativeApp {
                             if let Some(conv) =
                                 self.conversations.iter().find(|c| c.id == sel_id).cloned()
                             {
-                                if !self.pinned_messages_by_conv.contains_key(&conv.id) {
+                                if !self.pinned_loaded_convs.contains(&conv.id) {
                                     self.request_pinned_messages(&conv, true);
                                 }
                             }
@@ -2549,6 +2563,7 @@ impl ZaloNativeApp {
                         })
                         .map(|c| c.id.clone())
                         .unwrap_or(conv_id);
+                    self.pinned_loaded_convs.insert(target_key.clone());
                     if items.is_empty() {
                         self.pinned_messages_by_conv.remove(&target_key);
                         if self.selected_conv_id.as_deref() == Some(target_key.as_str()) {
@@ -2638,8 +2653,10 @@ impl ZaloNativeApp {
                     }
                 }
                 AppEvent::MessageSent(msg) => {
-                    self.send_error = None;
                     let conv_id = msg.conv_id.clone();
+                    if self.send_error.as_ref().is_some_and(|(cid, _)| cid == &conv_id) {
+                        self.send_error = None;
+                    }
                     if self.upload_status.as_ref().is_some_and(|(cid, _)| cid == &conv_id) {
                         self.upload_status = None;
                     }
@@ -2718,7 +2735,7 @@ impl ZaloNativeApp {
                     if self.upload_status.as_ref().is_some_and(|(cid, _)| cid == &conv_id) {
                         self.upload_status = None;
                     }
-                    self.send_error = Some(error);
+                    self.send_error = Some((conv_id, error));
                 }
                 AppEvent::UploadStatus { conv_id, message } => {
                     self.upload_status = message.map(|m| (conv_id, m));
@@ -2947,15 +2964,20 @@ impl ZaloNativeApp {
                     if req_id == self.load_around_req_id
                         && self.selected_conv_id.as_deref() == Some(conv_id.as_str())
                     {
-                        self.messages_by_conv
-                            .insert(conv_id.clone(), Arc::new(messages));
-                        self.touch_messages_lru(&conv_id);
-                        self.fonts_dirty = true;
                         self.jump_pending_load = false;
-                        self.jump_target_msg_id = Some(target_msg_id.clone());
-                        self.highlighted_msg = Some((target_msg_id, Instant::now()));
-                        self.scroll_to_bottom_once = false;
-                        self.viewing_history_window_conv = Some(conv_id);
+                        if messages.is_empty() || target_msg_id.trim().is_empty() {
+                            self.jump_target_msg_id = None;
+                            self.highlighted_msg = None;
+                        } else {
+                            self.messages_by_conv
+                                .insert(conv_id.clone(), Arc::new(messages));
+                            self.touch_messages_lru(&conv_id);
+                            self.fonts_dirty = true;
+                            self.jump_target_msg_id = Some(target_msg_id.clone());
+                            self.highlighted_msg = Some((target_msg_id, Instant::now()));
+                            self.scroll_to_bottom_once = false;
+                            self.viewing_history_window_conv = Some(conv_id);
+                        }
                     }
                 }
                 AppEvent::ConversationMediaLoaded {
@@ -3588,6 +3610,7 @@ impl ZaloNativeApp {
                     self.reply_target = None;
                     self.focus_composer_once = false;
                     self.pinned_messages_by_conv.clear();
+                    self.pinned_loaded_convs.clear();
                     self.pinned_banner_expanded = false;
                     self.staged_photo = None;
                     self.send_error = None;
@@ -3814,9 +3837,12 @@ impl ZaloNativeApp {
         }
     }
 
-    fn request_pinned_messages(&self, conv: &Conversation, force_remote: bool) {
+    fn request_pinned_messages(&mut self, conv: &Conversation, force_remote: bool) {
         if conv.id == AI_CONV_ID || conv.peer_id.trim().is_empty() {
             return;
+        }
+        if force_remote {
+            self.pinned_loaded_convs.insert(conv.id.clone());
         }
         let _ = self.worker.tx.send(UiCommand::LoadPinnedMessages {
             conv_id: conv.id.clone(),
@@ -4053,6 +4079,9 @@ impl ZaloNativeApp {
         let Some(conv) = self.conversations.iter().find(|c| c.id == conv_id).cloned() else {
             return;
         };
+        if self.send_error.as_ref().is_some_and(|(cid, _)| cid == &conv.id) {
+            self.send_error = None;
+        }
 
         if let Some(staged) = self.staged_photo.take() {
             let caption = self.draft_text.trim().to_string();
@@ -4088,7 +4117,10 @@ impl ZaloNativeApp {
                         });
                     }
                     Err(e) => {
-                        let _ = picker_tx.send(PickerResult::Error(e));
+                        let _ = picker_tx.send(PickerResult::Error {
+                            conv_id: conv.id,
+                            error: e,
+                        });
                         ctx_clone.request_repaint();
                     }
                 }
@@ -4161,7 +4193,10 @@ impl ZaloNativeApp {
         true
     }
 
-    fn trigger_photo_picker(&self, ctx: &egui::Context, conv: &Conversation) {
+    fn trigger_photo_picker(&mut self, ctx: &egui::Context, conv: &Conversation) {
+        if self.send_error.as_ref().is_some_and(|(cid, _)| cid == &conv.id) {
+            self.send_error = None;
+        }
         if self
             .open_dialog_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -4180,16 +4215,18 @@ impl ZaloNativeApp {
             if let Some(path) = pick_photo_file() {
                 match std::fs::metadata(&path) {
                     Ok(meta) if meta.len() > 25 * 1024 * 1024 => {
-                        let _ = tx.send(PickerResult::Error(
-                            "Ảnh vượt giới hạn 25 MB.".to_string(),
-                        ));
+                        let _ = tx.send(PickerResult::Error {
+                            conv_id: cid,
+                            error: "Ảnh vượt giới hạn 25 MB.".to_string(),
+                        });
                         ctx_clone.request_repaint();
                         return;
                     }
                     Err(e) => {
-                        let _ = tx.send(PickerResult::Error(format!(
-                            "Không đọc được thông tin ảnh: {e}"
-                        )));
+                        let _ = tx.send(PickerResult::Error {
+                            conv_id: cid,
+                            error: format!("Không đọc được thông tin ảnh: {e}"),
+                        });
                         ctx_clone.request_repaint();
                         return;
                     }
@@ -4215,9 +4252,10 @@ impl ZaloNativeApp {
                         });
                     }
                     Err(e) => {
-                        let _ = tx.send(PickerResult::Error(format!(
-                            "Không đọc được file ảnh: {e}"
-                        )));
+                        let _ = tx.send(PickerResult::Error {
+                            conv_id: cid,
+                            error: format!("Không đọc được file ảnh: {e}"),
+                        });
                     }
                 }
                 ctx_clone.request_repaint();
@@ -4225,7 +4263,10 @@ impl ZaloNativeApp {
         });
     }
 
-    fn trigger_file_picker(&self, ctx: &egui::Context, conv: &Conversation) {
+    fn trigger_file_picker(&mut self, ctx: &egui::Context, conv: &Conversation) {
+        if self.send_error.as_ref().is_some_and(|(cid, _)| cid == &conv.id) {
+            self.send_error = None;
+        }
         if self
             .open_dialog_in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -4934,8 +4975,9 @@ impl ZaloNativeApp {
                                                         .conversations
                                                         .iter()
                                                         .find(|c| &c.id == sel_id)
+                                                        .cloned()
                                                     {
-                                                        self.request_pinned_messages(conv, true);
+                                                        self.request_pinned_messages(&conv, true);
                                                     }
                                                 }
                                             }
@@ -5415,7 +5457,9 @@ impl ZaloNativeApp {
                             .collect()
                     });
                     if !dropped_paths.is_empty() {
-                        self.send_error = None;
+                        if self.send_error.as_ref().is_some_and(|(cid, _)| cid == &conv.id) {
+                            self.send_error = None;
+                        }
                         for path in dropped_paths {
                             let _ = self.worker.tx.send(UiCommand::SendFilePath {
                                 conv_id: conv.id.clone(),
@@ -5450,7 +5494,7 @@ impl ZaloNativeApp {
                     + if self.staged_photo.is_some() { 84.0 } else { 0.0 }
                     + if self.show_sticker_picker { 215.0 } else { 0.0 }
                     + if self.show_emoji_picker { 215.0 } else { 0.0 }
-                    + if self.send_error.is_some() { 20.0 } else { 0.0 }
+                    + if self.send_error.as_ref().is_some_and(|(cid, _)| cid == &conv.id) { 20.0 } else { 0.0 }
                     + if self.upload_status.as_ref().is_some_and(|(cid, _)| cid == &conv.id) { 20.0 } else { 0.0 }
                     + if narrow_pane { 30.0 } else { 0.0 }
                     + extra_draft_lines * 16.0;
@@ -6139,11 +6183,43 @@ impl ZaloNativeApp {
                             .corner_radius(dock_cr)
                             .inner_margin(Margin::symmetric(14, 10))
                             .show(ui, |ui| {
-                                if let Some(err) = &self.send_error {
-                                    ui.label(
-                                        RichText::new(format!("Lỗi: {err}"))
-                                            .size(11.5)
-                                            .color(t.error_fg),
+                                let conv_send_error = self
+                                    .send_error
+                                    .as_ref()
+                                    .and_then(|(cid, err)| (cid == &conv.id).then_some(err.clone()));
+                                if let Some(err) = conv_send_error {
+                                    let err_row_w = ui.available_width().max(120.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(err_row_w, 18.0),
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if paint_ghost_chip(
+                                                ui,
+                                                "×",
+                                                t.error_fg,
+                                                t.sidebar_item_hover,
+                                                6,
+                                            )
+                                            .on_hover_text("Đóng thông báo lỗi")
+                                            .clicked()
+                                            {
+                                                self.send_error = None;
+                                            }
+                                            ui.with_layout(
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!("Lỗi: {err}"))
+                                                                .size(11.5)
+                                                                .color(t.error_fg),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(format!("Lỗi: {err}"));
+                                                },
+                                            );
+                                        },
                                     );
                                 }
                                 if let Some((_, status_msg)) = self
@@ -6211,9 +6287,10 @@ impl ZaloNativeApp {
                                                 .clicked()
                                                     && !self.try_stage_clipboard_image(ctx, true)
                                                 {
-                                                    self.send_error = Some(
+                                                    self.send_error = Some((
+                                                        conv.id.clone(),
                                                         "Clipboard hiện chưa có ảnh".to_string(),
-                                                    );
+                                                    ));
                                                 }
                                                 if paint_pill_button(
                                                     ui,
@@ -6523,6 +6600,16 @@ impl ZaloNativeApp {
                                 ui.horizontal(|ui| {
                                     let input_w = (ui.available_width() - 90.0).max(120.0);
                                     let draft_id = egui::Id::new(("draft-input", &conv.id));
+                                    if self.reply_target.is_some()
+                                        && !self.any_modal_open()
+                                        && !self.show_chat_search
+                                        && ctx.input_mut(|i| {
+                                            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                                        })
+                                    {
+                                        self.reply_target = None;
+                                        self.focus_composer_once = true;
+                                    }
                                     let ime_committed_this_frame = ctx.input(|i| {
                                         i.events.iter().any(|ev| {
                                             matches!(ev, egui::Event::Ime(egui::ImeEvent::Commit(_)))
@@ -24532,5 +24619,162 @@ mod tests {
             !locked_texts.contains("Tài liệu dự án") && !locked_texts.contains("Thông báo họp team 9h"),
             "PIN-locked conversation leaked pinned banner text: {locked_texts}"
         );
+    }
+
+    #[test]
+    fn pinned_empty_result_prevents_repeated_fetches_on_conversations_loaded() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        let (mut app, ev_tx, mut cmd_rx) = ZaloNativeApp::new_for_test();
+        app.auth_phase = AuthPhase::Authenticated;
+        let conv = test_conv("g555", "555", true);
+        app.conversations = vec![conv.clone()];
+        app.selected_conv_id = Some("g555".to_string());
+
+        app.request_pinned_messages(&conv, true);
+        let mut initial_fetches = 0;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(cmd, UiCommand::LoadPinnedMessages { ref conv_id, .. } if conv_id == "g555") {
+                initial_fetches += 1;
+            }
+        }
+        assert_eq!(initial_fetches, 1);
+
+        let _ = ev_tx.send(AppEvent::PinnedMessagesLoaded {
+            conv_id: "g555".to_string(),
+            board_version: 0,
+            items: Vec::new(),
+        });
+        app.drain_events(&ctx);
+        assert!(app.pinned_loaded_convs.contains("g555"));
+
+        // Re-delivering ConversationsLoaded must NOT spam LoadPinnedMessages when 0 pinned items exist
+        let _ = ev_tx.send(AppEvent::ConversationsLoaded(vec![conv]));
+        app.drain_events(&ctx);
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            assert!(
+                !matches!(cmd, UiCommand::LoadPinnedMessages { .. }),
+                "unexpected repeated LoadPinnedMessages after empty PinnedMessagesLoaded"
+            );
+        }
+    }
+
+    #[test]
+    fn messages_loaded_around_empty_preserves_existing_chat_messages() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        let (mut app, ev_tx, _cmd_rx) = ZaloNativeApp::new_for_test();
+        app.auth_phase = AuthPhase::Authenticated;
+        app.conversations = vec![test_conv("u1", "1", false)];
+        app.selected_conv_id = Some("u1".to_string());
+        app.messages_by_conv.insert(
+            "u1".to_string(),
+            Arc::new(vec![test_msg("u1", "m1", "webchat", "Tin hiện có", "", "")]),
+        );
+
+        app.jump_to_message("u1".to_string(), "missing_pin".to_string(), 0);
+        let req_id = app.load_around_req_id;
+        assert!(app.jump_pending_load);
+
+        let _ = ev_tx.send(AppEvent::MessagesLoadedAround {
+            req_id,
+            conv_id: "u1".to_string(),
+            messages: Vec::new(),
+            target_msg_id: String::new(),
+        });
+        app.drain_events(&ctx);
+
+        assert!(!app.jump_pending_load);
+        assert!(app.jump_target_msg_id.is_none());
+        assert!(app.viewing_history_window_conv.is_none());
+        let msgs = app
+            .messages_by_conv
+            .get("u1")
+            .expect("existing messages must not be overwritten");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "Tin hiện có");
+    }
+
+    #[test]
+    fn send_error_is_scoped_per_conversation_and_cleared_on_send() {
+        let ctx = egui::Context::default();
+        install_system_fonts(&ctx, false, false);
+        let (mut app, ev_tx, _cmd_rx) = ZaloNativeApp::new_for_test();
+        app.auth_phase = AuthPhase::Authenticated;
+        app.conversations = vec![test_conv("c1", "1", false), test_conv("c2", "2", false)];
+        app.selected_conv_id = Some("c1".to_string());
+
+        // Error for c2 must NOT render inside c1 composer
+        let _ = ev_tx.send(AppEvent::SendFailed {
+            conv_id: "c2".to_string(),
+            error: "Lỗi ở C2".to_string(),
+        });
+        app.drain_events(&ctx);
+        assert_eq!(
+            app.send_error,
+            Some(("c2".to_string(), "Lỗi ở C2".to_string()))
+        );
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 700.0));
+        let c1_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |c| app.render_app_frame(c),
+        );
+        let c1_texts = collect_painted_texts(&c1_out);
+        assert!(!c1_texts.contains("Lỗi ở C2"));
+
+        // Error for c1 renders in c1 composer; MessageSent for c2 leaves it intact; MessageSent for c1 clears it
+        let _ = ev_tx.send(AppEvent::SendFailed {
+            conv_id: "c1".to_string(),
+            error: "Chunk 1/2 lỗi".to_string(),
+        });
+        app.drain_events(&ctx);
+        let err_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.3),
+                ..Default::default()
+            },
+            |c| app.render_app_frame(c),
+        );
+        assert!(collect_painted_texts(&err_out).contains("Lỗi: Chunk 1/2 lỗi"));
+
+        let _ = ev_tx.send(AppEvent::MessageSent(test_msg(
+            "c2", "m_c2", "webchat", "ok", "", "",
+        )));
+        app.drain_events(&ctx);
+        assert_eq!(
+            app.send_error,
+            Some(("c1".to_string(), "Chunk 1/2 lỗi".to_string()))
+        );
+
+        let _ = ev_tx.send(AppEvent::MessageSent(test_msg(
+            "c1", "m_c1", "webchat", "ok", "", "",
+        )));
+        app.drain_events(&ctx);
+        assert!(app.send_error.is_none());
+
+        // Pressing Esc cancels active reply_target cleanly
+        app.reply_target = Some(test_msg("c1", "m_q", "webchat", "Nội dung gốc", "", ""));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(0.6),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: Some(egui::Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |c| app.render_app_frame(c),
+        );
+        assert!(app.reply_target.is_none());
     }
 }

@@ -26,6 +26,12 @@ pub struct SessionInfo {
     pub service_map: HashMap<String, Vec<String>>,
     #[serde(default = "default_session_api_type")]
     pub api_type: u32,
+    #[serde(default)]
+    pub sharefile_restricted_exts: Vec<String>,
+    #[serde(default)]
+    pub sharefile_chunk_size: usize,
+    #[serde(default)]
+    pub sharefile_max_bytes: u64,
 }
 
 impl SessionInfo {
@@ -44,6 +50,66 @@ impl SessionInfo {
             .map(|s| s.trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| fallback.to_string())
+    }
+
+    pub fn domains_for(&self, key: &str, fallback: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(list) = self.service_map.get(key) {
+            for raw in list {
+                let cleaned = raw.trim().trim_end_matches('/');
+                if !cleaned.is_empty() && !out.iter().any(|existing: &String| existing == cleaned) {
+                    out.push(cleaned.to_string());
+                }
+            }
+        }
+        let fb = fallback.trim().trim_end_matches('/');
+        if !fb.is_empty() && !out.iter().any(|existing| existing == fb) {
+            out.push(fb.to_string());
+        }
+        out
+    }
+
+    pub fn upload_chunk_size(&self) -> usize {
+        if (64_000..=10 * 1024 * 1024).contains(&self.sharefile_chunk_size) {
+            self.sharefile_chunk_size
+        } else {
+            256_000
+        }
+    }
+
+    pub fn max_file_size_bytes(&self) -> u64 {
+        if self.sharefile_max_bytes > 0 {
+            self.sharefile_max_bytes
+                .clamp(100 * 1024 * 1024, 1024 * 1024 * 1024)
+        } else {
+            300 * 1024 * 1024
+        }
+    }
+
+    pub fn all_restricted_file_exts(&self) -> Vec<String> {
+        let mut out: Vec<String> = crate::config::ZALO_UNSUPPORTED_FILE_EXTS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        for ext in &self.sharefile_restricted_exts {
+            let norm = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+            if !norm.is_empty() && !out.iter().any(|existing| existing == &norm) {
+                out.push(norm);
+            }
+        }
+        out
+    }
+
+    pub fn is_restricted_file_ext(&self, ext_lower: &str) -> bool {
+        let norm = ext_lower.trim().trim_start_matches('.').to_ascii_lowercase();
+        if norm.is_empty() {
+            return false;
+        }
+        crate::config::ZALO_UNSUPPORTED_FILE_EXTS.contains(&norm.as_str())
+            || self
+                .sharefile_restricted_exts
+                .iter()
+                .any(|e| e.trim().trim_start_matches('.').eq_ignore_ascii_case(&norm))
     }
 }
 

@@ -1586,6 +1586,9 @@ mod tests {
             zpw_ws: Vec::new(),
             service_map: HashMap::new(),
             api_type: crate::config::API_TYPE,
+            sharefile_restricted_exts: Vec::new(),
+            sharefile_chunk_size: 0,
+            sharefile_max_bytes: 0,
         }
     }
 
