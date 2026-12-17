@@ -1022,6 +1022,8 @@ fn build_zalo_http_client() -> (reqwest::Client, Arc<reqwest::cookie::Jar>) {
     let client_builder = reqwest::Client::builder()
         .default_headers(headers)
         .cookie_provider(cookie_jar.clone())
+        .pool_idle_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(60));
     let http = apply_env_root_cert(client_builder)
@@ -1045,6 +1047,8 @@ fn build_safe_public_http_client() -> reqwest::Client {
             .no_proxy()
             .dns_resolver(Arc::new(SsrfSafeDnsResolver))
             .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(Duration::from_secs(20))
+            .tcp_keepalive(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(20)),
     )
@@ -1063,6 +1067,8 @@ fn build_backup_download_client() -> reqwest::Client {
     let builder = reqwest::Client::builder()
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::none())
+        .pool_idle_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(300));
     apply_env_root_cert(builder)
@@ -1083,6 +1089,8 @@ fn build_backup_public_hop_client(pin_domain: Option<(&str, &[SocketAddr])>) -> 
         .no_proxy()
         .dns_resolver(Arc::new(SsrfSafeDnsResolver))
         .redirect(reqwest::redirect::Policy::none())
+        .pool_idle_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(300));
     if let Some((domain, addrs)) = pin_domain {
@@ -4805,6 +4813,8 @@ fn build_attached_zalo_dl_client() -> reqwest::Client {
         reqwest::Client::builder()
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(Duration::from_secs(20))
+            .tcp_keepalive(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(600)),
     )
@@ -4825,6 +4835,8 @@ fn build_attached_public_dl_client(
         .default_headers(headers)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .pool_idle_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(600));
     if validate_ssrf {
@@ -10835,6 +10847,73 @@ fn parse_encrypted_api_response(
     Ok(decoded)
 }
 
+fn is_retryable_http_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+}
+
+fn strip_http_urls_from_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+        let https_pos = rest.find("https://");
+        let http_pos = rest.find("http://");
+        let start = match (https_pos, http_pos) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => pos,
+        };
+        out.push_str(&rest[..start]);
+        out.push_str("<url>");
+        let after = &rest[start..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '>' | ',' | ';'))
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn reqwest_error_cause_chain(err: &reqwest::Error) -> String {
+    let mut parts = Vec::new();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    for _ in 0..4 {
+        let Some(src) = cur else {
+            break;
+        };
+        let cleaned = strip_http_urls_from_text(&src.to_string());
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() && !parts.iter().any(|existing| existing == trimmed) {
+            parts.push(trimmed.to_string());
+        }
+        cur = src.source();
+    }
+    if parts.is_empty() {
+        let top = strip_http_urls_from_text(&err.to_string());
+        let trimmed = top.trim();
+        if trimmed.is_empty() {
+            "unknown transport error".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        parts.join(" -> ")
+    }
+}
+
+fn format_user_http_error(action_vi: &str, err: &reqwest::Error) -> String {
+    if err.is_timeout() {
+        format!("{action_vi} quá thời gian chờ phản hồi từ máy chủ.")
+    } else if err.is_connect() {
+        format!("{action_vi} thất bại: không thể kết nối máy chủ (vui lòng kiểm tra mạng).")
+    } else {
+        format!("{action_vi} thất bại: kết nối bị gián đoạn khi gửi dữ liệu.")
+    }
+}
+
 async fn post_form_encrypted(
     http: &reqwest::Client,
     session: &SessionInfo,
@@ -10846,23 +10925,48 @@ async fn post_form_encrypted(
         "params={}",
         utf8_percent_encode(&enc, NON_ALPHANUMERIC)
     );
-    let resp = http
-        .post(url)
-        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
-        .header(
-            reqwest::header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded",
-        )
-        .body(body_form)
-        .send()
-        .await
-        .map_err(|e| format!("Network err: {e}"))?;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!("HTTP {status}"));
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+        let mut req = http
+            .post(url)
+            .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            );
+        if attempt > 0 {
+            req = req.header(reqwest::header::CONNECTION, "close");
+        }
+        let resp = match req.body(body_form.clone()).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(format_user_http_error("Gửi yêu cầu", &e));
+            }
+        };
+        let status = resp.status();
+        let body = match resp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(format_user_http_error("Gửi yêu cầu", &e));
+            }
+        };
+        if !status.is_success() {
+            if attempt == 0 && is_retryable_http_status(status) {
+                continue;
+            }
+            return Err(format!("HTTP {status}"));
+        }
+        return parse_encrypted_api_response(&session.zpw_enk, &body, false);
     }
-    parse_encrypted_api_response(&session.zpw_enk, &body, false)
+    Err("Gửi yêu cầu thất bại.".to_string())
 }
 
 async fn post_form_encrypted_checked(
@@ -10883,23 +10987,49 @@ async fn get_encrypted_raw_decoded(
     payload: &Value,
 ) -> Result<Value, String> {
     let enc = session_encode_aes(&session.zpw_enk, &payload.to_string())?;
-    let resp = http
-        .get(url)
-        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
-        .query(&[
-            ("zpw_ver", API_VERSION.to_string()),
-            ("zpw_type", session.api_type().to_string()),
-            ("params", enc),
-        ])
-        .send()
-        .await
-        .map_err(|e| format!("Network err: {e}"))?;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!("HTTP {status}"));
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+        }
+        let mut req = http
+            .get(url)
+            .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
+            .query(&[
+                ("zpw_ver", API_VERSION.to_string()),
+                ("zpw_type", session.api_type().to_string()),
+                ("params", enc.clone()),
+            ]);
+        if attempt > 0 {
+            req = req.header(reqwest::header::CONNECTION, "close");
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(format_user_http_error("Gửi yêu cầu", &e));
+            }
+        };
+        let status = resp.status();
+        let body = match resp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(format_user_http_error("Gửi yêu cầu", &e));
+            }
+        };
+        if !status.is_success() {
+            if attempt == 0 && is_retryable_http_status(status) {
+                continue;
+            }
+            return Err(format!("HTTP {status}"));
+        }
+        return parse_encrypted_api_response(&session.zpw_enk, &body, false);
     }
-    parse_encrypted_api_response(&session.zpw_enk, &body, false)
+    Err("Gửi yêu cầu thất bại.".to_string())
 }
 
 async fn get_encrypted_checked(
@@ -11254,6 +11384,140 @@ async fn handle_send_message(
     }
 }
 
+const PHOTO_COMPRESS_TARGET_BYTES: usize = 5 * 1024 * 1024;
+const PHOTO_MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+const PHOTO_MAX_DIMENSION: u32 = 2560;
+
+fn flatten_to_rgb_white(img: &DynamicImage) -> image::RgbImage {
+    if !img.color().has_alpha() {
+        return img.to_rgb8();
+    }
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut rgb = image::RgbImage::new(w, h);
+    for (dst, src) in rgb.pixels_mut().zip(rgba.pixels()) {
+        let [r, g, b, a] = src.0;
+        let alpha = a as u16;
+        let inv = 255 - alpha;
+        dst.0 = [
+            ((r as u16 * alpha + 255 * inv) / 255) as u8,
+            ((g as u16 * alpha + 255 * inv) / 255) as u8,
+            ((b as u16 * alpha + 255 * inv) / 255) as u8,
+        ];
+    }
+    rgb
+}
+
+fn replace_filename_ext_jpg(safe_name: &str) -> String {
+    let stem = match safe_name.rfind('.') {
+        Some(idx) if idx > 0 => &safe_name[..idx],
+        _ => safe_name,
+    };
+    let trimmed = stem.trim();
+    if trimmed.is_empty() {
+        "photo.jpg".to_string()
+    } else {
+        format!("{trimmed}.jpg")
+    }
+}
+
+fn prepare_photo_upload_payload(
+    filename: &str,
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+) -> Result<(String, Vec<u8>, u32, u32), String> {
+    if bytes.is_empty() {
+        return Err("Không thể gửi ảnh rỗng (0 byte).".to_string());
+    }
+    let safe_name = sanitize_upload_filename(filename);
+    let fmt = image::guess_format(&bytes).ok();
+    if fmt == Some(ImageFormat::Gif) {
+        if bytes.len() <= PHOTO_MAX_UPLOAD_BYTES {
+            return Ok((safe_name, bytes, width.max(1), height.max(1)));
+        }
+        return Err("Ảnh GIF vượt giới hạn 10 MB của Zalo.".to_string());
+    }
+    if matches!(
+        fmt,
+        Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP)
+    ) && bytes.len() <= PHOTO_COMPRESS_TARGET_BYTES
+        && width > 0
+        && width <= PHOTO_MAX_DIMENSION
+        && height > 0
+        && height <= PHOTO_MAX_DIMENSION
+    {
+        return Ok((safe_name, bytes, width, height));
+    }
+
+    match decode_image_bytes(&bytes) {
+        Ok(decoded) => {
+            let mut working = if decoded.width() > PHOTO_MAX_DIMENSION
+                || decoded.height() > PHOTO_MAX_DIMENSION
+            {
+                decoded.resize(PHOTO_MAX_DIMENSION, PHOTO_MAX_DIMENSION, FilterType::Triangle)
+            } else {
+                decoded
+            };
+            let encode_jpeg = |rgb: &image::RgbImage, q: u8| -> Result<Vec<u8>, String> {
+                let mut out = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, q)
+                    .encode(
+                        rgb.as_raw(),
+                        rgb.width(),
+                        rgb.height(),
+                        image::ExtendedColorType::Rgb8,
+                    )
+                    .map_err(|e| format!("Nén ảnh JPEG thất bại: {e}"))?;
+                Ok(out)
+            };
+
+            let mut rgb = flatten_to_rgb_white(&working);
+            let mut best_bytes: Option<Vec<u8>> = None;
+            for &q in &[88u8, 78, 68, 56] {
+                let enc = encode_jpeg(&rgb, q)?;
+                let ok_size = enc.len() <= PHOTO_COMPRESS_TARGET_BYTES;
+                best_bytes = Some(enc);
+                if ok_size {
+                    break;
+                }
+            }
+            if best_bytes
+                .as_ref()
+                .is_some_and(|b| b.len() > PHOTO_COMPRESS_TARGET_BYTES)
+            {
+                if working.width() > 1920 || working.height() > 1920 {
+                    working = working.resize(1920, 1920, FilterType::Triangle);
+                    rgb = flatten_to_rgb_white(&working);
+                }
+                for &q in &[72u8, 60] {
+                    let enc = encode_jpeg(&rgb, q)?;
+                    let ok_size = enc.len() <= PHOTO_COMPRESS_TARGET_BYTES;
+                    best_bytes = Some(enc);
+                    if ok_size {
+                        break;
+                    }
+                }
+            }
+            let encoded = best_bytes.ok_or_else(|| "Nén ảnh JPEG thất bại.".to_string())?;
+            if encoded.len() > PHOTO_MAX_UPLOAD_BYTES {
+                return Err("Ảnh vẫn vượt giới hạn 10 MB của Zalo sau khi nén.".to_string());
+            }
+            let final_w = rgb.width().max(1);
+            let final_h = rgb.height().max(1);
+            let jpg_name = replace_filename_ext_jpg(&safe_name);
+            Ok((jpg_name, encoded, final_w, final_h))
+        }
+        Err(_) => {
+            if bytes.len() <= PHOTO_MAX_UPLOAD_BYTES {
+                Ok((safe_name, bytes, width.max(1), height.max(1)))
+            } else {
+                Err("Ảnh vượt giới hạn 10 MB và không thể nén tự động.".to_string())
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_send_photo(
     deps: WorkerDeps,
@@ -11268,6 +11532,7 @@ async fn handle_send_photo(
     caption: String,
 ) -> Result<(), String> {
     let fail = |error: String| -> Result<(), String> {
+        deps.log(format!("[PHOTO] Send failed ({conv_id}): {error}"));
         deps.emit_if_current(AppEvent::UploadStatus {
             conv_id: conv_id.clone(),
             message: None,
@@ -11279,8 +11544,23 @@ async fn handle_send_photo(
         Err(error)
     };
 
+    deps.emit_if_current(AppEvent::UploadStatus {
+        conv_id: conv_id.clone(),
+        message: Some("Đang chuẩn bị ảnh...".to_string()),
+    });
+    let prep_name = filename.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        prepare_photo_upload_payload(&prep_name, bytes, width, height)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Lỗi xử lý ảnh: {e}")));
+    let (filename, bytes, width, height) = match prepared {
+        Ok(v) => v,
+        Err(err) => return fail(err),
+    };
+
     let client_id = gen_client_id();
-    let domain = session.domain_for("file", DEFAULT_FILE_DOMAIN);
+    let domains = session.domains_for("file", DEFAULT_FILE_DOMAIN);
     let clean_peer = clean_peer_id(&peer_id, is_group);
     let (path, msg_type_num, payload) = if is_group {
         (
@@ -11314,35 +11594,128 @@ async fn handle_send_photo(
         Err(error) => return fail(error),
     };
     let enc_q = utf8_percent_encode(&enc, NON_ALPHANUMERIC).to_string();
-    let url = format!(
-        "{domain}{path}?zpw_ver={API_VERSION}&zpw_type={}&params={enc_q}&type={msg_type_num}",
-        session.api_type()
-    );
 
     let mime = mime_for_filename(&filename);
     let (content_type_hdr, body_bytes) =
         build_multipart_file_body("fileContent", &filename, mime, &bytes);
 
-    let resp = match deps
-        .http
-        .post(&url)
-        .header(reqwest::header::COOKIE, format!("zpw_sek={}", session.zpw_sek))
-        .header(reqwest::header::CONTENT_TYPE, content_type_hdr)
-        .body(body_bytes)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return fail(format!("Photo upload HTTP err: {e}")),
-    };
+    const MAX_PHOTO_ATTEMPTS: usize = 3;
+    const PHOTO_RETRY_BACKOFFS_MS: [u64; 2] = [500, 1200];
+    let mut dec_ok: Option<Value> = None;
+    let mut last_err: Option<String> = None;
 
-    if !resp.status().is_success() {
-        return fail(format!("Photo upload HTTP {}", resp.status()));
+    for attempt in 0..MAX_PHOTO_ATTEMPTS {
+        if !deps.is_current_session() {
+            return Ok(());
+        }
+        if attempt > 0 {
+            let wait_ms =
+                PHOTO_RETRY_BACKOFFS_MS[(attempt - 1).min(PHOTO_RETRY_BACKOFFS_MS.len() - 1)];
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            if !deps.is_current_session() {
+                return Ok(());
+            }
+        }
+        let status_msg = if attempt == 0 {
+            "Đang tải ảnh lên...".to_string()
+        } else {
+            format!(
+                "Đang thử gửi lại ảnh ({}/{MAX_PHOTO_ATTEMPTS})...",
+                attempt + 1
+            )
+        };
+        deps.emit_if_current(AppEvent::UploadStatus {
+            conv_id: conv_id.clone(),
+            message: Some(status_msg),
+        });
+
+        let domain = &domains[attempt % domains.len()];
+        let url = format!(
+            "{domain}{path}?zpw_ver={API_VERSION}&zpw_type={}&params={enc_q}&type={msg_type_num}",
+            session.api_type()
+        );
+        let cookie_hdr = build_zalo_cookie_header(&deps.cookie_jar, &url, &session.zpw_sek);
+        let mut req = deps
+            .http
+            .post(&url)
+            .header(reqwest::header::COOKIE, cookie_hdr)
+            .header(reqwest::header::CONTENT_TYPE, content_type_hdr.as_str());
+        if attempt > 0 {
+            req = req
+                .header("nretry", attempt.to_string())
+                .header(reqwest::header::CONNECTION, "close");
+        }
+
+        let resp = match req.body(body_bytes.clone()).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                deps.log(format!(
+                    "[PHOTO] Attempt {}/{MAX_PHOTO_ATTEMPTS} transport error on {} (size={}B, cause={})",
+                    attempt + 1,
+                    safe_url_diag_str(&url),
+                    bytes.len(),
+                    reqwest_error_cause_chain(&e),
+                ));
+                last_err = Some(format_user_http_error("Tải ảnh", &e));
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            deps.log(format!(
+                "[PHOTO] Attempt {}/{MAX_PHOTO_ATTEMPTS} HTTP {status} on {} (size={}B)",
+                attempt + 1,
+                safe_url_diag_str(&url),
+                bytes.len(),
+            ));
+            let msg = format!("Tải ảnh lên thất bại (HTTP {status}).");
+            if is_retryable_http_status(status) && attempt + 1 < MAX_PHOTO_ATTEMPTS {
+                last_err = Some(msg);
+                continue;
+            }
+            return fail(msg);
+        }
+
+        let body = match resp.text().await {
+            Ok(b) => b,
+            Err(e) => {
+                deps.log(format!(
+                    "[PHOTO] Attempt {}/{MAX_PHOTO_ATTEMPTS} body read error on {}: {}",
+                    attempt + 1,
+                    safe_url_diag_str(&url),
+                    reqwest_error_cause_chain(&e),
+                ));
+                last_err = Some(format_user_http_error("Tải ảnh", &e));
+                continue;
+            }
+        };
+
+        match parse_encrypted_api_response(&session.zpw_enk, &body, true) {
+            Ok(v) => {
+                dec_ok = Some(v);
+                break;
+            }
+            Err(e) => {
+                deps.log(format!(
+                    "[PHOTO] Attempt {}/{MAX_PHOTO_ATTEMPTS} server error on {}: {e}",
+                    attempt + 1,
+                    safe_url_diag_str(&url),
+                ));
+                if e.contains("error_code=112") && attempt + 1 < MAX_PHOTO_ATTEMPTS {
+                    last_err = Some(format!("Gửi ảnh thất bại: {e}"));
+                    continue;
+                }
+                return fail(format!("Gửi ảnh thất bại: {e}"));
+            }
+        }
     }
-    let body = resp.text().await.unwrap_or_default();
-    let dec = match parse_encrypted_api_response(&session.zpw_enk, &body, true) {
-        Ok(v) => v,
-        Err(e) => return fail(format!("Photo upload failed: {e}")),
+
+    let dec = match dec_ok {
+        Some(v) => v,
+        None => {
+            return fail(last_err.unwrap_or_else(|| "Tải ảnh lên thất bại.".to_string()));
+        }
     };
     if !deps.is_current_session() {
         return Ok(());
@@ -11806,7 +12179,9 @@ async fn post_asyncfile_chunk(
         .header(reqwest::header::COOKIE, cookie_hdr)
         .header(reqwest::header::CONTENT_TYPE, content_type_hdr);
     if retry_count > 0 {
-        req = req.header("nretry", retry_count.to_string());
+        req = req
+            .header("nretry", retry_count.to_string())
+            .header(reqwest::header::CONNECTION, "close");
     }
     let resp = req
         .body(body_bytes)
@@ -11815,16 +12190,16 @@ async fn post_asyncfile_chunk(
         .map_err(|e| AsyncChunkError {
             kind: AsyncChunkErrKind::RetryableTransient,
             inner_code: None,
-            message: format!("Lỗi mạng khi tải tệp: {e}"),
+            message: format_user_http_error("Tải tệp", &e),
         })?;
     let status = resp.status();
     let body = resp.text().await.map_err(|e| AsyncChunkError {
         kind: AsyncChunkErrKind::RetryableTransient,
         inner_code: None,
-        message: format!("Lỗi đọc phản hồi tải tệp: {e}"),
+        message: format_user_http_error("Tải tệp", &e),
     })?;
     if !status.is_success() {
-        let kind = if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        let kind = if is_retryable_http_status(status) {
             AsyncChunkErrKind::RetryableTransient
         } else {
             AsyncChunkErrKind::Fatal
@@ -20586,5 +20961,130 @@ mod tests {
                 board_version: 0
             }
         );
+    }
+
+    #[test]
+    fn prepare_photo_upload_payload_keeps_small_and_compresses_oversized_images() {
+        // 1. Empty payload rejected
+        assert!(prepare_photo_upload_payload("empty.png", Vec::new(), 10, 10).is_err());
+
+        // 2. Small 16x16 PNG passes through untouched
+        let small_img = DynamicImage::ImageRgba8(ImageBuffer::from_pixel(
+            16,
+            16,
+            image::Rgba([20, 120, 220, 255]),
+        ));
+        let mut small_png = Vec::new();
+        small_img
+            .write_to(&mut Cursor::new(&mut small_png), ImageFormat::Png)
+            .unwrap();
+        let (out_name, out_bytes, out_w, out_h) =
+            prepare_photo_upload_payload("snap.png", small_png.clone(), 16, 16).unwrap();
+        assert_eq!(out_name, "snap.png");
+        assert_eq!(out_bytes, small_png);
+        assert_eq!((out_w, out_h), (16, 16));
+
+        // 3. Oversized 3000x1500 RGBA PNG resized to <=2560x2560 and re-encoded as JPEG
+        let big_img = DynamicImage::ImageRgba8(ImageBuffer::from_pixel(
+            3000,
+            1500,
+            image::Rgba([40, 80, 160, 180]),
+        ));
+        let mut big_png = Vec::new();
+        big_img
+            .write_to(&mut Cursor::new(&mut big_png), ImageFormat::Png)
+            .unwrap();
+        let (jpg_name, jpg_bytes, jpg_w, jpg_h) =
+            prepare_photo_upload_payload("clipboard.png", big_png, 3000, 1500).unwrap();
+        assert_eq!(jpg_name, "clipboard.jpg");
+        assert_eq!((jpg_w, jpg_h), (2560, 1280));
+        assert!(jpg_bytes.len() <= PHOTO_COMPRESS_TARGET_BYTES);
+        assert_eq!(&jpg_bytes[..3], &[0xFF, 0xD8, 0xFF]);
+        let decoded = decode_image_bytes(&jpg_bytes).expect("output JPEG must decode");
+        assert_eq!((decoded.width(), decoded.height()), (2560, 1280));
+
+        // 4. Small GIF preserved untouched
+        let gif_img = DynamicImage::ImageRgba8(ImageBuffer::from_pixel(
+            2,
+            2,
+            image::Rgba([255, 0, 0, 255]),
+        ));
+        let mut gif_bytes = Vec::new();
+        gif_img
+            .write_to(&mut Cursor::new(&mut gif_bytes), ImageFormat::Gif)
+            .unwrap();
+        let (gif_name, out_gif, gw, gh) =
+            prepare_photo_upload_payload("anim.gif", gif_bytes.clone(), 2, 2).unwrap();
+        assert_eq!(gif_name, "anim.gif");
+        assert_eq!(out_gif, gif_bytes);
+        assert_eq!((gw, gh), (2, 2));
+    }
+
+    #[test]
+    fn http_retry_and_error_formatting_helpers_hide_urls_and_classify_statuses() {
+        for status in [
+            reqwest::StatusCode::REQUEST_TIMEOUT,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            reqwest::StatusCode::BAD_GATEWAY,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            reqwest::StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            assert!(is_retryable_http_status(status), "expected retryable: {status}");
+        }
+        for status in [
+            reqwest::StatusCode::BAD_REQUEST,
+            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::FORBIDDEN,
+            reqwest::StatusCode::NOT_FOUND,
+        ] {
+            assert!(
+                !is_retryable_http_status(status),
+                "expected non-retryable: {status}"
+            );
+        }
+
+        let stripped = strip_http_urls_from_text(
+            "error sending request for url (https://secret.example/api/message/photo?params=TOP_SECRET_PARAM): reset",
+        );
+        assert!(!stripped.contains("TOP_SECRET_PARAM"));
+        assert!(!stripped.contains("https://"));
+        assert!(stripped.contains("<url>"));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let err = rt.block_on(async move {
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(2))
+                .build()
+                .unwrap();
+            let secret_url =
+                format!("http://127.0.0.1:{port}/api/message/photo?params=TOP_SECRET_PARAM");
+            client
+                .post(&secret_url)
+                .body("test")
+                .send()
+                .await
+                .expect_err("closed loopback port must error")
+        });
+
+        let user_msg = format_user_http_error("Tải ảnh", &err);
+        assert!(user_msg.contains("Tải ảnh"));
+        assert!(!user_msg.contains("127.0.0.1"));
+        assert!(!user_msg.contains("TOP_SECRET_PARAM"));
+        assert!(!user_msg.contains("http://"));
+
+        let cause = reqwest_error_cause_chain(&err);
+        assert!(!cause.is_empty());
+        assert!(!cause.contains("TOP_SECRET_PARAM"));
+        assert!(!cause.contains("http://"));
     }
 }

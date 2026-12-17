@@ -445,6 +445,8 @@ pub fn build_update_http_client(timeout: Duration) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::none())
+        .pool_idle_timeout(Duration::from_secs(20))
+        .tcp_keepalive(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(12))
         .timeout(timeout);
     if let Ok(cert_path) = std::env::var("SSL_CERT_FILE") {
@@ -458,13 +460,37 @@ pub fn build_update_http_client(timeout: Duration) -> reqwest::Client {
 }
 
 pub async fn fetch_latest_release_json(http: &reqwest::Client) -> Result<String, String> {
-    let resp = http
-        .get(GITHUB_LATEST_RELEASE_API)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .await
-        .map_err(|e| format!("Không thể kết nối GitHub Releases: {e}"))?;
+    let mut last_resp: Option<reqwest::Response> = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        let mut req = http
+            .get(GITHUB_LATEST_RELEASE_API)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if attempt > 0 {
+            req = req.header(reqwest::header::CONNECTION, "close");
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let st = resp.status().as_u16();
+                if attempt == 0 && matches!(st, 502..=504) {
+                    continue;
+                }
+                last_resp = Some(resp);
+                break;
+            }
+            Err(e) => {
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(format!("Không thể kết nối GitHub Releases: {e}"));
+            }
+        }
+    }
+    let resp = last_resp
+        .ok_or_else(|| "Không thể kết nối GitHub Releases.".to_string())?;
 
     let status = resp.status();
     if status.as_u16() == 403 || status.as_u16() == 429 {

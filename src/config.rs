@@ -123,7 +123,7 @@ pub const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ZaloPC/26.11.20 Chrome/150.0.0.0 Safari/537.36";
 
 pub const LVZ_PUBLIC_USER_AGENT: &str =
-    "LVZ/0.16.3 (Native Windows Desktop Client; +https://github.com/xomno01/LVZ)";
+    "LVZ/0.16.4 (Native Windows Desktop Client; +https://github.com/xomno01/LVZ)";
 
 /// Default blocked executable/script extensions (`unsupportFile` in Zalo 26.11.20.3672 + live `getServerInfo`).
 pub const ZALO_UNSUPPORTED_FILE_EXTS: &[&str] = &[
